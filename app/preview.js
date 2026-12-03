@@ -853,6 +853,8 @@ async function pvAttach(hashes) {
 function pvBuild() {
   const box = $('#pages'); if (!box) return;
   const W = pvWidth(); PV.builtW = W;
+  // (a formula's box goes with its page: the keys back to the page's field, the box again at the next paint)
+  if (PV.fb) { const ed = PV.fb.editing; formulaHide(); if (ed) setTimeout(focusKb, 0); }
   let html = '';
   for (let p = 1; p <= PV.pages; p++) {
     const [w, h] = pageSize(p);
@@ -1853,6 +1855,7 @@ async function drawCaret(scroll) {
   if (!PV.caret || !S.view || PV.caret.file !== S.file) {
     if (PV.caretEl) { PV.caretEl.style.display = 'none'; PV.caretEl = null; }
     else for (const c of caretEls()) c.style.display = 'none';
+    formulaPeek();
     return;
   }
   const want = PV.caret.offset, near = PV.caret.p || (PV.cd && PV.cd.p);
@@ -1889,6 +1892,7 @@ function paintCaret() {
   if (!PV.cd) {
     if (PV.caretEl) { PV.caretEl.style.display = 'none'; PV.caretEl = null; }
     else for (const c of caretEls()) c.style.display = 'none';
+    formulaPeek();
     return;
   }
   const el = pgEl(PV.cd.p); if (!el) return;
@@ -1904,6 +1908,7 @@ function paintCaret() {
     for (let i = 0; i < anims.length; i++) anims[i].currentTime = 0;
   }
   if (kb) Object.assign(kb.style, {left: (offL + x) + 'px', top: (offT + y) + 'px'});
+  formulaPeek();
 }
 
 function dropEcho() { PV.caretStale = false; }
@@ -2142,7 +2147,7 @@ async function mouseDown(e) {
   if (e.detail === 2) return;   // the dblclick handler selects the word
   PV.dragging = !e.shiftKey;     // (the button may come up before the word is found)
   const at = await offsetAt(e, !e.shiftKey);
-  if (PV.fb) return;             // (the first click of a double-click that opened a formula's box)
+  if (PV.fb && PV.fb.editing && PV.fb.box.isConnected) return;   // (the first click of a double-click that opened a formula's box)
   if (!at) {
     // text LaTeX generates (citation numbers, references, cross-references, ...): no caret, so
     // typing never goes on at some earlier place unseen
@@ -2193,9 +2198,17 @@ async function hoverChange(e) {
   if (PV.lastKey && performance.now() - PV.lastKey < 800) return;   // not while typing
   if (PV.dragging || e.buttons) return;
   clearTimeout(PV.tipT);
+  const seq = PV.tipSeq = (PV.tipSeq || 0) + 1;   // (a later move: this one's answers not shown)
   PV.tipT = setTimeout(async () => {
     const c = await changeAt(e);
-    tip(c ? showOld(c.hunk) + '<div class="hint">Right-click to undo this change</div>' : null, e);
+    if (seq !== PV.tipSeq) return;
+    if (c) { tip(showOld(c.hunk) + '<div class="hint">Right-click to undo this change</div>', e); return; }
+    // (else, after a moment more: the LaTeX of a title, a formula, a citation...)
+    PV.tipT = setTimeout(async () => {
+      const src = PV.fb && PV.fb.box.isConnected ? null : await latexAt(e);
+      if (seq !== PV.tipSeq) return;
+      tip(src ? `<span class="old">${esc(src.length > 400 ? src.slice(0, 400) + '…' : src)}</span>` : null, e);
+    }, 380);
   }, 120);
 }
 
@@ -2270,7 +2283,7 @@ async function menuDo(a, e, c, at) {
     edit(H.ns, H.ne, H.old);   // back to the committed text (the underline goes with it)
   } else if (a === 'cut' || a === 'copy') {
     const r = selRange(); if (!r) return;
-    try { await navigator.clipboard.writeText(S.view.state.sliceDoc(r[0], r[1])); if (a === 'cut') replaceSel(''); }
+    try { const lc = latexCopy(docText(), r[0], r[1]); await navigator.clipboard.writeText(lc.text); if (a === 'cut') cutCopied(lc); }
     catch (err) { if (!document.execCommand(a)) note(`The browser did not let the page use the clipboard: press ${MODK}${a === 'cut' ? 'X' : 'C'}.`, e); }   // (the copy and cut events below)
   } else if (a === 'paste') {
     let t;
@@ -2332,9 +2345,14 @@ async function dblClick(e) {
   revealInEditor();
 }
 
-// ---------- a formula's LaTeX, edited in a box ----------
-// Double-click on a formula: a box under it with its LaTeX; each key goes to the source at once and
-// the page above shows the formula as it becomes. Enter or a click elsewhere: done; Esc: as it was.
+// ---------- a formula's LaTeX, in a box ----------
+// The caret in a formula (a click, the arrow keys): a box under it shows the formula's LaTeX and the
+// caret in it. Typing goes on at the caret as anywhere; the caret out of the formula closes the box.
+// Enter, a click in the box or a double-click on the formula: the caret into the box, to edit the
+// LaTeX there -- each key to the source at once, the page above showing the formula as it becomes.
+// In the box, Enter: done, the caret after the formula; Esc: back to the page where the caret was
+// in the box, the box closed (what was typed stays: Ctrl+Z undoes it). Esc on the page closes the
+// box until the caret leaves the formula.
 
 // the formula around offset o of text: {a, b: the whole (delimiters too), s, e: its LaTeX}, or null
 function mathSpan(text, o) {
@@ -2392,15 +2410,15 @@ function formulaAt(h) {
   return sp && Object.assign(sp, {st: best});
 }
 
-function openFormula(p, sp) {
-  closeFormula(true);
-  const el = pgEl(p), pg = pageNow(PV.hashes[p]); if (!el || !pg) return;
-  const text = docText(), st = sp.st;
-  const hl = document.createElement('div'), box = document.createElement('div'), ta = document.createElement('textarea');
+// the box for formula sp (mathSpan) on page p, under its stops near st ({x, y0, y1, v}): PV.fb
+function formulaBox(p, sp, st) {
+  const el = pgEl(p), pg = pageNow(PV.hashes[p]); if (!el || !pg) return null;
+  const hl = document.createElement('div'), box = document.createElement('div');
   hl.className = 'fhl'; box.className = 'fbox';
-  // where it is on the page: its stops near the one clicked (again once the page shows it changed)
-  const place = (a, b, first) => {
-    const pg2 = pageNow(PV.hashes[p]) || pg, k = pageScale(p);
+  const f = {p, a: sp.a, s: sp.s, len: sp.e - sp.s, tail: sp.b - sp.e, box, hl, el, editing: false};
+  // where it is on the page: its stops near st (again once the page shows it changed)
+  f.place = (first) => {
+    const pg2 = pageNow(PV.hashes[p]) || pg, k = pageScale(p), a = f.a, b = f.s + f.len + f.tail;
     let x0 = st.x, x1 = st.x, y0 = st.y0, y1 = st.y1, n = 0;
     for (const t of pageStops(pg2)) {
       if (t.o < a || t.o > b || Math.abs(t.v - st.v) > 120 * SP_PER_BP) continue;
@@ -2411,50 +2429,117 @@ function openFormula(p, sp) {
     Object.assign(hl.style, {left: (x0 * k - 3) + 'px', top: (y0 * k - 3) + 'px', width: ((x1 - x0) * k + 6) + 'px', height: ((y1 - y0) * k + 6) + 'px'});
     if (first) Object.assign(box.style, {left: Math.max(4, Math.min(el.clientWidth - 260, x0 * k - 6)) + 'px', top: (y1 * k + 8) + 'px'});
   };
-  place(sp.a, sp.b, true);
-  ta.value = text.slice(sp.s, sp.e); ta.spellcheck = false;
-  ta.setAttribute('aria-label', 'The formula in LaTeX');
-  const hint = document.createElement('div'); hint.className = 'fhint';
-  hint.textContent = 'Enter: done · Esc: as it was · Shift+Enter: new line';
-  box.append(ta, hint);
+  f.replace = () => { clearTimeout(f.again); f.again = setTimeout(() => { if (PV.fb === f) f.place(false); }, 700); };
   el.append(hl, box);
+  f.place(true);
+  return f;
+}
+
+// the box showing the formula's LaTeX with the caret at c in it (not focused: the page has the keys)
+function formulaView(f, text, c) {
+  if (!f.view) {
+    const v = f.view = document.createElement('div'), hint = document.createElement('div');
+    v.className = 'fview'; hint.className = 'fhint';
+    hint.textContent = 'Enter: edit the LaTeX · Esc: hide';
+    f.box.append(v, hint);
+    // (a click in it: the caret into the box there)
+    v.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || PV.fb !== f) return;
+      e.preventDefault(); e.stopPropagation();   // (the view is replaced: not the page's click)
+      const at = viewOffset(v, e);
+      formulaEdit(f, at === null ? f.c : at);
+    });
+  }
+  const src = text.slice(f.s, f.s + f.len);
+  f.c = Math.max(0, Math.min(src.length, c));
+  f.view.innerHTML = esc(src.slice(0, f.c)) + '<span class="fcar"></span>' + esc(src.slice(f.c));
+}
+// the character offset in v's text at a mouse event (null: not known)
+function viewOffset(v, e) {
+  let node = null, off = 0;
+  if (document.caretPositionFromPoint) { const r = document.caretPositionFromPoint(e.clientX, e.clientY); if (r) { node = r.offsetNode; off = r.offset; } }
+  else if (document.caretRangeFromPoint) { const r = document.caretRangeFromPoint(e.clientX, e.clientY); if (r) { node = r.startContainer; off = r.startOffset; } }
+  if (!node || node.nodeType !== 3 || !v.contains(node)) return null;
+  let n = 0;
+  const w = document.createTreeWalker(v, NodeFilter.SHOW_TEXT);
+  for (let t; (t = w.nextNode());) { if (t === node) return n + off; n += t.length; }
+  return null;
+}
+
+// the caret into the box: its LaTeX edited there, the caret at c
+function formulaEdit(f, c) {
+  if (f.editing) return;
+  f.editing = true;
+  const text = docText(), ta = document.createElement('textarea'), hint = document.createElement('div');
+  f.box.textContent = ''; f.view = null;
+  ta.value = text.slice(f.s, f.s + f.len); ta.spellcheck = false;
+  ta.setAttribute('aria-label', 'The formula in LaTeX');
+  hint.className = 'fhint';
+  hint.textContent = 'Enter: done · Esc: back to the page · Shift+Enter: new line';
+  f.box.append(ta, hint);
+  f.ta = ta;
   const fit = () => {
     ta.style.height = 'auto'; ta.style.height = Math.min(220, ta.scrollHeight + 2) + 'px';
-    ta.style.width = Math.max(240, Math.min(el.clientWidth - 16, (Math.max(...ta.value.split('\n').map(l => l.length)) + 3) * 7.6)) + 'px';
+    ta.style.width = Math.max(240, Math.min(f.el.clientWidth - 16, (Math.max(...ta.value.split('\n').map(l => l.length)) + 3) * 7.6)) + 'px';
   };
-  const f = PV.fb = {p, s: sp.s, len: ta.value.length, orig: ta.value, tail: sp.b - sp.e, box, hl, ta};
-  const put = (v) => {   // (the formula's LaTeX in the source: edit() needs a caret in this file)
+  f.put = (v) => {   // (the formula's LaTeX in the source: edit() needs a caret in this file)
     if (!PV.caret || PV.caret.file !== S.file) PV.caret = {offset: f.s, p: f.p, file: S.file};
     const n = f.len; f.len = v.length;
     edit(f.s, f.s + n, v);
   };
-  f.put = put;
-  let again = 0;
-  ta.addEventListener('input', () => {
-    if (PV.fb !== f) return;
-    put(ta.value); fit();
-    clearTimeout(again);
-    again = setTimeout(() => { if (PV.fb === f) place(f.s - (sp.s - sp.a), f.s + f.len + f.tail, false); }, 700);
-  });
+  ta.addEventListener('input', () => { if (PV.fb !== f) return; f.put(ta.value); fit(); f.replace(); });
   ta.addEventListener('keydown', (e) => {
     e.stopPropagation();
-    if (e.key === 'Escape') { e.preventDefault(); closeFormula(false); }
-    else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); closeFormula(true); }
+    if (e.key === 'Escape') { e.preventDefault(); closeFormula('page'); }
+    else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); closeFormula('after'); }
   });
-  ta.addEventListener('blur', () => setTimeout(() => { if (PV.fb === f && document.activeElement !== ta) closeFormula(true); }, 0));
+  ta.addEventListener('blur', () => setTimeout(() => { if (PV.fb === f && document.activeElement !== ta) closeFormula('after'); }, 0));
   fit();
   ta.focus({preventScroll: true});
-  const c = Math.max(0, Math.min(ta.value.length, st.o - sp.s));   // (the caret where it was clicked)
+  c = Math.max(0, Math.min(ta.value.length, c));
   ta.setSelectionRange(c, c);
 }
 
-function closeFormula(keep) {
+// a double-click on a formula: straight into its box, the caret where it was clicked
+function openFormula(p, sp) {
+  const f0 = PV.fb;
+  if (f0 && f0.editing) closeFormula('after');
+  else if (f0) formulaHide();
+  const f = PV.fb = formulaBox(p, sp, sp.st); if (!f) return;
+  formulaEdit(f, sp.st.o - sp.s);
+}
+
+// the box away (the caret where it is)
+function formulaHide() {
   const f = PV.fb; if (!f) return;
-  PV.fb = null;
-  if (!keep && f.ta.value !== f.orig) f.put(f.orig);
+  PV.fb = null; clearTimeout(f.again);
   f.box.remove(); f.hl.remove();
+}
+
+// out of the box: 'after' the formula (done), or back on the 'page' where the caret was in the box
+// (the box closed until the caret leaves the formula)
+function closeFormula(to) {
+  const f = PV.fb; if (!f) return;
+  const c = f.ta ? f.ta.selectionStart : f.c;
+  formulaHide();
   focusKb();
-  setCaret(f.s + f.len + f.tail, f.p, true);   // (after the formula)
+  if (to === 'page') { PV.fOff = f.a; setCaret(f.s + c, f.p); }
+  else setCaret(f.s + f.len + f.tail, f.p, true);
+}
+
+// the caret painted: in a formula, its box shown (or brought up to date); else none
+function formulaPeek() {
+  if (PV.fb && PV.fb.editing) { if (PV.fb.box.isConnected) return; formulaHide(); }   // (the pages laid out again under it)
+  const f = PV.fb;
+  const o = PV.caret && PV.caret.file === S.file && PV.cd && !selRange() ? PV.caret.offset : -1;
+  const text = o >= 0 ? docText() : null, sp = o >= 0 ? mathSpan(text, o) : null;
+  if (!sp || o < sp.s || o > sp.e) { PV.fOff = null; formulaHide(); return; }
+  if (PV.fOff === sp.a) { formulaHide(); return; }
+  if (f && (f.a !== sp.a || f.p !== PV.cd.p || !f.el.isConnected)) formulaHide();   // (another formula, page; the pages laid out again)
+  let g = PV.fb;
+  if (!g) { g = PV.fb = formulaBox(PV.cd.p, sp, {x: PV.cd.x, y0: PV.cd.y0, y1: PV.cd.y1, v: PV.cd.v}); if (!g) return; }
+  else if (g.s !== sp.s || g.len !== sp.e - sp.s) { g.s = sp.s; g.len = sp.e - sp.s; g.tail = sp.b - sp.e; g.replace(); }
+  formulaView(g, text, o - sp.s);
 }
 
 // in Split view, scroll the source editor to the selection
@@ -2463,10 +2548,254 @@ function revealInEditor() {
   S.view.dispatch({effects: CM.EditorView.scrollIntoView(S.view.state.selection.main.head, {y: 'center'})});
 }
 
+// ---------- the LaTeX around a place: commands' groups, environments ----------
+// (braces: \{ and \} are characters, not braces; the scans go no further than SCAN_REACH)
+const SCAN_REACH = 20000;
+const escaped = (text, i) => { let n = 0; while (i - n - 1 >= 0 && text[i - n - 1] === '\\') n++; return n % 2 === 1; };
+// the { of the group that the } at z closes (-1: none near)
+function openOf(text, z) {
+  for (let i = z - 1, d = 0, lo = Math.max(0, z - SCAN_REACH); i >= lo; i--) {
+    const c = text[i];
+    if ((c !== '{' && c !== '}') || escaped(text, i)) continue;
+    if (c === '}') d++; else if (d) d--; else return i;
+  }
+  return -1;
+}
+// the } that closes the group the { at q opens (-1: none near)
+function closeOf(text, q) {
+  for (let i = q + 1, d = 0, hi = Math.min(text.length, q + SCAN_REACH); i < hi; i++) {
+    const c = text[i];
+    if ((c !== '{' && c !== '}') || escaped(text, i)) continue;
+    if (c === '{') d++; else if (d) d--; else return i;
+  }
+  return -1;
+}
+// the command whose argument the group at q is: {cs: where it starts, name}, or null (a bare group).
+// Over its other arguments, [..] and {..}, and a star: \section*[short]{..}, \textcolor{red}{..}
+function cmdOf(text, q) {
+  let i = q - 1;
+  for (let n = 0; n < 8 && i >= 0; n++) {
+    if (text[i] === '}' && !escaped(text, i)) { const o = openOf(text, i); if (o < 0) return null; i = o - 1; continue; }
+    if (text[i] === ']') { const o = text.lastIndexOf('[', i); if (o < 0 || i - o > 400) return null; i = o - 1; continue; }
+    break;
+  }
+  if (text[i] === '*') i--;
+  let e = i + 1;
+  while (i >= 0 && /[A-Za-z@]/.test(text[i])) i--;
+  if (i < 0 || text[i] !== '\\' || i + 1 === e || escaped(text, i)) return null;
+  return {cs: i, name: text.slice(i + 1, e)};
+}
+// the { of the innermost group open at offset o (-1: none near)
+function openBefore(text, o) {
+  for (let j = o - 1, d = 0, lo = Math.max(0, o - SCAN_REACH); j >= lo; j--) {
+    const c = text[j];
+    if ((c !== '{' && c !== '}') || escaped(text, j)) continue;
+    if (c === '}') d++; else if (d) d--; else return j;
+  }
+  return -1;
+}
+// the innermost command group around offset o: {cs, q, z (its }), name}, or null (plain text). Not
+// the document's environments: only a command's braces
+function groupAround(text, o) {
+  for (let i = o, n = 0; n < 6; n++) {
+    const q = openBefore(text, i);
+    if (q < 0) return null;
+    const c = cmdOf(text, q), z = closeOf(text, q);
+    if (z < 0) return null;
+    if (c && c.name !== 'begin' && c.name !== 'end') return {cs: c.cs, q, z, name: c.name};
+    i = q;   // (a bare group, an environment's name: the one around it)
+  }
+  return null;
+}
+
+// What a copy of [a, b) puts on the clipboard: the LaTeX of the selection, so that pasted it is the
+// same text, formatted the same. A command's or environment's whole text selected (a title, an
+// author, an emphasis, a list): with its command (\section{..}, \begin{itemize}..\end{itemize}).
+// Cut in part: an emphasis, a list, a formula keeps its command around the part (\textbf{..},
+// \begin{itemize}..\end{itemize}, $..$); a heading's or a title's part is its text. {text, a, b: the
+// source it stands for, whole: text is that source}
+const BLOCK_CMD = /^(?:part|chapter|(?:sub)*section|(?:sub)?paragraph|title|author|date|caption|thanks|footnote|footnotetext|address|affil|affiliation|email|institute|keywords)$/;
+const WRAP_ENV = /^(?:itemize|enumerate|description|equation|align|alignat|flalign|gather|multline|eqnarray|math|displaymath|quote|quotation|center|flushleft|flushright|verse)\*?$/;
+const LIST_ENV = /^(?:itemize|enumerate|description)$/;
+function latexCopy(text, a, b) {
+  const ENV = /\\(begin|end)\{([^}]*)\}/g;
+  // (after a command's argument at i: its further arguments, \frac{1}{2}'s {2} -- a cut takes only
+  // what was selected then: args)
+  let args = false;
+  const moreArgs = (i) => { const i0 = i; while (text[i] === '{') { const e = closeOf(text, i); if (e < 0) break; i = e + 1; } if (i > i0) args = true; return i; };
+  const envHead = (i) => { const m = /^\\begin\{[^}]*\}(?:\s*\[[^\]]*\])?(?:\{[^}]*\})*/.exec(text.slice(i, i + 400)); return i + (m ? m[0].length : 0); };
+  // the groups and environments [a, b) cuts: {cl: closed in it, opened before; op: opened in it, closed after}
+  const cuts = () => {
+    const cl = [], op = [], env = [];
+    for (let i = a; i < b; i++) {
+      const c = text[i];
+      if ((c !== '{' && c !== '}') || escaped(text, i)) continue;
+      if (c === '{') op.push({i}); else if (op.length) op.pop(); else cl.push({i});
+    }
+    ENV.lastIndex = a;
+    for (let m; (m = ENV.exec(text)) && m.index < b;) {
+      if (m.index + m[0].length > b) break;
+      if (m[1] === 'begin') env.push({i: m.index, name: m[2], end: m.index + m[0].length});
+      else if (env.length && env[env.length - 1].name === m[2] && !env[env.length - 1].cl) env.pop();
+      else env.push({i: m.index, name: m[2], end: m.index + m[0].length, cl: true});
+    }
+    // (the braces of \begin{..} and \end{..} are their own: balanced)
+    return {cl, op, ecl: env.filter((x) => x.cl), eop: env.filter((x) => !x.cl)};
+  };
+  // a selection that starts where a group's text starts, or ends where it ends: the whole of it
+  for (let n = 0; n < 12; n++) {
+    const {cl, op, ecl, eop} = cuts();
+    let moved = false;
+    for (const x of cl) {
+      const q = openOf(text, x.i); if (q < 0) continue;
+      if (!text.slice(q + 1, a).trim()) { const c = cmdOf(text, q); a = c ? c.cs : q; moved = true; break; }
+    }
+    if (!moved) for (const x of op) {
+      const z = closeOf(text, x.i); if (z < 0) continue;
+      if (!text.slice(b, z).trim()) { b = cmdOf(text, x.i) ? moreArgs(z + 1) : z + 1; moved = true; break; }
+    }
+    if (!moved) for (const x of ecl) {
+      const bi = text.lastIndexOf('\\begin{' + x.name + '}', a); if (bi < 0) continue;
+      if (!text.slice(envHead(bi), a).trim()) { a = bi; moved = true; break; }
+    }
+    if (!moved) for (const x of eop) {
+      const ei = text.indexOf('\\end{' + x.name + '}', b); if (ei < 0) continue;
+      if (!text.slice(b, ei).trim()) { b = ei + ('\\end{' + x.name + '}').length; moved = true; break; }
+    }
+    // all of a group's text selected (a title, an author, a bold phrase): with its command
+    if (!moved && !cl.length && !op.length) {
+      const q = openBefore(text, a), z = q >= 0 ? closeOf(text, q) : -1, c = q >= 0 ? cmdOf(text, q) : null;
+      if (z >= b && !text.slice(q + 1, a).trim() && !text.slice(b, z).trim() && !(c && (c.name === 'begin' || c.name === 'end'))) {
+        a = c ? c.cs : q; b = c ? moreArgs(z + 1) : z + 1; moved = true;
+      }
+    }
+    // all of a list's (a quote's, a display's) text: with its \begin and \end
+    if (!moved && !ecl.length && !eop.length) {
+      const st = [];
+      ENV.lastIndex = Math.max(0, a - SCAN_REACH);
+      for (let m; (m = ENV.exec(text)) && m.index < a;) {
+        if (m[1] === 'begin') st.push({i: m.index, name: m[2]});
+        else { const k = st.map((x) => x.name).lastIndexOf(m[2]); if (k >= 0) st.length = k; }
+      }
+      const top = st[st.length - 1], end = top ? '\\end{' + top.name + '}' : '', ei = top ? text.indexOf(end, b) : -1;
+      const lead = top ? text.slice(envHead(top.i), a).replace(/^\s*\\item\b(?:\[[^\]]*\])?/, '') : '';   // (a list's text: after its first \item)
+      if (top && WRAP_ENV.test(top.name) && ei >= 0 && !lead.trim() && !text.slice(b, ei).trim()) {
+        a = top.i; b = ei + end.length; moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+  // a formula cut: the whole of it when the cut is only its delimiters' side, else $..$ around the part
+  let mpre = '', mpost = '';
+  // ($..$, \(..\), \[..\]: a math environment is an environment above)
+  const inline = (sp) => sp && (text[sp.a] === '$' || /^\\[([]/.test(text.slice(sp.a, sp.a + 2)));
+  const ms = mathSpan(text, a), me = mathSpan(text, b);
+  const sameM = ms && me && ms.a === me.a;
+  if (inline(ms) && a === ms.e && b > a) a = Math.min(ms.b, b);   // (from the formula's end: after it)
+  else if (inline(ms) && a >= ms.s && a < ms.e) {
+    if (!text.slice(ms.s, a).trim() && !(sameM && text.slice(b, me.e).trim())) a = ms.a;
+    else mpre = text.slice(ms.a, ms.s);
+  }
+  if (inline(me) && b === me.s && b > a) b = Math.max(a, me.a);   // (to just inside a formula: before it)
+  else if (inline(me) && b > me.s && b <= me.e) {
+    if (!text.slice(b, me.e).trim() && !mpre) b = me.b;
+    else mpost = text.slice(me.e, me.b);
+  }
+  // what is still cut: kept around the part, or left out (and kept by a cut: keep)
+  const {cl, op, ecl, eop} = cuts(), drop = [], keep = [];
+  if (mpre && !sameM && ms.e >= a && ms.b <= b) keep.push([ms.e, ms.b]);
+  if (mpost && !sameM && me.a >= a && me.s <= b) keep.push([me.a, me.s]);
+  let pre = '', post = '';
+  for (const x of cl) {
+    const q = openOf(text, x.i), c = q >= 0 ? cmdOf(text, q) : null;
+    if (c && !BLOCK_CMD.test(c.name) && c.name !== 'begin' && c.name !== 'end') pre = text.slice(c.cs, q + 1) + pre;
+    else drop.push([x.i, x.i + 1]);
+    keep.push([x.i, x.i + 1]);
+  }
+  for (const x of op) {
+    const c = cmdOf(text, x.i);
+    if (c && !BLOCK_CMD.test(c.name) && c.name !== 'begin' && c.name !== 'end') post += '}';
+    else drop.push([c && c.cs >= a ? c.cs : x.i, x.i + 1]);
+    keep.push([c && c.cs >= a ? c.cs : x.i, x.i + 1]);
+  }
+  for (const x of ecl) {
+    if (WRAP_ENV.test(x.name)) pre = '\\begin{' + x.name + '}\n' + (LIST_ENV.test(x.name) && !/^\s*\\item\b/.test(text.slice(a, b)) ? '\\item ' : '') + pre;
+    else drop.push([x.i, x.end]);
+    keep.push([x.i, x.end]);
+  }
+  for (const x of eop.slice().reverse()) {   // (the innermost ended first)
+    const h = Math.min(envHead(x.i), b);
+    if (WRAP_ENV.test(x.name)) post += '\n\\end{' + x.name + '}';
+    else drop.push([x.i, h]);
+    // (a cut into a list: its first item's \item stays)
+    keep.push([x.i, h, LIST_ENV.test(x.name) && /\\item\b/.test(text.slice(h, b)) ? '\n\\item ' : '']);
+  }
+  drop.sort((u, v) => u[0] - v[0]);
+  let body = '', at = a;
+  for (const [u, v] of drop) { if (u < at) continue; body += text.slice(at, u); at = v; }
+  body += text.slice(at, b);
+  const out = mpre + pre + body + post + mpost;
+  keep.sort((u, v) => u[0] - v[0]);
+  return {text: out, a, b, whole: out === text.slice(a, b), keep, args};
+}
+
+// a paste at offset o: a formula pasted in a formula without its delimiters; a heading or an
+// environment on lines of its own
+const HEAD_RE = /^\s*\\(?:begin\{|(?:part|chapter|(?:sub)*section|(?:sub)?paragraph)\*?[\[{])/;
+function pasteFit(text, o, t) {
+  if (inMath(text, o)) {
+    const m = /^\s*(\$\$?|\\\(|\\\[)([\s\S]*?)(\$\$?|\\\)|\\\])\s*$/.exec(t);
+    if (m && !/\$|\\\(|\\\[/.test(m[2])) return m[2];
+    return t;
+  }
+  if (HEAD_RE.test(t) && !groupAround(text, o)) {   // (not in a command's braces)
+    const ls = text.lastIndexOf('\n', o - 1) + 1, le = text.indexOf('\n', o);
+    if (text.slice(ls, o).trim()) t = '\n\n' + t.replace(/^\s+/, '');
+    if (text.slice(o, le < 0 ? text.length : le).trim() && /(\}|\\end\{[^}]*\})\s*$/.test(t)) t = t.replace(/\s+$/, '') + '\n\n';
+  }
+  return t;
+}
+
+// the LaTeX the page shows at a hover that is not a paragraph's plain text: a command's group (a
+// title, an author, a caption, \textbf{..}), a formula, a citation's or reference's command; else null
+async function latexAt(e) {
+  const h = await hit(e); if (!h) return null;
+  const text = docText();
+  const f = formulaAt(h);   // (a formula: the mouse on it)
+  if (f && Math.abs(f.st.x - h.x) < 8 * SP_PER_BP && h.y >= f.st.y0 - 2 * SP_PER_BP && h.y <= f.st.y1 + 2 * SP_PER_BP) return text.slice(f.a, f.b);
+  const k = wordNear(h.pg, h.x, h.y); if (k < 0) return null;
+  const w = pageWords(h.pg)[k];
+  if (h.x < w.x0 - 3 * SP_PER_BP || h.x > w.x1 + 3 * SP_PER_BP || h.y < w.y0 - 2 * SP_PER_BP || h.y > w.y1 + 2 * SP_PER_BP) return null;
+  const al = alignPage(h.pg);
+  if (al[k] === GEN) {   // (a citation's text: its command, whole -- where TeX says its glyphs come from)
+    const sp = srcPg(h.pg), o = sp && w.ops && w.ops.length ? srcOff(sp, w.ops[0]) : -1;
+    if (o >= 0 && text[o] === '\\') {
+      const m = /^\\[A-Za-z]+\*?(?:\[[^\]]*\])*\{/.exec(text.slice(o, o + 300)), z = m ? closeOf(text, o + m[0].length - 1) : -1;
+      if (z > 0) return text.slice(o, z + 1);
+    }
+    const a = citeStop(h.pg, w, w.x0, -1), b = citeStop(h.pg, w, w.x1, 1);
+    const src = a && b && a.o < b.o ? text.slice(a.o, b.o).trim() : '';
+    return /^\\[A-Za-z]+\*?(?:\[[^\]]*\])*\{[^{}]*\}$/.test(src) ? src : null;
+  }
+  if (al[k] < 0) return null;
+  const t = srcTokens()[al[k]], g = groupAround(text, t.s);
+  return g ? text.slice(g.cs, g.z + 1) : null;
+}
+
 // ---------- keyboard and clipboard ----------
 function replaceSel(text) {
   const r = selRange();
   edit(r ? r[0] : PV.caret.offset, r ? r[1] : PV.caret.offset, text);
+}
+// a cut: what was copied gone -- the whole command when the copy was it (a title cut: no empty
+// \section{} left), else the selection
+function cutCopied(lc) {
+  if (!PV.caret) return;
+  // (the copy's part of a command, a list, a formula: their braces, \begin, \end, delimiters stay)
+  if (lc.args) { replaceSel(''); return; }   // (a \frac's numerator cut: the denominator stays)
+  let kept = '', at = lc.a;
+  for (const [u, v, x] of lc.whole ? [] : lc.keep) { if (u < at) continue; kept += docText().slice(u, v) + (x || ''); at = v; }
+  PV.anchor = null; edit(lc.a, lc.b, kept); drawSelection();
 }
 
 // a paste (Ctrl+V, the menu) replaces the selection -- unless it is the selection's own text, as
@@ -2475,7 +2804,11 @@ function replaceSel(text) {
 function pasteText(t) {
   if (!t || !PV.caret) return;
   t = t.replace(/\r\n?/g, '\n');
-  const r = selRange();
+  const r = selRange(), text = docText();
+  // (the selection's own copy -- with its command, \section{..}: pasted after what it stands for)
+  const lc = r ? latexCopy(text, r[0], r[1]) : null;
+  if (lc && (lc.text === t || text.slice(r[0], r[1]) === t)) { const at = lc.text === t ? lc.b : r[1]; edit(at, at, pasteFit(text, at, t)); return; }
+  t = pasteFit(text, r ? r[0] : PV.caret.offset, t);
   if (r && S.view.state.sliceDoc(r[0], r[1]) === t) edit(r[1], r[1], t);
   else replaceSel(t);
 }
@@ -2899,8 +3232,18 @@ async function keyDown(e) {
     }
     case 'Backspace': e.preventDefault(); if (selRange()) replaceSel(''); else if (o > 0) edit(o - 1, o, ''); return;
     case 'Delete': e.preventDefault(); if (selRange()) replaceSel(''); else if (o < n) edit(o, o + 1, ''); return;
-    case 'Enter': e.preventDefault(); replaceSel('\n\n'); return;
-    case 'Escape': e.preventDefault(); PV.anchor = null; drawSelection(); return;
+    case 'Enter':
+      e.preventDefault();
+      if (!selRange() && !e.shiftKey) formulaPeek();   // (the box for the formula the caret is in now)
+      if (PV.fb && !PV.fb.editing && !selRange() && !e.shiftKey) {   // (into the formula's box: the formula as the text is now)
+        const f = PV.fb, sp = mathSpan(docText(), o);
+        if (sp && sp.a === f.a && o >= sp.s && o <= sp.e) { f.s = sp.s; f.len = sp.e - sp.s; f.tail = sp.b - sp.e; formulaEdit(f, o - sp.s); return; }
+      }
+      replaceSel('\n\n'); return;
+    case 'Escape':
+      e.preventDefault();
+      if (PV.fb && !PV.fb.editing) { PV.fOff = PV.fb.a; formulaHide(); }   // (the formula's box closed)
+      PV.anchor = null; drawSelection(); return;
     case 'Tab': e.preventDefault(); return;
   }
 }
@@ -3027,8 +3370,8 @@ function bindPages() {
   kb.addEventListener('beforeinput', (e) => {
     if (e.inputType === 'deleteContentBackward' && !kb.value && !e.isComposing) { e.preventDefault(); keyDown({key: 'Backspace', preventDefault() {}}); }
   });
-  kb.addEventListener('copy', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); e.clipboardData.setData('text/plain', S.view.state.sliceDoc(r[0], r[1])); });
-  kb.addEventListener('cut', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); e.clipboardData.setData('text/plain', S.view.state.sliceDoc(r[0], r[1])); replaceSel(''); });
+  kb.addEventListener('copy', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); e.clipboardData.setData('text/plain', latexCopy(docText(), r[0], r[1]).text); });
+  kb.addEventListener('cut', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); const lc = latexCopy(docText(), r[0], r[1]); e.clipboardData.setData('text/plain', lc.text); cutCopied(lc); });
   kb.addEventListener('paste', (e) => {
     e.preventDefault();
     const d = e.clipboardData, h = d.getData('text/plain') ? '' : d.getData('text/html');   // (a copy with HTML only: its text)
