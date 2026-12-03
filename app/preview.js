@@ -1543,10 +1543,79 @@ function pageStops(pg) {
       list.push({o: q + 1, x: w.x1 + size, v: w.v, y0: w.y0, y1: w.y1, k: best, gap: true});   // (gap: a stop between tokens, gapStopAt)
     }
   }
+  if (sp) blockStops(text, ws, al, sp, list);
   list.sort((a, b) => a.o - b.o);
   pg.stops = {text, list, st};
   return list;
 }
+// Stops a word processor has and the words do not give: after a displayed formula (after its last
+// line's last glyph, its number: the caret after the display -- Enter there starts a new paragraph;
+// disp: where a click puts it there, right of the formula), and in an empty list item (after its
+// bullet or number, where its text would start)
+const DISP_RE = /\\begin\{((?:equation|align|alignat|flalign|gather|multline|eqnarray|displaymath)\*?)\}|\\\[/g;
+function blockStops(text, ws, al, sp, list) {
+  const disp = /\\begin\{(?:equation|align|alignat|flalign|gather|multline|eqnarray|displaymath)|\\\[/.test(text);
+  const item = /\\item(?:\[[^\]\n]*\])?[ \t]*\n[ \t]*(?:\\item|\\end|\n)/.test(text);
+  if (!disp && !item) return;
+  // (the page's glyphs where TeX says they come from)
+  const G = [];
+  ws.forEach((w, k) => {
+    const add = (g) => { const so = srcOff(sp, g.op); if (so >= 0) G.push({so, x0: g.x0, x1: g.x1, v: g.v, y0: g.y0, y1: g.y1, k}); };
+    for (const g of w.lead || []) add(g);
+    const cs = [...w.t];
+    if (w.ops && w.ops.length === cs.length && w.nx && w.nx.length === cs.length + 1)
+      w.ops.forEach((op, i) => { const so = srcOff(sp, op); if (so >= 0) G.push({so, x0: w.nx[i], x1: w.nx[i + 1], v: w.v, y0: w.y0, y1: w.y1, k}); });
+    for (const g of w.after || []) add(g);
+  });
+  if (!G.length) return;
+  // (by source offset: a display's or an item's glyphs found by bisection; only the source this
+  // page shows is scanned -- a long document's other displays cost nothing)
+  G.sort((u, w) => u.so - w.so);
+  const minSo = G[0].so, maxSo = G[G.length - 1].so;
+  const from = (o) => { let lo = 0, hi = G.length; while (lo < hi) { const m = (lo + hi) >> 1; if (G[m].so < o) lo = m + 1; else hi = m; } return lo; };
+  const within = (a, b) => { const out = []; for (let i = from(a); i < G.length && G[i].so < b; i++) out.push(G[i]); return out; };
+  if (disp) {
+    DISP_RE.lastIndex = Math.max(0, minSo - 5000);
+    for (let m; (m = DISP_RE.exec(text)) && m.index <= maxSo;) {
+      if (escaped(text, m.index)) continue;
+      const close = m[1] ? '\\end{' + m[1] + '}' : '\\]', ce = text.indexOf(close, m.index + m[0].length);
+      if (ce < 0) continue;
+      const be = ce + close.length;
+      DISP_RE.lastIndex = be;
+      if (be < minSo) continue;
+      const gs = within(m.index, be);
+      if (!gs.length) continue;
+      // (its last row: the glyphs level with the one TeX made last -- the number, the closing comma)
+      let last = gs[0]; for (const g of gs) if (g.so > last.so || (g.so === last.so && g.x1 > last.x1)) last = g;
+      const row = gs.filter((g) => g.y1 >= last.y0 && g.y0 <= last.y1);
+      let r = last; for (const g of row) if (g.x1 > r.x1) r = g;
+      let xc = -Infinity, x0 = Infinity, y0 = Infinity, y1 = -Infinity;
+      for (const g of gs) { if (g.so < ce) xc = Math.max(xc, g.x1); x0 = Math.min(x0, g.x0); y0 = Math.min(y0, g.y0); y1 = Math.max(y1, g.y1); }
+      // (its column's right edge: the text lines just above and below it, in its column -- a click
+      // in the next column is not after it)
+      let xr = r.x1;
+      const h = last.y1 - last.y0;
+      for (const w of ws) if (w.x0 <= xc && w.x1 >= x0 && w.v > y0 - 3 * h && w.v < y1 + 3 * h) xr = Math.max(xr, w.x1);
+      let ry0 = Infinity, ry1 = -Infinity; for (const g of row) { ry0 = Math.min(ry0, g.y0); ry1 = Math.max(ry1, g.y1); }
+      list.push({o: be, x: r.x1, v: last.v, y0: ry0, y1: ry1, k: r.k, gap: true, disp: {y0, y1, xc, xr}});
+    }
+  }
+  if (item) {
+    const re = /\\item(?:\[[^\]\n]*\])?([ \t]*)(?=\n[ \t]*(?:\\item|\\end|\n))/g;
+    re.lastIndex = Math.max(0, minSo - 200);
+    for (let m; (m = re.exec(text)) && m.index <= maxSo;) {
+      if (escaped(text, m.index)) continue;
+      const lab = within(m.index, m.index + m[0].length).filter((g) => al[g.k] < 0);   // (its bullet: made by \item)
+      if (!lab.length) continue;
+      let b = lab[0]; for (const g of lab) if (g.x1 > b.x1) b = g;
+      // (its text would start where another item's does: as far from its own label)
+      let gap = (b.y1 - b.y0) * 0.5;
+      for (let k = 0; k + 1 < ws.length; k++) if (al[k] < 0 && al[k + 1] >= 0 && ws[k].t === ws[b.k].t && ws[k + 1].line === ws[k].line && k !== b.k) { gap = ws[k + 1].x0 - ws[k].x1; break; }
+      list.push({o: m.index + m[0].length, x: b.x1 + gap, v: b.v, y0: b.y0, y1: b.y1, k: b.k, gap: true});
+    }
+  }
+}
+
 // commands that print no glyph of their own (\left: its delimiter is the next source character)
 const NO_GLYPH = new Set(['begin', 'end', 'centering', 'raggedright', 'raggedleft', 'bf', 'it', 'em', 'rm', 'sf', 'tt', 'sc', 'sl', 'up', 'md', 'normalfont',
   'tiny', 'scriptsize', 'footnotesize', 'small', 'normalsize', 'large', 'Large', 'LARGE', 'huge', 'Huge', 'par', 'newline', 'linebreak',
@@ -1946,6 +2015,15 @@ async function drawCaret(scroll) {
   // synchronous fast path when the caret's page is already parsed (zero microtask delay on keystrokes)
   // between words (after a ";", after a citation): its stop there (pageStops)
   // (also in a word the page shows elsewhere than its alignment: a formula's letter)
+  // (on a line of the source with nothing on it -- a new paragraph Enter made, not typed in yet --:
+  // a line of its own on the page, below what comes before it)
+  const vp = blankLine(docText(), want) ? virtualAt(want, near || 1) : null;
+  if (vp) {
+    PV.nearHint = null; PV.caret.p = vp.p; PV.cd = vp;
+    paintCaret();
+    if (scroll) scrollToPage(vp.p, vp.y0 * pageScale(vp.p));
+    return;
+  }
   const toks = srcTokens(), ti = tokIndexAt(toks, want), tk = toks[ti];
   const gs = gapStopAt(want, near || 1, tk && tk.s <= want && want <= tk.e ? ti : -1);
   if (gs) {
@@ -1970,6 +2048,39 @@ async function drawCaret(scroll) {
   schedulePrep();
   paintCaret();
   if (scroll) scrollToPage(pos.p, g.y0 * pageScale(pos.p));
+}
+
+// is offset o on a line of text with nothing but spaces?
+function blankLine(text, o) {
+  const ls = text.lastIndexOf('\n', o - 1) + 1, le = text.indexOf('\n', o);
+  return !text.slice(ls, le < 0 ? text.length : le).trim();
+}
+// where a caret at o shows when the page has nothing there yet (an empty paragraph): a line below the
+// last stop before o, at the left edge of the lines around it -- {p, x, y0, y1, v, ...} as PV.cd, or null
+function virtualAt(o, near) {
+  let best = null;
+  for (const p of [near, near - 1, near + 1]) {
+    if (!p || p < 1 || p > PV.pages) continue;
+    const pg = pageNow(PV.hashes[p]); if (!pg) continue;
+    const L = pageStops(pg); if (!L.length) continue;
+    let lo = 0, hi = L.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (L[m].o < o) lo = m + 1; else hi = m; }
+    if (lo > 0 && (!best || L[lo - 1].o > best.b.o)) best = {p, pg, b: L[lo - 1], a: lo < L.length ? L[lo] : null};
+  }
+  if (!best) return null;
+  const {p, pg, b, a} = best, ws = pageWords(pg);
+  // (a line's left edge: its first word -- words of the same line, before it in reading order)
+  const lineStart = (k) => { let j = k; while (j > 0 && ws[j - 1].line === ws[k].line) j--; return ws[j].x0; };
+  const wb = ws[b.k]; if (!wb) return null;
+  const h = b.y1 - b.y0;
+  let x = lineStart(b.k);
+  if (a && ws[a.k] && a.v > b.v && a.v - b.v < 8 * h) x = Math.min(x, lineStart(a.k));
+  // (the line after: the page's own distance between lines)
+  const vs = [...new Set(ws.map((w) => Math.round(w.v)))].sort((u, w) => u - w), ds = [];
+  for (let i = 1; i < vs.length; i++) { const d = vs[i] - vs[i - 1]; if (d > 0.8 * h && d < 2.5 * h) ds.push(d); }
+  ds.sort((u, w) => u - w);
+  const skip = ds.length ? ds[ds.length >> 1] : 1.2 * h, v = b.v + skip;
+  return {p, x, y0: v - (b.v - b.y0), y1: v + (b.y1 - b.v), v, f: wb.f, h: PV.hashes[p], nx: null, m: wb.m, virt: true};
 }
 
 function paintCaret() {
@@ -2212,6 +2323,10 @@ async function offsetAt(e, allowRemote) {
     const r = at(k);
     return r.loc ? r : null;
   };
+  // (right of a displayed formula, or on its number: the caret after the display -- blockStops)
+  for (const s of pageStops(h.pg)) {
+    if (s.disp && h.y >= s.disp.y0 && h.y <= s.disp.y1 && h.x > s.disp.xc + SP_PER_BP && h.x <= s.disp.xr + 4 * SP_PER_BP) return {offset: s.o, p: h.p, near: {p: h.p, x: s.x, v: s.v}};
+  }
   const k = wordNear(h.pg, h.x, h.y);
   if (k < 0) return nearest();
   if (alignPage(h.pg)[k] === GEN) {   // (text a command made, a citation's: the caret before or after the command)
@@ -2219,7 +2334,18 @@ async function offsetAt(e, allowRemote) {
     return s ? {offset: s.o, p: h.p, near: {p: h.p, x: s.x, v: s.v}} : nearest();
   }
   const r = at(k);
-  if (r.loc) return r;
+  if (r.loc) {
+    // (right of the word, on the punctuation after it: the caret after that, as the click is nearer)
+    if (h.x > ws[k].x1 && r.offset !== undefined) {
+      const o2 = pastPunct(h.pg, r.offset, ws[k].line);
+      if (o2 > r.offset) {
+        let best = null;
+        for (const s of pageStops(h.pg)) if (s.o > r.offset && s.o <= o2 && ws[s.k] && ws[s.k].line === ws[k].line && Math.abs(s.x - h.x) < Math.abs(ws[k].x1 - h.x) && (!best || Math.abs(s.x - h.x) < Math.abs(best.x - h.x))) best = s;
+        if (best) return {offset: best.o, p: h.p, near: {p: h.p, x: best.x, v: best.v}};
+      }
+    }
+    return r;
+  }
   // (a glyph of a formula that is no word of the source -- a displayed equation's, mgv of
   // \frac{m g v}{\eta} --: the caret into the formula, at the stop clicked, so its box shows)
   // (only when that stop is on the clicked word itself: a word of another file, a section number
@@ -2362,7 +2488,7 @@ async function contextMenu(e) {
   m.id = 'pvmenu'; m.tabIndex = -1; m.setAttribute('role', 'menu');
   m.innerHTML = (H ? item('revert', 'Undo this change', true) + `<div class="sub">${showOld(H)}</div><div class="sep"></div>` : '') +
     item('cut', 'Cut', !!r, 'X') + item('copy', 'Copy', !!r, 'C') + item('paste', 'Paste', on, 'V') + '<div class="sep"></div>' +
-    item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A');
+    item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A') + styleItems(item, on);
   document.body.appendChild(m);
   const w = m.offsetWidth, h = m.offsetHeight, my = e.menuY != null ? e.menuY : e.clientY;   // (by touch: under the finger's word)
   Object.assign(m.style, {left: Math.max(4, Math.min(e.clientX, innerWidth - w - 4)) + 'px',
@@ -2372,6 +2498,17 @@ async function contextMenu(e) {
   m.addEventListener('contextmenu', (ev) => ev.preventDefault());
   m.addEventListener('mousemove', (ev) => { const it = ev.target.closest('.it:not(.off)'); if (it && document.activeElement !== it) it.focus({preventScroll: true}); });
   m.addEventListener('click', (ev) => { const it = ev.target.closest('.it:not(.off)'); if (it) menuDo(it.dataset.a, e, c, at); });
+}
+
+// the menu's styles for the paragraph at the caret: Section, Subsection, Subsubsection, Normal text
+// (a slide's text: Slide title) -- the one it has now marked, those it cannot have off
+function styleItems(item, on) {
+  const t = on ? styleTarget(docText(), PV.caret.offset, selRange()) : null;
+  if (!t) return '';
+  if (t.kind === 'slide') return '<div class="sep"></div>' + item('style-slide', 'Slide title', true);
+  const now = t.kind === 'head' ? HEAD_LEVEL.indexOf(t.name) : 0;
+  const one = (lv, label) => item('style' + lv, (lv === now ? '✓ ' : '') + label, lv !== now && (lv > 0 || t.kind === 'head'));
+  return '<div class="sep"></div>' + one(1, 'Section') + one(2, 'Subsection') + one(3, 'Subsubsection') + one(0, 'Normal text');
 }
 
 // the menu by keyboard: arrows (Home, End) choose, Enter or Space does it, Escape or Tab closes it
@@ -2410,6 +2547,8 @@ async function menuDo(a, e, c, at) {
     while (s < end && /\s/.test(t[s])) s++;
     while (end > s && /\s/.test(t[end - 1])) end--;
     PV.anchor = s; setCaret(end, PV.caret.p, true);
+  } else if (a.startsWith('style')) {
+    applyStyle(a === 'style-slide' ? -1 : +a.slice(5));
   } else if (a === 'all') {   // (the view stays where it is)
     const n = S.view.state.doc.length;
     PV.anchor = 0; PV.caret = {offset: n, p: PV.caret.p, file: S.file};
@@ -2672,9 +2811,28 @@ function formulaBox(p, sp, st) {
     const w = box.offsetWidth || 260, l = parseFloat(box.style.left) || 0;
     if (l + w > el.clientWidth - 4) box.style.left = Math.max(4, el.clientWidth - 4 - w) + 'px';
   };
+  // (the box in the view: a formula near the view's bottom (or top) has its box under it out of sight
+  // -- the pages scroll, by as little as shows it (the formula itself kept in view) --; only for a
+  // formula that is in view: one scrolled away from is left where it is)
+  // (where it is once a glide on its way ends: the caret's own, to a formula just past the view's
+  // edge; the view: the visual viewport's part of it -- a phone's keyboard covers the rest)
+  f.reveal = () => {
+    const pages = $('#pages'); if (!pages || !box.isConnected || PV.fb !== f) return;
+    const b = pages.getBoundingClientRect(); if (!b.height) return;
+    const vv = window.visualViewport, top0 = vv ? Math.max(b.top, vv.offsetTop) : b.top, bot0 = vv ? Math.min(b.bottom, vv.offsetTop + vv.height) : b.bottom;
+    const lastHl = f.more.length ? f.more[f.more.length - 1] : hl;
+    const r = box.getBoundingClientRect(), h = hl.getBoundingClientRect(), hz = lastHl.getBoundingClientRect();
+    const cur = PV.glide ? PV.glide.to : pages.scrollTop, off = cur - pages.scrollTop;
+    if (hz.bottom - off < top0 || h.top - off > bot0) return;
+    const top = Math.min(r.top, h.top) - off, bottom = r.bottom - off;
+    let d = bottom > bot0 - 12 ? bottom - (bot0 - 12) : 0;
+    if (top - d < top0 + 30) d = top - (top0 + 30);   // (30: as the caret's own scroll keeps it)
+    if (Math.abs(d) >= 1) glideTo(pages, cur + d);
+  };
   f.replace = () => { clearTimeout(f.again); f.again = setTimeout(() => { if (PV.fb === f) f.place(false); }, 700); };
   el.append(hl, box);
   f.place(true);
+  requestAnimationFrame(() => f.reveal());   // (once its view or LaTeX box is in it)
   return f;
 }
 
@@ -2726,6 +2884,7 @@ function formulaEdit(f, c) {
     ta.style.height = 'auto'; ta.style.height = Math.min(220, ta.scrollHeight + 2) + 'px';
     ta.style.width = Math.max(240, Math.min(f.el.clientWidth - 16, (Math.max(...ta.value.split('\n').map(l => l.length)) + 3) * 7.6)) + 'px';
     f.keepIn();
+    requestAnimationFrame(() => f.reveal());   // (a line more: still in view)
   };
   f.put = (v) => {   // (the formula's LaTeX in the source: edit() needs a caret in this file)
     if (!PV.caret || PV.caret.file !== S.file) PV.caret = {offset: f.s, p: f.p, file: S.file};
@@ -3037,7 +3196,10 @@ function replaceSel(text) {
   // (a selection over markup -- part of a heading and the text before it --: deleted as Backspace
   // deletes it, the commands whole, then the text typed where that leaves the caret)
   if (r && r[1] > r[0] && !plainSpan(r[0], r[1])) { deleteSel(text); return; }
-  edit(r ? r[0] : PV.caret.offset, r ? r[1] : PV.caret.offset, text);
+  // (a letter typed just after a command's name -- in an empty \item -- : a space between, so the
+  // name stays the command's)
+  const a = r ? r[0] : PV.caret.offset, d = sepName(docText(), {a, b: r ? r[1] : a, ins: text, caret: a + text.length});
+  edit(d.a, d.b, d.ins);
 }
 // a cut: what was copied gone -- the whole command when the copy was it (a title cut: no empty
 // \section{} left), else the selection
@@ -3383,15 +3545,27 @@ function moveTo(offset, shift) {
 
 // the line above/below (dir), or the start/end (edge) of the caret's line
 async function lineTarget(dir, edge) {
+  // (a caret on a line of its own the page does not have yet -- virtualAt --: up to what is before
+  // it, down to what is after it)
+  if (PV.cd && PV.cd.virt) {
+    if (edge) return null;
+    const pg = pageNow(PV.hashes[PV.cd.p]), L = pg ? pageStops(pg) : [], o = PV.caret.offset;
+    const s = dir < 0 ? L.filter((x) => x.o < o).pop() : L.find((x) => x.o > o);
+    return s ? s.o : null;
+  }
   if (edge) {
     const pos = await posOf(PV.caret.offset, PV.cd && PV.cd.p); if (!pos) return null;
     const pg = pos.pg, ws = pageWords(pg), g = xyOf(pg, pos.k, pos.c);
+    // (End on a displayed formula's line: after the display -- blockStops)
+    if (edge > 0) { const d = pageStops(pg).find((s) => s.disp && ws[s.k] && ws[s.k].line === g.line); if (d) return d.o; }
     const ks = ws.map((u, k) => k).filter(k => ws[k].line === g.line);
     const al = alignPage(pg);
     for (const k of edge < 0 ? ks : ks.slice().reverse()) {
       if (al[k] === GEN) continue;
       const loc = locateLocal(pg, k);
-      if (loc) return edge < 0 ? loc.start : loc.end;
+      if (!loc) continue;
+      if (edge < 0) return loc.start;
+      return pastPunct(pg, loc.end, g.line);
     }
     return null;
   }
@@ -3419,8 +3593,29 @@ async function lineTarget(dir, edge) {
     const pg2 = await getPage(PV.hashes[p2]); if (pg2) r = best(pg2, () => true);
   }
   if (!r) return null;
+  // (an empty paragraph between here and there -- Enter's, not typed in yet --: to it first)
+  const ep = emptyPara(text, Math.min(PV.caret.offset, r.o), Math.max(PV.caret.offset, r.o));
+  if (ep >= 0) return ep;
   PV.caret.p = p2; PV.vgoal = {o: r.o, x: gx, text};
   return r.o;
+}
+// o, a word's end on the page's line `line`: on past the punctuation after it there ("power|." -> "power.|")
+function pastPunct(pg, o, line) {
+  const text = docText(), ws = pageWords(pg);
+  let best = o;
+  for (const s of pageStops(pg)) {
+    if (s.o > best && s.o - o < 12 && ws[s.k] && ws[s.k].line === line && /^[.,;:!?)\]'"’”}]*$/.test(text.slice(o, s.o))) best = s.o;
+  }
+  return best;
+}
+// an empty paragraph in text between lo and hi -- two blank lines or more in a row: the second's
+// start when there are three (Enter in a paragraph's text: between a blank line before and after),
+// else the first's -- its offset, or -1
+function emptyPara(text, lo, hi) {
+  const m = /\n((?:[ \t]*\n){2,})/.exec(text.slice(lo, hi));
+  if (!m) return -1;
+  const runs = m[1].split('\n').length - 1, first = lo + m.index + 1;
+  return runs >= 3 ? text.indexOf('\n', first) + 1 : first;
 }
 
 // word boundaries for Ctrl+arrows: starts of the words that show on the page
@@ -3806,6 +4001,271 @@ function deleteSel(ins = '') {
   if (ins) { const o = PV.caret.offset, d = sepName(docText(), {a: o, b: o, ins, caret: o + ins.length}); edit(d.a, d.b, d.ins); }
 }
 
+// ---------- Enter on the pages: what a word processor makes of it ----------
+// Enter at offset o with the caret on the pages: in a paragraph a new paragraph (what is after the
+// caret with it; in \emph{..} the emphasis on both sides); in a list item a new item (in an empty last
+// one: out of the list, a paragraph after it -- an empty only one: no list); in a section's title at
+// its end a new paragraph after the heading, at its start one before it, in its middle the heading in
+// two; in a slide's or a block's title a paragraph after it; just after a displayed formula, a list
+// or an environment a new paragraph after it; in an aligned display (align, gather) a new row; in a
+// title, an author, an address a new line (\\). Shift+Enter: a line break (\\). A new paragraph is a
+// line of its own in the source, empty -- the caret shows on a line of its own on the page
+// (virtualAt) until something is typed. -> {a, b, ins, caret}, or null (in a formula: its box; a
+// table, a caption, the preamble: nothing)
+const ROWS_ENV = /^(?:align|alignat|flalign|gather|multline|eqnarray)\*?$/;
+const LINE_CMD = /^(?:title|subtitle|author|date|address|signature|institute|location|telephone|name)$/;
+const WRAP_CMD = /^(?:emph|textbf|textit|textsl|textsc|texttt|textsf|textrm|textup|textmd|textnormal|underline|uline|textcolor|colorbox|hl)$/;
+const VERB_ENV = /^(?:verbatim|lstlisting|minted|Verbatim|alltt)\*?$/;
+const HEAD_CMD = /^(?:frametitle|framesubtitle|opening)$/;   // (a title of its own, not a section's: a paragraph after it)
+const TITLE_ENV = /^(?:frame|block|alertblock|exampleblock|letter)$/;   // (\begin{frame}{Title}: its {..} shown as a title)
+// the list (itemize, ...) offset o is directly in: {name, bs: its \begin, es: its \end, ee: after it,
+// items: its \item's offsets}, or null
+function listAt(text, o) {
+  const st = [], R = /\\(begin|end)\{([^}]*)\}/g;
+  R.lastIndex = Math.max(0, o - SCAN_REACH);
+  for (let m; (m = R.exec(text)) && m.index < o;) {
+    if (m[1] === 'begin') st.push({name: m[2], i: m.index, s: m.index + m[0].length});
+    else { const k = st.map((x) => x.name).lastIndexOf(m[2]); if (k >= 0) st.length = k; }
+  }
+  const top = st[st.length - 1];
+  if (!top || !LIST_ENV.test(top.name)) return null;
+  const items = [], R2 = /\\(begin|end)\{([^}]*)\}|\\item(?![A-Za-z@])/g;
+  let d = 0;
+  R2.lastIndex = top.s;
+  for (let m; (m = R2.exec(text));) {
+    if (escaped(text, m.index)) continue;
+    if (m[1] === 'begin') d++;
+    else if (m[1] === 'end') { if (!d) return {name: top.name, bs: top.i, es: m.index, ee: m.index + m[0].length, items}; d--; }
+    else if (!d) items.push(m.index);
+  }
+  return null;
+}
+// the groups around o, innermost first: [{q, z, c}] (c: cmdOf, null for a bare group)
+function groupsAround(text, o) {
+  const out = [];
+  for (let i = o, n = 0; n < 12; n++) {
+    const q = openBefore(text, i); if (q < 0) break;
+    const z = closeOf(text, q); if (z < 0 || z < o) break;
+    out.push({q, z, c: cmdOf(text, q)});
+    i = q;
+  }
+  return out;
+}
+function pageEnter(text, o, shift) {
+  if (inCmdName(text, o)) return null;
+  const bd = text.indexOf('\\begin{document}');
+  if (bd < 0 || o <= bd + 16) return null;   // (the preamble)
+  const env = envAt(text, o);
+  if (VERB_ENV.test(env)) return {a: o, b: o, ins: '\n', caret: o + 1};
+  // (a new paragraph after offset E -- a heading's end, a display's, a list's --: a line of its own,
+  // empty, and what followed E a paragraph of its own after it)
+  const paraAfter = (E) => {
+    for (let m; (m = /^[ \t]*\\label\{[^}\n]*\}/.exec(text.slice(E)));) E += m[0].length;
+    let e = E; while (text[e] === ' ' || text[e] === '\t') e++;
+    return {a: E, b: e, ins: '\n\n' + (e >= text.length || text[e] === '\n' ? '' : '\n'), caret: E + 1};
+  };
+  // (the innermost environment's text starts at envS: a group opened before it is not split here)
+  let envS = 0;
+  {
+    const st = [], R = /\\(begin|end)\{([^}]*)\}/g;
+    R.lastIndex = Math.max(0, o - SCAN_REACH);
+    for (let m; (m = R.exec(text)) && m.index < o;) {
+      if (m[1] === 'begin') st.push(m.index + m[0].length);
+      else st.pop();
+    }
+    if (st.length) envS = st[st.length - 1];
+  }
+  if (inMath(text, o)) {
+    // (at a display's end -- nothing but spaces or its closing comma after the caret --: a paragraph after it)
+    const de = /^[\s.,;]*(\\end\{([^}]*)\}|\\\])/.exec(text.slice(o, o + 200));
+    if (de && !shift && !ROWS_ENV.test(env) && (!de[2] || MATH_ENVS.test(de[2])) && !/^math$/.test(de[2] || '')) return paraAfter(o + de[0].length);
+    // (in align, gather: a new row -- not inside a group or \left( .. \right): its box then)
+    if (ROWS_ENV.test(env) && !groupsAround(text, o).some((g) => g.q >= envS) && !lrCut(text, envS, o)) return {a: o, b: o, ins: ' \\\\\n', caret: o + 4};
+    return null;
+  }
+  // just after a display, a list, an environment: a paragraph after it
+  const em = /\\end\{([^}]*)\}[ \t]*$|\\\][ \t]*$/.exec(text.slice(Math.max(0, o - 60), o));
+  if (em) {
+    if (em[1] && /^(?:document|frame|letter|columns?|column)$/.test(em[1])) return null;
+    return shift ? null : paraAfter(o - (em[0].length - em[0].trimEnd().length));
+  }
+  // in a group: a heading's title, a title's, an emphasis (groups opened in this environment)
+  const gs = groupsAround(text, o).filter((g) => g.q >= envS);
+  const wraps = [];
+  let note = false;
+  for (const g of gs) {
+    const c = g.c;
+    if (!c && !inMath(text, g.q)) { wraps.push(g); continue; }   // ({\bf ..})
+    if (c && WRAP_CMD.test(c.name)) { wraps.push(g); continue; }
+    let kind = null;
+    if (c && (SECT_CMD.test(c.name) || HEAD_CMD.test(c.name))) kind = 'head';
+    else if (c && c.name === 'begin') {
+      const m = /^\\begin\{([^}]*)\}/.exec(text.slice(c.cs));
+      if (m && c.cs + m[0].length <= g.q && TITLE_ENV.test(m[1])) kind = m[1] === 'letter' ? 'line' : 'title';
+    } else if (c && LINE_CMD.test(c.name)) kind = 'line';
+    else if (c && NOTE_CMD.test(c.name)) { note = true; break; }   // (a footnote: paragraphs in it, as in the text)
+    if (!kind) return null;   // (a caption, a box, a table's cell: no new paragraph in it)
+    if (kind === 'line' || shift) return text.slice(g.q + 1, o).trim() ? {a: o, b: o, ins: '\\\\ ', caret: o + 3} : null;
+    const before = text.slice(g.q + 1, o).trim(), after = text.slice(o, g.z).trim();
+    if (!after) {   // (at its end: a paragraph after it, and after its further arguments -- \begin{frame}{T}{S})
+      let E = g.z + 1;
+      while (text[E] === '{') { const z2 = closeOf(text, E); if (z2 < 0) break; E = z2 + 1; }
+      return paraAfter(E);
+    }
+    if (!before) {   // (at its start: an empty paragraph before it -- not before a slide, a block: outside it)
+      if (kind === 'title') return null;
+      const ls = text.lastIndexOf('\n', c.cs - 1) + 1;
+      return text.slice(ls, c.cs).trim() ? null : {a: ls, b: ls, ins: '\n\n', caret: ls};
+    }
+    if (SECT_CMD.test(c.name) && !wraps.length) {   // (in its middle: two headings)
+      const head = text.slice(c.cs, g.q + 1).replace(/\[[^\]]*\]/, '');
+      let a = o, b = o; while (a > g.q + 1 && /[ \t]/.test(text[a - 1])) a--; while (b < g.z && /[ \t]/.test(text[b])) b++;
+      return {a, b, ins: '}\n\n' + head, caret: a + 3 + head.length};
+    }
+    return null;
+  }
+  // (an emphasis split in two: closed before the break, opened again after it -- a bare group with
+  // the declarations it starts with, {\color{red} ..}, {\large\bfseries ..})
+  let close = '', open = '';
+  for (const g of wraps) {
+    close += '}';
+    let o2 = '';
+    if (g.c) o2 = text.slice(g.c.cs, g.q + 1);
+    else {
+      const d = (/^(?:\s*\\[A-Za-z@]+\*?(?:\[[^\]\n]*\]|\{[^{}\n]*\})*)*/.exec(text.slice(g.q + 1)) || [''])[0].replace(/\s+/g, ' ').trim();
+      o2 = '{' + d + (/\\[A-Za-z@]+\*?$/.test(d) ? ' ' : '');
+    }
+    open = o2 + open;
+  }
+  if (TABLE_ENV.test(env) && !note) return null;   // (a table's cell: nothing -- Shift+Enter neither, it would end the row)
+  let a = o, b = o; while (a > 0 && /[ \t]/.test(text[a - 1])) a--; while (b < text.length && /[ \t]/.test(text[b])) b++;
+  if (shift) {   // (a line break: not where no line has begun -- a paragraph's start, an item's, after a heading)
+    const pre = text.slice(Math.max(0, o - 600), o).trimEnd();
+    if (!pre || /(?:\n[ \t]*\n|\\item(?:\[[^\]\n]*\])?|\\begin\{[^}]*\}(?:\[[^\]\n]*\])?(?:\{[^{}\n]*\})*|\\end\{[^}]*\}|\\maketitle|\\\\|\\par|\\(?:part|chapter|(?:sub)*section|(?:sub)?paragraph|frametitle|framesubtitle|opening)\*?(?:\[[^\]\n]*\])?\{[^{}\n]*\}(?:\\label\{[^}\n]*\})*)$/.test(pre)) return null;
+    return {a: o, b: o, ins: '\\\\\n', caret: o + 3};
+  }
+  // in a list: a new item (not in a footnote of an item: a paragraph there)
+  const L = LIST_ENV.test(env) && !note ? listAt(text, o) : null;
+  if (L) {
+    let j = -1; for (let i = 0; i < L.items.length; i++) if (L.items[i] < o) j = i;
+    if (j < 0) return null;
+    const it = L.items[j], cs = it + /^\\item(?:\[[^\]]*\])?[ \t]*/.exec(text.slice(it))[0].length;
+    if (o < cs - (/[ \t]$/.test(text.slice(it, cs)) ? 1 : 0)) return null;   // (in a description's label)
+    const end = j + 1 < L.items.length ? L.items[j + 1] : L.es, ls = text.lastIndexOf('\n', it - 1) + 1;
+    const indent = /^[ \t]*/.exec(text.slice(ls))[0];
+    if (!text.slice(cs, end).trim() && j === L.items.length - 1 && !wraps.length) {   // (an empty last item: out of the list)
+      const lb = text.lastIndexOf('\n', L.bs - 1) + 1;
+      if (L.items.length === 1) {   // (the only one: no list, an empty paragraph where it was -- what is before it on its line stays)
+        let e = L.ee; while (text[e] === ' ' || text[e] === '\t') e++;
+        const a1 = text.slice(lb, L.bs).trim() ? L.bs : lb;
+        return {a: a1, b: e, ins: '', caret: a1};
+      }
+      const a0 = text.slice(ls, it).trim() ? it : ls, lsEnd = text.lastIndexOf('\n', L.es - 1) + 1;
+      const kept = text.slice(Math.max(lsEnd, a0), L.ee), P = paraAfter(L.ee);
+      return {a: a0, b: P.b, ins: kept + P.ins, caret: a0 + kept.length + 1};
+    }
+    const ins = close + '\n' + indent + '\\item ' + open;
+    return {a, b, ins, caret: a + ins.length};
+  }
+  // a paragraph: a new one after the caret (at a line's end or start in the source: that line end
+  // the break's -- "abc|¶def" -> "abc¶¶|def" --, unless an empty paragraph is wanted: after the
+  // paragraph's last line)
+  if (text[a - 1] === '\n' && text[a - 2] !== '\n' && a - 1 > envS) a--;
+  else if (text[b] === '\n' && text[b + 1] !== '\n' && /^[ \t]*[^\s\\%]/.test(text.slice(b + 1, b + 40))) b++;
+  const ins = close + '\n\n' + open;
+  return {a, b, ins, caret: a + ins.length};
+}
+// Enter on the pages (pageEnter's edit), the caret where it says
+function pageEnterKey(shift) {
+  if (selRange()) deleteSel();   // (a selection: gone first, as typing over it)
+  const text = docText(), r = pageEnter(text, PV.caret.offset, shift);
+  if (!r) return false;
+  edit(r.a, r.b, r.ins);
+  if (r.caret !== r.a + r.ins.length) { PV.anchor = null; setCaret(r.caret, PV.caret.p, true); }
+  return true;
+}
+
+// ---------- a paragraph's style from the menu: a heading, or text again ----------
+// What the menu's Section / Subsection / Subsubsection / Normal text would change at the caret (or
+// the selection): {kind: 'head', ...} in a heading (its level changed, or it unwrapped into a
+// paragraph); {kind: 'para', a, b} a paragraph's text (or the part selected) to become a heading;
+// {kind: 'slide', ...} in a slide's text (beamer): a slide title; null: nothing (a list, a formula,
+// a table, the preamble)
+function styleTarget(text, o, r) {
+  const bd = text.indexOf('\\begin{document}');
+  if (bd < 0 || o <= bd + 16 || inMath(text, o)) return null;
+  const g = groupAround(text, o), h = g && SECT_CMD.test(g.name) && closeOf(text, g.q) >= o ? g : null;
+  if (h) return {kind: 'head', cs: h.cs, q: h.q, z: h.z, name: h.name};
+  if (g) return null;   // (in a command's text: an emphasis, a caption)
+  const env = envAt(text, o);
+  if (env && !/^(?:document|frame)$/.test(env)) return null;
+  // the paragraph: its lines of text around o (a line of a command, a blank line ends it)
+  const textLine = (ls, le) => { const t = text.slice(ls, le).trim(); return t && !/^\\(?:begin|end|item|part|chapter|(?:sub)*section|(?:sub)?paragraph|frametitle|label|maketitle|\[|\])/.test(t) && !inMath(text, ls); };
+  let ls = text.lastIndexOf('\n', o - 1) + 1, le = text.indexOf('\n', o); if (le < 0) le = text.length;
+  if (!textLine(ls, le)) return null;
+  for (;;) { const p = text.lastIndexOf('\n', ls - 2) + 1; if (ls === 0 || !textLine(p, ls - 1)) break; ls = p; }
+  for (;;) { if (le >= text.length) break; let n = text.indexOf('\n', le + 1); if (n < 0) n = text.length; if (!textLine(le + 1, n)) break; le = n; }
+  let a = ls, b = le;
+  if (r) { if (r[0] < ls || r[1] > le) return null; a = r[0]; b = r[1]; }
+  while (a < b && /\s/.test(text[a])) a++;
+  while (b > a && /\s/.test(text[b - 1])) b--;
+  if (a >= b || !wholeSpan(text, a, b) || groupAround(text, a) || groupAround(text, b)) return null;
+  return {kind: env === 'frame' && /\\documentclass(?:\[[^\]]*\])?\{beamer\}/.test(text) ? 'slide' : 'para', a, b};
+}
+const HEAD_LEVEL = ['', 'section', 'subsection', 'subsubsection'];
+// the style of level (1-3 a heading, 0 text) given to styleTarget's t: the edit, {a, b, ins, caret}
+function styleEdit(text, t, level) {
+  if (t.kind === 'head') {
+    const title = text.slice(t.q + 1, t.z);
+    if (level) { const head = '\\' + HEAD_LEVEL[level] + text.slice(t.cs + 1 + t.name.length, t.q + 1); return {a: t.cs, b: t.q + 1, ins: head, caret: t.cs + head.length + title.length}; }
+    // (text again: a paragraph of its own -- a blank line before and after it; its labels kept)
+    let e = t.z + 1;
+    for (let m; (m = /^[ \t]*\\label\{[^}\n]*\}/.exec(text.slice(e)));) e += m[0].length;
+    const labels = text.slice(t.z + 1, e).trim(), ls = text.lastIndexOf('\n', t.cs - 1) + 1;
+    let b = e; while (text[b] === ' ' || text[b] === '\t') b++;
+    const sameBefore = !!text.slice(ls, t.cs).trim(), prevLine = ls > 1 ? text.slice(text.lastIndexOf('\n', ls - 2) + 1, ls - 1).trim() : '';
+    const prevText = !!prevLine && !/^\\(?:begin|end|item|part|chapter|(?:sub)*section|(?:sub)?paragraph|label|maketitle|\])/.test(prevLine) && !/^%/.test(prevLine);
+    const pre = sameBefore ? '\n\n' : prevText ? '\n' : '';
+    const post = b < text.length && text[b] !== '\n' ? '\n\n' : (text[b] === '\n' && text[b + 1] !== '\n' && /\S/.test(text.slice(b + 1, text.indexOf('\n', b + 1) < 0 ? text.length : text.indexOf('\n', b + 1))) ? '\n' : '');
+    const body = title.trim() + labels;
+    return {a: t.cs, b, ins: pre + body + post, caret: t.cs + pre.length + title.trim().length};
+  }
+  if (t.kind !== 'para' || !level) return null;
+  const title = text.slice(t.a, t.b).replace(/\s*\n\s*/g, ' ');
+  const ls = text.lastIndexOf('\n', t.a - 1) + 1, le0 = text.indexOf('\n', t.b), le = le0 < 0 ? text.length : le0;
+  const pre = text.slice(ls, t.a).trim() ? '\n\n' : '', post = text.slice(t.b, le).trim() ? '\n' : '';
+  let b = t.b; if (post) while (text[b] === ' ' || text[b] === '\t') b++;
+  let a = t.a; if (pre) while (a > ls && /[ \t]/.test(text[a - 1])) a--;
+  const head = '\\' + HEAD_LEVEL[level] + '{' + title + '}';
+  return {a, b, ins: pre + head + post, caret: a + pre.length + head.length - 1};
+}
+// a slide's text made its title (beamer): the paragraph out, its text the frame's \frametitle --
+// [the paragraph's edit, the title's edit] (the later one first)
+function slideTitleEdits(text, t) {
+  const title = text.slice(t.a, t.b).replace(/\s*\n\s*/g, ' ');
+  const fb = text.lastIndexOf('\\begin{frame}', t.a); if (fb < 0) return null;
+  let e = fb + '\\begin{frame}'.length;
+  // (its options <..> [..]: after them)
+  for (let m; (m = /^(?:<[^>\n]*>|\[[^\]\n]*\])/.exec(text.slice(e)));) e += m[0].length;
+  const ft = /\\frametitle\{/.exec(text.slice(fb, t.a));
+  // (the paragraph: with its line when the line is its own)
+  let a = t.a, b = t.b;
+  const ls = text.lastIndexOf('\n', a - 1) + 1, le0 = text.indexOf('\n', b), le = le0 < 0 ? text.length : le0;
+  if (!text.slice(ls, a).trim() && !text.slice(b, le).trim()) { a = ls; b = le0 < 0 ? le : le + 1; }
+  const out = {a, b, ins: '', caret: a};
+  if (ft) { const q = fb + ft.index + ft[0].length - 1, z = closeOf(text, q); return z < 0 ? null : [out, {a: q + 1, b: z, ins: title, caret: q + 1 + title.length}]; }
+  if (text[e] === '{') { const z = closeOf(text, e); return z < 0 ? null : [out, {a: e + 1, b: z, ins: title, caret: e + 1 + title.length}]; }
+  return [out, {a: e, b: e, ins: '{' + title + '}', caret: e + 1 + title.length}];
+}
+function applyStyle(level) {
+  const text = docText(), t = styleTarget(text, PV.caret.offset, selRange());
+  if (!t) return;
+  const run = (d) => { PV.anchor = null; edit(d.a, d.b, d.ins); if (d.caret !== d.a + d.ins.length) setCaret(d.caret, PV.caret.p, true); };
+  if (t.kind === 'slide') { const E = slideTitleEdits(text, t); if (E) { edit(E[0].a, E[0].b, E[0].ins); run(E[1]); } return; }
+  const d = styleEdit(text, t, level);
+  if (d) run(d);
+}
+
 async function keyDown(e) {
   if ($('#pvmenu') && !/^(Shift|Control|Alt|Meta)$/.test(e.key)) closeMenu();   // (typing: the menu goes -- one shown by touch keeps no focus)
   if (e.isComposing || e.keyCode === 229) return;   // (a key of a composition: the keyboard's own)
@@ -3861,12 +4321,13 @@ async function keyDown(e) {
     case 'Delete': e.preventDefault(); if (selRange()) deleteSel(); else pageDeleteKey(1); return;
     case 'Enter':
       e.preventDefault();
+      if (pageEnterKey(e.shiftKey)) return;   // (a new paragraph, item, row: as a word processor)
       if (!selRange() && !e.shiftKey) formulaPeek();   // (the box for the formula the caret is in now)
       if (PV.fb && !PV.fb.editing && !selRange() && !e.shiftKey) {   // (into the formula's box: the formula as the text is now)
         const f = PV.fb, sp = mathSpan(docText(), o);
         if (sp && sp.a === f.a && o >= sp.s && o <= sp.e) { f.s = sp.s; f.len = sp.e - sp.s; f.tail = sp.b - sp.e; formulaEdit(f, o - sp.s); return; }
       }
-      replaceSel('\n\n'); return;
+      return;   // (a table's cell, a caption: nothing)
     case 'Escape':
       e.preventDefault();
       if (PV.fb && !PV.fb.editing) { PV.fOff = PV.fb.a; formulaHide(); }   // (the formula's box closed)
@@ -4022,6 +4483,7 @@ function bindPages() {
   if (window.visualViewport) {
     visualViewport.addEventListener('resize', rezoom); visualViewport.addEventListener('scroll', rezoom);
     visualViewport.addEventListener('resize', setVz); setVz();
+    visualViewport.addEventListener('resize', () => { if (PV.fb) PV.fb.reveal(); });   // (a phone's keyboard up after the box came)
   }
   // (the user's scrolling ends a glide, and closes the menu: a right-click near the edge may scroll)
   box.addEventListener('wheel', () => { PV.glide = null; closeMenu(); }, {passive: true});
