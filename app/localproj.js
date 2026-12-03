@@ -230,11 +230,13 @@ LP.noteTree = function (repo, m) {
   clearTimeout(LP.noteT);
   LP.noteT = setTimeout(() => LP.flushTree(), 1500);
 };
+// (done once a flush still storing is done too: TeX started again after one -- localtex.js refetch --
+// has what that one stores)
 LP.flushTree = function () {
   clearTimeout(LP.noteT);
   const all = LP.noted || []; LP.noted = [];
   const ids = [...new Set(all.map((x) => x[0]))];
-  return Promise.all(ids.map((id) => {
+  return LP.flushing = Promise.all([LP.flushing].concat(ids.map((id) => {
     const ms = all.filter((x) => x[0] === id).map((x) => x[1]);
     return LP.update(id, (rec) => {
       rec.tree = rec.tree || [];
@@ -254,7 +256,7 @@ LP.flushTree = function () {
       if (!Array.isArray(rec.missing)) rec.missing = [];
       if (rec.missing.length > 2000) rec.missing = rec.missing.slice(-2000);
     }).catch(() => {});
-  }));
+  })));
 };
 
 // a figure for the pages (preview.js image): PNG/JPEG from the project's bytes; a PDF/EPS figure

@@ -63,6 +63,9 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   if (NETWORK_ONLY.test(url.pathname)) return;
+  // (a preamble's files: texworker.js keeps them one by one, by hash; the answers themselves not, here
+  // either -- without the server the project's list has what they gave)
+  if (url.pathname === '/api/tex/deps') return;
   if (req.method === 'POST') {
     if (POST_CACHED.test(url.pathname)) e.respondWith(postKey(req).then((key) => networkFirst(e, req, key)));
     return;

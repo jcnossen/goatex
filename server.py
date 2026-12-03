@@ -13,7 +13,7 @@ files (packages, fonts, the format), font outlines and metrics, hyphenation patt
 gets those from a GOATeX server (--tex, by default https://goatex.app, which serves them without
 an account) and passes them on; the browser keeps them, so after a first visit it also works
 offline. Nothing of your projects goes to that server: only the names of the TeX files and fonts
-your documents ask for.
+your documents ask for, and their packages' options.
 """
 import argparse
 import http.server
@@ -40,6 +40,7 @@ PROXY = {
     '/api/tex/manifest': {'local': '1'},  # (with local=1: the TeX tree, no document)
     '/api/tex/pack': {'local': '1'},
     '/api/tex/find': {'local': '1'},
+    '/api/tex/deps': {'local': '1'},  # (a preamble's class and packages: their names and options)
     '/api/tex/file': None,
     '/api/doc/font': None,
     '/api/doc/tfm': None,
@@ -55,7 +56,7 @@ PRIVACY = """<!doctype html><meta charset="utf-8"><title>Privacy · GOATeX</titl
 <p>This is GOATeX running on your own computer. Your projects are kept in your browser only and are
 never sent to any server. Remove them from the start page, or by clearing this site's data.</p>
 <p>The TeX files and fonts your documents use are fetched from <a href="{tex}">{tex}</a> (only
-their names are sent) and kept by your browser. No accounts, cookies or tracking.</p>
+their names, and the packages' options, are sent) and kept by your browser. No accounts, cookies or tracking.</p>
 <p><a href="/">Back</a></p></body>"""
 
 

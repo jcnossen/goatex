@@ -1539,7 +1539,9 @@ function listItem(lines, li, col, bs, pg) {
   let Lh = null, first = -1;
   const X = lines[li];
   if (X.x0 > col.L + 2 * pt) Lh = X.x0;   // a hanging line
-  else if (li + 1 < lines.length && same(li, li + 1) && textStart(li) !== null && at(li + 1, textStart(li))) { Lh = textStart(li); first = li; }
+  // (a labelled first line with a line below it is full: a paragraph's short last line whose second word starts
+  // where the next paragraph's indented first line does -- 'the ground.' over an indent -- is no list item)
+  else if (li + 1 < lines.length && same(li, li + 1) && lines[li].justified && textStart(li) !== null && at(li + 1, textStart(li))) { Lh = textStart(li); first = li; }
   if (Lh === null || Lh > col.R - 60 * pt) return null;
   let l0 = li;
   if (first < 0) {
@@ -1880,7 +1882,9 @@ function paraPage(pg, P, set, o) {
   let cv0 = Infinity, cv1 = -Infinity;   // (the baselines of the lines set anew: the others are pg's own)
   for (let li = 0; li < set.length; li++) {
     const sl = set[li], v = vOf(li);
-    const k = li < P.lines.length ? sameAs(sl) : -1;
+    // (TeX's positions known (exact) and not the old line's -- an alignment's row moved by a wider one below:
+    // its characters, each the page's first of its kind, are the old line's own -- not kept where they were)
+    const k = li < P.lines.length && !(o.exact && sl.same === false) ? sameAs(sl) : -1;
     if (!o.exact && k !== li && Math.max(errAt(li), errAt(li - 1 < 0 ? 0 : li - 1), errAt(li + 1)) > 0.5 * 65536) inexact = true;
     const lcs = lineChars[li] = [];
     if (k === li) {   // unchanged: TeX's own glyphs, where TeX put them
@@ -1934,6 +1938,10 @@ function paraPage(pg, P, set, o) {
   // a character whose glyphs are not known (no page showed it, no virtual font map): better
   // no prediction than a gap
   if (missing) { LEARN.why = 'unknown glyph'; return null; }
+  // (TeX's lines past the page's last one, of a paragraph that ended here -- not one going on in the next
+  // column or page, its part there as it was --: whether the page has room for them -- the last paragraph of
+  // a page not full -- or TeX moves them (and maybe one before, a widow) on is not known: refused)
+  if (dropped && o.exact && !P.open) { LEARN.why = 'TeX lines: past the page\'s last line'; return null; }
   // a line set again where the model was not within half a point of TeX: it would wiggle
   if (inexact) { LEARN.why = 'model not exact on this line'; return null; }
   // the new page: the old glyph list (the paragraph's old glyphs marked dead, what moved
@@ -1981,21 +1989,83 @@ function paraPage(pg, P, set, o) {
   }
   if (!inserted) putPara();
   // the rules of TeX's lines (o.rules, per line [{h, dv: its bottom below the baseline, w, ht}]: a
-  // fraction's bar, an underline): the paragraph's old rules go, all of these come
+  // fraction's bar, an underline): the paragraph's old rules go, all of these come (o.rules is given
+  // also when TeX's lines have none: an underline deleted goes)
   let ruled = false;
-  // (o.ruleZone: where the old ones are, when it is known better -- a table's rules above its first row)
+  // (where the old ones may be: o.ruleZone, when it is known better -- a table's rules above its first row)
   const rTop = o.ruleZone ? o.ruleZone.y0 : P.lines[0].v - 1.2 * P.lines[0].size, rBot = o.ruleZone ? o.ruleZone.y1 : vLast + 0.6 * P.lines[0].size;
   if (o.rules) {
-    for (let k = 0; k < pg.ops.length; k++) {
-      const op = pg.ops[k];
-      if (op.t === 'r' && !op.m && op.v >= rTop && op.v - op.ht <= rBot && op.h >= P.L - 6 * 65536 && op.h <= P.R + 6 * 65536) { ops[k] = DEAD; ruled = true; }
-    }
+    const pt = 65536, inX = (op) => op.h >= P.L - 6 * pt && op.h <= P.R + 6 * pt;
+    const come = [];   // (TeX's, where they are drawn)
     for (let li = 0; li < set.length; li++) {
       const rs = o.rules[li], v = vOf(li);
       if (!rs || !rs.length || v > bottom + 1) continue;
       const x0 = x00 + (li === 0 && !o.exact ? P.indent : 0);
-      for (const r of rs) { ops.push({t: 'r', h: x0 + r.h, v: v + r.dv, w: r.w, ht: r.ht, col, m: null}); ruled = true; }
+      for (const r of rs) come.push({h: x0 + r.h, v: v + r.dv, w: r.w, ht: r.ht});
     }
+    // (one of TeX's past the column's margin -- a framed box overfull into it, its right side --: the old
+    // ones there are not looked at, one left would be drawn twice: refused)
+    if (come.some(c => !inX(c))) { LEARN.why = 'TeX lines: a rule past the column'; return null; }
+    // (the old ones: in o.ruleZone, if given; else those within an old line's own band, an underline or a
+    // fraction's bar. A rule near the paragraph outside every band -- the underline of the paragraph before,
+    // a frame -- may be another's or the paragraph's own, which the edit may have taken away: refused. So is
+    // one in the first line's band above all its characters, or in the last line's below them -- an \hrule
+    // just above or below the paragraph, a neighbour's underline --, unless TeX's lines have one just there
+    // (it is drawn again))
+    let gone;
+    if (o.ruleZone) gone = (op) => op.v >= rTop && op.v - op.ht <= rBot;
+    else {
+      const L0 = P.lines[0], Ln = P.lines[P.lines.length - 1];
+      const band = (op, l) => { const s = l.size || L0.size; return op.v - op.ht >= l.v - 0.9 * s && op.v <= l.v + 0.45 * s; };
+      const ink = (l) => {
+        let t = Infinity, b = -Infinity;
+        for (const ch of l.cs) { if (ch.m) continue; const e = tfmHD(pg.fonts[ch.f], ch.c); if (!e) return null; t = Math.min(t, ch.v - e[0]); b = Math.max(b, ch.v + e[1]); }
+        return t < Infinity ? {t, b} : null;
+      };
+      const i0 = ink(L0), iN = ink(Ln), left = come.slice();
+      const drawn = (op) => { const k = left.findIndex(c => Math.abs(c.h - op.h) < 2 && Math.abs(c.v - op.v) < 2 && Math.abs(c.w - op.w) < 2 && Math.abs(c.ht - op.ht) < 2); return k >= 0 && !!left.splice(k, 1); };
+      gone = (op) => P.lines.some(l => band(op, l));
+      // (a background -- a \colorbox's, a framed box's fill --: one rule behind every line, from above the
+      // first's band to below the last's, across all of them. It is the box's, not a neighbour's; with the
+      // lines where they were, as many, the box keeps its size and it stays as it is)
+      const s0 = L0.size, sn = Ln.size || s0, xl = Math.min(...P.lines.map(l => l.x0)), xr = Math.max(...P.lines.map(l => l.x1));
+      const same = set.length === P.lines.length && P.lines.every((l, i) => Math.abs(vOf(i) - l.v) < 0.1 * pt);
+      // (only for a paragraph nested in a box (o.bg: TeX's lines of it), and only where the box provably keeps
+      // its size: TeX's first line as tall and its last as deep as the old ink, the old fill as far above the
+      // ink as below it (no strut the edit may have taken away), the lines from the same left to the same
+      // right (a box of its content's width), and no rule of TeX's own on it (the paragraph's own \colorbox))
+      const bgOK = (() => {
+        const b = o.bg;
+        if (!b || !same || !i0 || !iN || !b.tl.length) return false;
+        const t0 = b.tl[0], tn = b.tl[b.tl.length - 1];
+        if (!Number.isFinite(t0.ht) || !Number.isFinite(tn.dp)) return false;
+        if (Math.abs(t0.ht - (L0.v - i0.t)) > 0.05 * pt || Math.abs(tn.dp - (iN.b - Ln.v)) > 0.05 * pt) return false;
+        let nl = Infinity, nr = -Infinity;
+        for (const l of b.tl) for (const c of l.cs) { nl = Math.min(nl, o.x00 + c.h); nr = Math.max(nr, o.x00 + c.h + cwidth(b.fdOf(c.f), c.c)); }
+        return Math.abs(nl - xl) <= 0.1 * pt && Math.abs(nr - xr) <= 0.1 * pt;
+      })();
+      const behind = (op) => bgOK && op.v - op.ht <= L0.v - 0.9 * s0 && op.v >= Ln.v + 0.45 * sn && op.h <= xl && op.h + op.w >= xr &&
+        Math.abs((i0.t - (op.v - op.ht)) - (op.v - iN.b)) <= 0.05 * pt &&
+        !come.some(c => c.h < op.h + op.w && c.h + c.w > op.h && c.v - c.ht < op.v && c.v > op.v - op.ht);
+      for (const op of pg.ops) {
+        if (op.t !== 'r' || op.m || !inX(op) || op.v < rTop || op.v - op.ht > rBot || behind(op)) continue;
+        const edge = !gone(op) || (band(op, L0) && (!i0 || op.v <= i0.t + 2)) || (band(op, Ln) && (!iN || op.v - op.ht >= iN.b - 2));
+        if (edge && !(gone(op) && drawn(op))) { LEARN.why = 'TeX lines: a rule next to the paragraph'; return null; }
+      }
+    }
+    // (TeX's rules come in one colour: the old rules' (a table's black rules among coloured text), or with
+    // none the old glyphs'; in more than one -- a \textcolor{red}{\uline{...}} in black text with another
+    // underline, or one in coloured text --: which one is a rule's is not known, refused)
+    const rc = new Set(), gc = new Set(), black = (c) => c === 'rgb(0,0,0)' ? '#000' : c;
+    for (const l of P.lines) for (const ch of l.cs) for (let q = ch.o0; q < ch.o1; q++) gc.add(black(pg.ops[q].col));
+    for (let k = 0; k < pg.ops.length; k++) {
+      const op = pg.ops[k];
+      if (op.t === 'r' && !op.m && inX(op) && gone(op)) { ops[k] = DEAD; ruled = true; rc.add(black(op.col)); }
+    }
+    const cols = rc.size ? rc : gc;
+    if (come.length && cols.size > 1) { LEARN.why = 'TeX lines: rules in a paragraph of more than one colour'; return null; }
+    const rcol = cols.size ? [...cols][0] : col;
+    for (const c of come) { ops.push({t: 'r', h: c.h, v: c.v, w: c.w, ht: c.ht, col: rcol, m: null}); ruled = true; }
   }
   out.ops = ops; out.chars = chars;
   // for its words: the page it came from, the paragraph's place and its new characters
@@ -2094,7 +2164,11 @@ function texLines(pg, text) {
     // (a display's parameter glue: 3 \abovedisplayskip, 5 \abovedisplayshortskip, ...: TeX's choice)
     else if (k === 'g') (skips = skips || []).push({p: rd(), dv: rd(), w: rd()});
     else if (k === 'z') extent = {top: rd(), bottom: rd()};   // (a display's rows: their box, from the first baseline)
-    else if (k === 'l') { L = {dv: rd(), w: rd(), cs: [], rs: []}; tl.push(L); }
+    else if (k === 'l') {   // (and the line box's height and depth, where the engine sends them: 'l dv w ht dp')
+      L = {dv: rd(), w: rd(), cs: [], rs: []};
+      if (text.charCodeAt(q) === 32) { L.ht = rd(); L.dp = rd(); }
+      tl.push(L);
+    }
     else if (k === 'r' && L) L.rs.push({h: rd(), dv: rd(), w: rd(), ht: rd()});
     // (a rule of the vertical list between rows -- a table's \hline --: its bottom below the first
     // row's baseline; kept with the first row)
@@ -2146,6 +2220,10 @@ function texParaPage(pg, text, near, nextPg, pageAt) {
   X.nextPg = nextPg || null;   // (the page after, as shown: a paragraph going on there -- its part there is out.next)
   X.pageAt = pageAt || null;   // (k => the page k on, as shown (1: nextPg): past a page of floats, nextPage)
   if (X.display || X.hbox) return texDisplayPage(pg, X, near);   // (rows of a display or of single boxes)
+  // (a box wider than its line, centred in it -- a float's tables in \makebox[\textwidth][c] --: placed by
+  // the old box's centre; else as any other line)
+  const wide = X.nested && X.tl.length === 1 ? wideBox(X) : null;
+  if (wide) { const out = texDisplayPage(pg, Object.assign({}, X, {colLine: true, wide}), near); if (out) return out; }
   // (a paragraph in a box that is one line as wide as a column: a table in its centered paragraph, a
   // caption on one line -- placed as such a row, its left edge the column's margin)
   if (X.nested && X.tl.length === 1) {
@@ -2159,6 +2237,23 @@ function texParaPage(pg, text, near, nextPg, pageAt) {
   const why = LEARN.why, geo = geometry(pg, charLines(pg));
   if (!geo || !geo.cols.some(c => X.tl[0].w < 0.8 * (c.R - c.L))) return null;
   return texDisplayPage(pg, Object.assign({}, X, {hbox: true, cellBox: true}), near) || (LEARN.why = LEARN.why || why, null);
+}
+// TeX's lines' text against the page's lines' (X: TeX's lines): font and code of each character, a line's last
+// one left out if a hyphen (breaks may move); run(page keys): the run of the page's text that differs from
+// TeX's, [a, length - b), small if at most 8 characters on either side. anyHy: hyphens left out also inside a
+// line (an explicit one, "few-shot", at a line end on one side but not on the other)
+function textRun(pg, X, anyHy) {
+  const {tl, fdOf} = X;
+  const keys = (ls, fd, hy) => { const o = []; for (const l of ls) l.cs.forEach((c, i) => { if ((i < l.cs.length - 1 && !anyHy) || !hy(c)) o.push(fd(c).base + ':' + c.c); }); return o; };
+  const hyP = c => c.t === '-' || c.c === 45 || c.c === hyphenCode(pg.fonts[c.f]), pKeys = (ls) => keys(ls, c => pg.fonts[c.f], hyP);
+  const hyT = c => c.c === 45 || c.c === hyphenCode(fdOf(c.f)), TK = keys(tl, c => fdOf(c.f), hyT);
+  const run = (PK) => {
+    const m = Math.min(PK.length, TK.length);
+    let a = 0; while (a < m && PK[a] === TK[a]) a++;
+    let b = 0; while (b < m - a && PK[PK.length - 1 - b] === TK[TK.length - 1 - b]) b++;
+    return {a, b, small: PK.length - a - b <= 8 && TK.length - a - b <= 8};
+  };
+  return {keys, pKeys, hyT, run};
 }
 // TeX's lines of a paragraph in a box (X), as the page's lines from li when the page does not show them as one
 // paragraph: a caption whose \rightskip stretches (lines inside it end short, as a last line does), or one
@@ -2177,17 +2272,7 @@ function boxText(pg, X, lines, li, startsLike) {
   if (![lines[li - 1], lines[li + n]].every((l) => !like(l) || Math.abs(Math.abs(l.v - L[l === lines[li - 1] ? 0 : n - 1].v) - bsT) > 0.3 * size)) return null;
   if (!L.every((l) => l.x0 >= x00 - pt && l.x1 <= x00 + w + 2 * pt)) return null;
   if (!L.slice(0, -1).some((l) => { const e = l.x1 - (x00 + w), c = l.cs[l.cs.length - 1]; return e >= -pt && e <= (/[-.,;:!?'’”)\]]/.test(c.t) ? Math.max(pt, 0.6 * c.w) : pt); })) return null;
-  // (the text: font and code of each character, a line's last one left out if a hyphen)
-  const keys = (ls, fd, hy) => { const o = []; for (const l of ls) l.cs.forEach((c, i) => { if (i < l.cs.length - 1 || !hy(c)) o.push(fd(c).base + ':' + c.c); }); return o; };
-  const hyP = c => c.t === '-' || c.c === 45 || c.c === hyphenCode(pg.fonts[c.f]), pKeys = (ls) => keys(ls, c => pg.fonts[c.f], hyP);
-  const hyT = c => c.c === 45 || c.c === hyphenCode(fdOf(c.f)), TK = keys(tl, c => fdOf(c.f), hyT);
-  // (the run of the page's text that differs from TeX's: [a, length - b))
-  const run = (PK) => {
-    const m = Math.min(PK.length, TK.length);
-    let a = 0; while (a < m && PK[a] === TK[a]) a++;
-    let b = 0; while (b < m - a && PK[PK.length - 1 - b] === TK[TK.length - 1 - b]) b++;
-    return {a, b, small: PK.length - a - b <= 8 && TK.length - a - b <= 8};
-  };
+  const {keys, pKeys, hyT, run} = textRun(pg, X);
   const {a, b, small} = run(pKeys(L));
   // (and the page's last line all after the edit, as TeX's text ends: not the line of what follows the
   // paragraph -- a short one at the same distance, when the paragraph gains a line --)
@@ -2266,7 +2351,8 @@ function texParaLines(pg, X, near) {
   // may begin another paragraph, e.g. 'Proof.')
   const full = (cs, key) => cs.map(key).join(' ');
   const fullT = full(tl[0].cs, c => key(fdOf(c.f), c.c));
-  if (!(near >= 0 && tryAt(near))) {
+  const byCaret = near >= 0 && tryAt(near);
+  if (!byCaret) {
     for (let li = 0; li < lines.length && !P; li++) {
       if (sigP(lines[li]) !== sigT(tl[0]) || full(lines[li].cs.filter(c => !c.m), c => key(pg.fonts[c.f], c.c)) !== fullT) continue;
       if (tryAt(li) && j !== 0) { P = null; j = -1; }
@@ -2290,6 +2376,25 @@ function texParaLines(pg, X, near) {
     }
   }
   if (!P) { LEARN.why = 'TeX lines: paragraph not found'; return null; }
+  // (a list item's paragraph is the page's first line without its label, the label left where TeX put it. But
+  // TeX's first line holds the label too (\everypar's box): drawn, the old one stayed under it. So the page's
+  // whole line is the paragraph's, its label characters TeX's first ones, where TeX put them; else refused)
+  if (P.hang && j === 0) {
+    const L0 = lines[P.l0], whole = L0.cs.filter(c => !c.m), lab = whole.filter(c => !P.lines[0].cs.includes(c));
+    // (a label all of transformed characters -- \scalebox --: not compared, its old glyphs not known as the
+    // label's -- refused)
+    if (!lab.length && L0.cs.some(c => c.m && c.h < P.L - 0.6 * 65536)) { LEARN.why = 'TeX lines: a list item\'s label of transformed characters'; return null; }
+    if (lab.length) {
+      // (and the item's text starts where TeX has its first character after the label, from the label's
+      // first: a right-aligned label grown by a character -- moved left -- matches TeX's in its old characters)
+      const t0 = tl[0].cs, dx = whole[0].h - (t0[0] ? t0[0].h : 0), k = lab.length, h0 = P.lines[0].cs.filter(c => !c.m)[0];
+      if (lab.some((c, i) => c !== whole[i] || !t0[i] || key(pg.fonts[c.f], c.c) !== key(fdOf(t0[i].f), t0[i].c) || Math.abs(c.h - (dx + t0[i].h)) > 0.05 * 65536) ||
+          !h0 || !t0[k] || key(pg.fonts[h0.f], h0.c) !== key(fdOf(t0[k].f), t0[k].c) || Math.abs(h0.h - (dx + t0[k].h)) > 0.05 * 65536) {
+        LEARN.why = 'TeX lines: a list item\'s label not TeX\'s'; return null;
+      }
+      P = Object.assign({}, P, {lines: [Object.assign({}, P.lines[0], {cs: L0.cs, boxes: L0.boxes, x0: L0.x0})].concat(P.lines.slice(1))});
+    }
+  }
   usePage(pg, P);
   const first = lines[P.l0].cs.filter(c => !c.m)[0];
   let x00 = first.h - tl[j].cs[0].h;
@@ -2312,6 +2417,26 @@ function texParaLines(pg, X, near) {
       if (B && Math.abs(B.x00 - x00) < 2) { P = Object.assign({}, P, {l1: B.l1, lines: B.lines, open: false, contd: false, top: false, indent: 0, bs: B.bs, align: 'j'}); boxed = true; usePage(pg, P); }
     }
     if (j !== 0 || tl.length !== P.lines.length) { LEARN.why = 'TeX lines: a paragraph in a box with other lines'; return null; }
+    // (TeX's lines of another box sent by the same run -- a caption after it, unchanged -- begin with the same
+    // six characters ('Figure') as the caret's paragraph: found there, they would be drawn over it. So the lines
+    // found from the caret's hold TeX's text but for one short run (the edit), and no other lines of the page
+    // that begin alike hold it so (which one is TeX's would not be known))
+    const {pKeys, run} = textRun(pg, X, true), n = tl.length, size = P.lines[0].size;
+    if (byCaret && !run(pKeys(P.lines)).small) { LEARN.why = 'TeX lines: a paragraph in a box with other text'; return null; }
+    for (let lj = 0; lj + n <= lines.length; lj++) {
+      if ((lj <= P.l1 && lj + n - 1 >= P.l0) || sigP(lines[lj]) !== sigT(tl[0]) || Math.abs(lines[lj].size - size) >= 0.05 * size) continue;
+      if (run(pKeys(lines.slice(lj, lj + n))).small) { LEARN.why = 'TeX lines: like text elsewhere on the page'; return null; }
+    }
+    // (nor the characters beside these lines on their baselines -- a twin caption side by side, its lines no
+    // lines of their own to the scan above --: taken baseline by baseline, left to right, they must not hold
+    // TeX's text so either)
+    {
+      const pt = 65536, pc = P.lines.flatMap(l => l.cs.filter(c => !c.m)), xl = Math.min(...pc.map(c => c.h)), xr = Math.max(...pc.map(c => c.h + (c.w || 0)));
+      const beside = P.lines.map(l => ({cs: pg.chars.filter(ch => !ch.m && pg.fonts[ch.f] && Math.abs(ch.v - l.v) < 0.1 * pt &&
+        (ch.h + (ch.w || 0) < xl - pt || ch.h > xr + pt)).sort((a, b) => a.h - b.h)}));
+      const nb = beside.reduce((s, l) => s + l.cs.length, 0);
+      if (nb >= 6 && run(pKeys(beside)).small) { LEARN.why = 'TeX lines: like text elsewhere on the page'; return null; }
+    }
     let fits = boxed, full = boxed;
     for (let i = 0; i + 1 < P.lines.length; i++) {
       if (!P.lines[i].justified) continue;
@@ -2378,7 +2503,8 @@ function texParaLines(pg, X, near) {
   let only = false;   // (only the lines here drawn: TeX's others are on the next page, as before)
   if (P.open) {
     const k = P.lines.length - 1, old = P.lines[k].cs.filter(c => !c.m), now = set[k] ? set[k].cs : [];
-    const tail = (cs, code) => cs.slice(-4).map(code).join(',');
+    // (the whole line alike: its last characters alike may end a line broken elsewhere)
+    const tail = (cs, code) => cs.map(code).join(',');
     const next = tl[j + k + 1];
     const goesOn = next && next.cs.length >= K && lines.some((l, i) => (i < P.l0 || i > P.l1) && l.cs.length >= K && sigP(l) === sigT(next));
     if (!goesOn && (!now.length || tail(old, c => c.f + ':' + c.c) !== tail(now, pc => pc.src.f + ':' + pc.src.c))) {
@@ -2406,9 +2532,10 @@ function texParaLines(pg, X, near) {
       }
     }
   }
-  const rules = tl.some(l => l.rs.length) ? tl.slice(j).map(l => l.rs) : null;
+  const rules = tl.slice(j).map(l => l.rs);   // (also none: the old ones go)
   const n = P.lines.length;
-  return paraPage(pg, P, only ? set.slice(0, n) : set, {x00, pkey: Math.round(v0), vOf, dv, exact: true, fonts: extra, rules: only && rules ? rules.slice(0, n) : rules});
+  return paraPage(pg, P, only ? set.slice(0, n) : set, {x00, pkey: Math.round(v0), vOf, dv, exact: true, fonts: extra, rules: only ? rules.slice(0, n) : rules,
+    bg: nested ? {tl: tl.slice(j, j + (only ? n : set.length)), fdOf} : null});
 }
 
 // TeX's lines of a paragraph that goes on in the next column of the same page (P: its part here,
@@ -2465,8 +2592,8 @@ function nextColumn(pg, X, P, j, set, x00, vOf, lines) {
   if (!lastOld.length || !lastNew.length) return null;
   const ln = lastNew[lastNew.length - 1];
   if ((ln.c === hyphenCode(fdOf(ln.f)) || ln.c === 45) && lastOld[lastOld.length - 1].t !== '-') return null;
-  const rules = tl.some(l => l.rs.length) ? tl.slice(j).map(l => l.rs) : null;
-  const pg1 = paraPage(pg, P, set.slice(0, n1), {x00, pkey: Math.round(P.lines[0].v), vOf, dv: 0, exact: true, fonts: extra, rules: rules && rules.slice(0, n1)});
+  const rules = tl.slice(j).map(l => l.rs);   // (also none: the old ones go)
+  const pg1 = paraPage(pg, P, set.slice(0, n1), {x00, pkey: Math.round(P.lines[0].v), vOf, dv: 0, exact: true, fonts: extra, rules: rules.slice(0, n1)});
   if (!pg1) return null;
   // (the next column's part on that page: where it was; or on the page after)
   const geo = geometry(pg, lines), geoB = geometry(pgB, linesB);
@@ -2491,7 +2618,7 @@ function nextColumn(pg, X, P, j, set, x00, vOf, lines) {
   }
   usePage(base2, Q1);
   const set2 = texLineSet(base2, rest, Q1.lines, x00Q, fdOf), vq = Q1.lines[0].v;
-  const out = paraPage(base2, Q1, set2, {x00: x00Q, pkey: Math.round(vq), vOf: (li) => vq + rest[li].dv - rest[0].dv, dv: 0, exact: true, fonts: extraFor(base2, X), rules: rules && rules.slice(n1)});
+  const out = paraPage(base2, Q1, set2, {x00: x00Q, pkey: Math.round(vq), vOf: (li) => vq + rest[li].dv - rest[0].dv, dv: 0, exact: true, fonts: extraFor(base2, X), rules: rules.slice(n1)});
   usePage(pg, P);
   if (!out) return null;
   if (other) { pg1.next = out; return pg1; }   // (this page, and the page after as out.next)
@@ -2598,6 +2725,20 @@ function notes(pg, lines, ci, size) {
   return false;
 }
 
+// One line of TeX's (X) holding a box wider than itself, centred in it (\makebox[\textwidth][c]{...}, a
+// float's tables in one box): rules from the box's left edge to its right (a table's \toprule as wide as the
+// box), as far past the line on the left as on the right (to 2 sp), every character and rule of the line
+// between them (0.05 pt: TeX's edges are the box's, and its centre the line's). {a, b} (the box's edges from
+// the line's left edge), or null.
+function wideBox(X) {
+  const l = X.tl[0], pt = 65536;
+  if (l.rs.length < 2 || !l.cs.length) return null;
+  const a = Math.min(...l.rs.map(r => r.h)), b = Math.max(...l.rs.map(r => r.h + r.w));
+  if (a > -pt || Math.abs(a + b - l.w) > 2 || !l.rs.some(r => r.h === a && r.h + r.w === b)) return null;
+  if (l.cs.some(c => { const fd = X.fdOf(c.f); return !fd || c.h < a - 0.05 * pt || c.h + cwidth(fd, c.c) > b + 0.05 * pt; })) return null;
+  return {a, b};
+}
+
 // A box's place by its rules (texDisplayPage): TeX's rules across the whole box (h 0, its width) and
 // the page's, {x00, top, col, n} where they all are on the page, the same at no other place, and the
 // box's left edge stays there; else null. tcs: TeX's characters (h, dv below the first row's baseline).
@@ -2662,7 +2803,7 @@ function texDisplayPage(pg, X, near) {
   // to see if it fits), not what the page shows)
   // (its last character may hang past the edge: protrusion)
   const past = (r) => { const o = r.cs.filter(c => c.h + cwidth(fdOf(c.f), c.c) > r.w + 65536); return o.length > 1 || (o.length === 1 && (o[0].h > r.w || r.cs.some(c => c.h > o[0].h))); };
-  if ((X.hbox || X.colLine) && tl.some(past)) { LEARN.why = 'TeX lines: a box wider than its line'; return null; }
+  if ((X.hbox || X.colLine) && !X.wide && tl.some(past)) { LEARN.why = 'TeX lines: a box wider than its line'; return null; }
   const lines = charLines(pg), geo = geometry(pg, lines);
   if (!geo) { LEARN.why = 'TeX lines: display not found'; return null; }
   const votes = new Map();
@@ -2687,8 +2828,40 @@ function texDisplayPage(pg, X, near) {
   // (one row as wide as a column -- a caption on one line, a table in its paragraph's line --: its left
   // edge is the column's margin, TeX's characters are where it set them in it; were they placed by votes,
   // a centered one's, all moved together, would agree on a wrong place)
-  const colRow = (X.hbox || X.colLine) && tl.length === 1 && geo.cols.some(c => Math.abs((c.R - c.L) - tl[0].w) < 65536);
+  const colRow = !!X.wide || ((X.hbox || X.colLine) && tl.length === 1 && geo.cols.some(c => Math.abs((c.R - c.L) - tl[0].w) < 65536));
   if (colRow) best = null;
+  if (X.wide) {
+    // (a box wider than its line, centred in it (X.wide: its edges a, b from the line's left): the page's old
+    // one where most of TeX's characters vote for one place, all moved alike -- the box centred anew, by half
+    // its change of width --, as many votes at no other place. There TeX's rules from the box's left edge each
+    // where the page has one from one left edge (as high, as far down; a width the edit changed aside), no
+    // other rule of the page from that edge just past them (a row with its rule gone or come), and the page's
+    // widest of them, Wo, holding all the old box's characters and rules between that edge and Wo: the old box
+    // was that wide, centred on the line, whose left edge is its centre less half the line.)
+    let e = null;
+    for (const x of votes.values()) if (!e || x.n > e.n) e = x;
+    if (!e || e.n < Math.max(3, 0.6 * nt)) { LEARN.why = 'TeX lines: box not found'; return null; }
+    if ([...votes.values()].some(x => x !== e && x.n >= 0.8 * e.n && (Math.abs(x.top - e.top) > pt || Math.abs(x.x00 - e.x00) > pt))) { LEARN.why = 'TeX lines: like text elsewhere on the page'; return null; }
+    const {a, b} = X.wide, L0 = e.x00 + a, top = e.top, size0 = Math.max(...tcs.map(t => fdOf(t.c.f).size));
+    const prs = pg.ops.filter(op => op.t === 'r' && !op.m);
+    const lefts = tl[0].rs.filter(r => r.h === a);
+    const mine = lefts.map(r => prs.filter(op => Math.abs(op.h - L0) < 2 && Math.abs(op.v - (top + r.dv)) < 2 && Math.abs(op.ht - r.ht) < 2));
+    if (lefts.length < 2 || mine.some(m => m.length !== 1)) { LEARN.why = 'TeX lines: box not found'; return null; }
+    const y0 = top + Math.min(...tl[0].rs.map(r => r.dv - r.ht), dvLo - size0), y1 = top + Math.max(...tl[0].rs.map(r => r.dv), dvHi + size0);
+    if (prs.some(op => Math.abs(op.h - L0) < 2 && !mine.some(m => m[0] === op) && op.v > y0 - 40 * pt && op.v - op.ht < y1 + 40 * pt)) { LEARN.why = 'TeX lines: box rows move'; return null; }
+    const Wo = Math.max(...mine.map(m => m[0].w)), R0 = L0 + Wo, eps = 0.05 * pt;
+    const inBox = (x0, x1) => x0 >= L0 - eps && x1 <= R0 + eps;
+    if (pg.chars.some(ch => !ch.m && ch.v > y0 && ch.v < y1 && !inBox(ch.h, ch.h + (pg.fonts[ch.f] ? cwidth(pg.fonts[ch.f], ch.c) : Infinity))) ||
+        prs.some(op => op.v > y0 && op.v - op.ht < y1 && !inBox(op.h, op.h + op.w))) { LEARN.why = 'TeX lines: the old box not found'; return null; }
+    // (that the old box was Wo wide is not known by itself -- a rule as wide as the box --: the line it was
+    // centred in starts, to 0.05 pt, at a column's left margin or where it is centred in a column, else
+    // refused; placed there)
+    const x00w = L0 + Wo / 2 - tl[0].w / 2;
+    let x0c = null;
+    for (const c of geo.cols) for (const x of [c.L, c.L + (c.R - c.L - tl[0].w) / 2]) if (x0c === null && Math.abs(x - x00w) <= 0.05 * pt) x0c = x;
+    if (x0c === null) { LEARN.why = 'TeX lines: the old box not found'; return null; }
+    best = {x00: x0c, top, col: {L: Math.min(L0, x0c + a), R: Math.max(R0, x0c + b), indent: 0}, n: e.n, wide: true};
+  }
   // (a table's rules -- \toprule, \hline: across the whole box from its left edge, h 0, the left of the
   // vertical list it is on -- each where the page has one: as high, as far from its rows, all from one
   // left edge and of one width, the old box's; at no other place of the page: the box is there, its
@@ -2718,7 +2891,7 @@ function texDisplayPage(pg, X, near) {
     if (!pg.chars.some(o => !o.m && o !== ch && Math.abs(o.v - ch.v) < 0.5 * pt && o.h < ch.h && o.h + (o.w || 0) > ch.h - 2 * pt)) vs.add(Math.round(ch.v / 6554)); } return vs.size; };
   const split = X.cellBox && best && tl.length === 1 && rowStart(best.x00) >= 2;
   const farC = (b) => (e) => Math.abs(e.top - b.top) > 0.1 * pt || Math.abs(e.x00 - b.x00) > 0.25 * tl[0].w;
-  if (best && (X.hbox || X.colLine) && !held && rivals(atX(best), [...votes.values()].map(atX), split ? farC(best) : farV(best))) { LEARN.why = 'TeX lines: like text elsewhere on the page'; return null; }
+  if (best && (X.hbox || X.colLine) && !held && !best.wide && rivals(atX(best), [...votes.values()].map(atX), split ? farC(best) : farV(best))) { LEARN.why = 'TeX lines: like text elsewhere on the page'; return null; }
   if (!best && X.hbox && !colRow) { LEARN.why = 'TeX lines: box contents move'; return null; }
   if (!best) {
     // (a centered display without an equation number: all its characters moved sideways with its new
@@ -2737,6 +2910,38 @@ function texDisplayPage(pg, X, near) {
     // (another baseline with as many: which one not known)
     const inC = (x) => Object.assign({xl: col.L, xr: col.R}, x);
     if (rivals(inC(t), [...tops.values()].map(inC), (e) => Math.abs(e.top - t.top) > pt)) { LEARN.why = 'TeX lines: like text elsewhere on the page'; return null; }
+    // (most of TeX's characters where they are at one place outside that column -- two captions side by side
+    // alike but a word, the other's box taken for the column: no baseline of its own, no margin --: which
+    // one is not known)
+    if ([...votes.values()].some(e => e.n >= Math.max(3, 0.8 * nt) && (e.x00 + hm < col.L || e.x00 + hm > col.R))) { LEARN.why = 'TeX lines: like text elsewhere on the page'; return null; }
+    // (one row as wide as the column: the votes on a baseline are all its letters' anywhere on it -- another
+    // caption beginning alike there, this box's own on another page, gets as many. The page's characters in its
+    // rows there hold TeX's text but for one short run (the edit), else refused)
+    // (in each column of that width the votes reach: only col's may hold it -- two captions side by side alike
+    // but a word, the votes split: which one not known)
+    if (colRow) {
+      const {pKeys, run} = textRun(pg, X, true);
+      const holds = (c) => run(pKeys([{cs: pg.chars.filter(ch => !ch.m && pg.fonts[ch.f] && ch.h > c.L - pt && ch.h < c.R + pt && ch.v > t.top + dvLo - pt && ch.v < t.top + dvHi + pt)}])).small;
+      // (every column of that width at this height, not only those the votes reach: a twin caption but a word
+      // may get none of them)
+      const ok = geo.cols.filter(c => Math.abs((c.R - c.L) - tl[0].w) < 65536 && holds(c));
+      // (columns with the same edges -- the page's geometry may list one twice, e.g. a footnote area's -- are one)
+      const sameCol = (c) => Math.abs(c.L - col.L) < pt && Math.abs(c.R - col.R) < pt;
+      if (!ok.length || !ok.every(sameCol)) { LEARN.why = 'TeX lines: a box with other text'; return null; }
+      // (nor the page's text outside it -- a twin caption in a column the page's geometry did not find, beside
+      // col or on another baseline --: a line's run there holding TeX's text but for one short run too, which
+      // one is TeX's is not known -- unless the caret is in col's row and not there)
+      const row = (v) => v > t.top + dvLo - pt && v < t.top + dvHi + pt;
+      for (const l of lines) {
+        const segs = [l.cs.filter(c => c.h < col.L - pt), row(l.v) ? [] : l.cs.filter(c => c.h >= col.L - pt && c.h <= col.R + pt), l.cs.filter(c => c.h > col.R + pt)];
+        for (const s of segs) {
+          if (s.length < 6) continue;
+          const cs = s.slice().sort((a, b) => a.h - b.h), r = run(pKeys([{cs}]));
+          if (r.small && r.a + r.b >= Math.max(6, 0.5 * cs.length) &&
+              !(caretIn(t.top, col.L, col.R) && !caretIn(l.v, cs[0].h, cs[cs.length - 1].h))) { LEARN.why = 'TeX lines: like text elsewhere on the page'; return null; }
+        }
+      }
+    }
     best = {x00: col.L, top: t.top, col, n: t.n, allMoved: true};
   }
   const {x00, top, col} = best;
@@ -2744,7 +2949,7 @@ function texDisplayPage(pg, X, near) {
   // matches no more of them) -- a box as wide as a column but not in it --: it is there. Most of them is
   // not enough: a caption's or table's place found by its column is right with a few characters elsewhere)
   { let pk = null; for (const e of votes.values()) if (!pk || e.n > pk.n) pk = e;
-    if (pk && pk.n >= Math.max(3, nt) && best.n <= pk.n &&
+    if (pk && !best.wide && pk.n >= Math.max(3, nt) && best.n <= pk.n &&
         (Math.abs(pk.x00 - x00) > 0.5 * pt || Math.abs(pk.top - top) > 0.5 * pt)) { LEARN.why = 'TeX lines: the box is elsewhere on the page'; return null; } }
   if (X.hbox && !best.allMoved && !held) {
     // (a table's rows: an edit moves the rest of its own cell; anything else moved -- a column grown,
@@ -2958,6 +3163,14 @@ function texDisplayPage(pg, X, near) {
     return come.every(c => { const k = left.findIndex(op => Math.abs(op.h - c.h) < 2 && Math.abs(op.v - c.v) < 2 && Math.abs(op.w - c.w) < 2 && Math.abs(op.ht - c.ht) < 2); return k >= 0 && left.splice(k, 1); });
   };
   if (set.every(sl => sl.same) && (tl.every(l => !l.rs.length) || rulesSame())) { LEARN.why = 'TeX lines: unchanged'; return null; }
+  // (no rules of TeX's to draw -- a box without them, a cell --: the old box's would stay. A rule of the
+  // page where it was -- in the zone; a cell's: from its left to its right there --, which the edit may
+  // have taken away: refused)
+  if (!rules) {
+    const own = (op) => op.v >= ruleZone.y0 && op.v - op.ht <= ruleZone.y1 &&
+      (X.cellBox ? op.h >= xa && op.h + op.w <= xb : op.h >= PL - 6 * pt && op.h <= PR + 6 * pt);
+    if (pg.ops.some(op => op.t === 'r' && !op.m && own(op))) { LEARN.why = 'TeX lines: a rule where the box was'; return null; }
+  }
   const P = {lines: old.map(o => Object.assign(o, {x0: PL, x1: PR})), l0: -1, l1: -1, open: false, L: PL, R: PR,
              indent: 0, bs: geo.bs, align: 'c'};
   const vOf = (li) => rowV[li];

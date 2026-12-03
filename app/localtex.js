@@ -82,6 +82,7 @@ const LT = {
     const cur = S.view && S.file ? {path: this.rel(S.file), text: S.view.state.doc.toString()} : null;
     if (cur) this.workerVer[cur.path] = ltVer(cur.text);
     this.texts[0] = cur && S.file === doc ? cur.text : undefined;
+    this.paths = {0: cur && S.file === doc ? cur.path : undefined};   // (the file each text is of, as TeX names it)
     const open = {type: 'open', repo, main: doc, cur, defer: new URLSearchParams(location.search).get('defer'),
                   wtrace: new URLSearchParams(location.search).get('wtrace') === '1',
                   verify: new URLSearchParams(location.search).get('verify') === '1', fresh: !!fresh};
@@ -170,9 +171,9 @@ const LT = {
     const text = hint ? hint.text : S.view.state.doc.toString(), path = this.rel(S.file);
     if (path === null) return false;
     const run = ++this.seq;
-    this.texts[run] = text; (this.textAt = this.textAt || {})[run] = S.editSeq || 0;
+    this.texts[run] = text; (this.textAt = this.textAt || {})[run] = S.editSeq || 0; (this.paths = this.paths || {})[run] = path;
     (this.sentAt = this.sentAt || {})[run] = performance.now();
-    for (const k of Object.keys(this.texts)) if (+k < run - 30 && +k !== 0) { delete this.texts[k]; delete this.textAt[k]; }
+    for (const k of Object.keys(this.texts)) if (+k < run - 30 && +k !== 0) { delete this.texts[k]; delete this.textAt[k]; delete this.paths[k]; }
     S.lastSent = text;
     this.t0 = performance.now();
     GTX.mark('send', {local: true, run});
@@ -279,7 +280,8 @@ const LT = {
 
   onMsg(m) {
     if (m.type === 'fetched' || m.type === 'missed' || m.type === 'stale') {   // (a project kept here: remembered for next time)
-      if (LP.is(S.repo)) { LP.noteTree(S.repo, m); if (m.type === 'fetched' && m.tree) { this.fetchedN++; if (this.coldDone) this.refetch(); } }
+      // (pre: a file of the preamble's, fetched before TeX ran: texworker.js prefetchDeps)
+      if (LP.is(S.repo)) { LP.noteTree(S.repo, m); if (m.type === 'fetched' && m.tree && !m.pre) { this.fetchedN++; if (this.coldDone) this.refetch(); } }
       return;
     }
     if (m.type === 'files') { const f = this.filesWait; this.filesWait = null; this.pdfFor = null; this.pdfReject = null; if (f) f(m); return; }
@@ -342,7 +344,7 @@ const LT = {
       if (m.type === 'done') $('#pstat').textContent = `complete · ${m.ms} ms`;
       const kind = m.type === 'page' ? 'preview' : 'done';
       if (text === undefined && run) return;
-      pvOnView({view: 0, kind, pages: m.n, hashes: m.hashes, srcb: m.srcb, dl: m.dl || {}, text, at: this.textAt && this.textAt[run],
+      pvOnView({view: 0, kind, pages: m.n, hashes: m.hashes, srcb: m.srcb, srcPath: this.paths && this.paths[run], dl: m.dl || {}, text, at: this.textAt && this.textAt[run],
                 stale: !S.view || text === undefined || S.view.state.doc.toString() !== text});
     }
   },

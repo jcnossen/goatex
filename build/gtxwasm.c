@@ -798,8 +798,9 @@ void __wrap_writefontstuff(void) {}
  *                                  baseline; where it comes from in the input (engine/c/gtxsrcpos.h):
  *                                  bytes o..o+l of the file of the last s line
  *   s <fid> <name>                 (before such a character) the file the next characters come from
- *   r <h> <dv> <w> <ht>            a rule: its lower left corner, width and height
- *   x                              (last) material not followed here (leaders, a vbox in a line)
+ *   r <h> <dv> <w> <ht>            a rule: its lower left corner, width and height (also leaders of a
+ *                                  rule: that rule over the glue's set width, as pdf_hlist_out draws it)
+ *   x                              (last) material not followed here (leaders of a box, an image)
  * An hbox appended to a vertical list or an alignment's rows (one-line captions, title lines,
  * tables: no line breaking, see gtx_hbox_done) come as "h" (first), then as above; rules between the
  * rows (\hline) as
@@ -1007,7 +1008,14 @@ static void para_vlist(halfword box, scaled h, scaled v) {
         }
       }
       ruleht = ruleht + curg;
-      if (P_SUB(p) >= 100) pbad = 1;   /* leaders */
+      if (P_SUB(p) >= 100) {   /* leaders: of a rule, that rule as high as the glue (pdf_vlist_out); of a box, not followed */
+        halfword lb = P_LINK(p + 1);
+        if (lb > P_NULL && lb < himemmin && P_TYPE(lb) == 2) {
+          scaled wd = P_WD(lb);
+          if (wd == P_RUNNING) wd = P_WD(box);
+          if (ruleht > 0 && wd > 0) para_rule(h, v + ruleht, wd, ruleht);
+        } else pbad = 1;
+      }
       v += ruleht;
       break;
     }
@@ -1069,7 +1077,15 @@ static void para_hlist(halfword box, scaled h, scaled dv) {
         }
       }
       rulewd = rulewd + curg;
-      if (P_SUB(p) >= 100) pbad = 1;   /* leaders */
+      if (P_SUB(p) >= 100) {   /* leaders: of a rule, that rule as wide as the glue (pdf_hlist_out goes */
+        halfword lb = P_LINK(p + 1);   /* to its rule output then, whatever the kind of leaders); of a box, not followed */
+        if (lb > P_NULL && lb < himemmin && P_TYPE(lb) == 2) {
+          scaled ht = P_HT(lb), dp = P_DP(lb);
+          if (ht == P_RUNNING) ht = P_HT(box);
+          if (dp == P_RUNNING) dp = P_DP(box);
+          if (ht + dp > 0 && rulewd > 0) para_rule(h, dv + dp, rulewd, ht + dp);
+        } else pbad = 1;
+      }
       h += rulewd;
       break;
     }
@@ -1296,6 +1312,9 @@ static int para_send(halfword pre, halfword from, int nested, int display) {
       if ((display == 1 || (display == 0 && !nl)) && P_SUB(p) >= 1 && P_SUB(p) <= 18 && ng < NGLUE) {
         gpar[ng] = P_SUB(p) - 1; gv[ng] = v; gw[ng] = zmem[P_INFO(p + 1) + 1].cint; ng++;
       }
+      /* (leaders between the rows -- of a rule, a table's vertical lines; of a box --: their glue is
+       * not set yet (the list is not packed), so where they are and how high is not known here) */
+      if (P_SUB(p) >= 100) pbad = 1;
       v += zmem[P_INFO(p + 1) + 1].cint;
       break;
     case 11: v += P_WD(p); break;

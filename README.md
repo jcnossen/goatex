@@ -61,7 +61,7 @@ drop files onto the file list to add them.
 TeX in the browser reads TeX Live's files: packages, fonts, the LaTeX format. `server.py` fetches
 those from a GOATeX server (`--tex`, by default https://goatex.app, which serves them without an
 account) and passes them on. It sends only the names of the TeX files and fonts your documents ask
-for, never your documents. The browser keeps what it fetched, so after a first visit the editor
+for (and their packages' options), never your documents. The browser keeps what it fetched, so after a first visit the editor
 also works offline.
 
 Options: `--port 8080`, `--host 127.0.0.1` (the address to listen on), `--tex <url>`, `--open`.

@@ -180,6 +180,136 @@ async function fmtKeep() {
   fmtKeeping = false;
 }
 
+// A project kept in the browser: the TeX tree's files its preamble reads, at once before TeX's first
+// run (else a round trip for each as TeX misses it, ~150 for a paper with tikz, and then a run from
+// scratch with them all: localtex.js refetch). The server knows them by the preamble's class,
+// packages and libraries (app.py local_deps): their names and options are all it is sent of the
+// project. The project's own .sty, .cls and \input files are read here for theirs.
+const DEPS_NAME = /^[A-Za-z0-9][\w+-]*(\.[\w+-]+)*$/, DEPS_OPTS = /^[\w=.,:+!* -]{0,200}$/, DEPS_MAX = 60;
+// (of \iffalse and \ifpdf -- pdfTeX's: true -- ... \else ... \fi, the branch TeX takes; nested
+// conditionals counted, \newif and \ifthenelse not; unbalanced: as it is)
+function texBranches(t) {
+  const tok = /\\(newif\s*\\[A-Za-z@]+|if[A-Za-z@]*|else|fi)(?![A-Za-z@])/g;
+  for (let n = 0; n < 500; n++) {
+    let m, at = -1, from = 0, keep = false, depth = 0, els = -1, elsTo = 0, done = false;
+    tok.lastIndex = 0;
+    while ((m = tok.exec(t))) {
+      const w = m[1];
+      if (at < 0) {
+        if (w === 'iffalse' || w === 'ifpdf') { at = m.index; from = tok.lastIndex; keep = w === 'ifpdf'; }
+        continue;
+      }
+      if (w.startsWith('newif') || w === 'ifthenelse') continue;
+      if (w.startsWith('if')) depth++;
+      else if (w === 'else') { if (!depth && els < 0) { els = m.index; elsTo = tok.lastIndex; } }
+      else if (depth) depth--;
+      else {
+        const yes = t.slice(from, els < 0 ? m.index : els), no = els < 0 ? '' : t.slice(elsTo, m.index);
+        t = t.slice(0, at) + (keep ? yes : no) + t.slice(tok.lastIndex);
+        done = true;
+        break;
+      }
+    }
+    if (!done) return t;
+  }
+  return t;
+}
+function preambleDeps() {
+  const local = new Map(LOCAL.files.map(([rel, d]) => [norm('/' + rel), d]));
+  if (curFile && curFile.path) local.set(norm('/' + curFile.path), te.encode(curFile.text));
+  // (comments out: a % not escaped, after an even number of backslashes)
+  const text = (p) => (local.has(norm(p)) ? texBranches(td.decode(local.get(norm(p))).replace(/(^|[^\\])((?:\\\\)*)%.*$/gm, '$1$2')) : null);
+  const upTo = (t) => { const i = t.indexOf('\\begin{document}'); return i < 0 ? t : t.slice(0, i); };
+  const main = text('/' + man.main);
+  if (main === null) return null;
+  const d = {cls: '', co: '', pk: [], lb: [], bst: [], fd: []}, seen = new Set(), names = new Set();
+  const add = (list, x, key) => { if (!names.has(key) && names.size < DEPS_MAX) { names.add(key); list.push(x); } };
+  const re = /\\(documentclass|LoadClass(?:WithOptions)?|usepackage|RequirePackage(?:WithOptions)?|use(tikz|pgf|pgfplots)library|(tcb)uselibrary|input|include)\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}/g;
+  const scan = (t, depth) => {
+    for (const [, cmd, lib, tcb, o = '', arg] of t.matchAll(re)) {
+      const opts = o.replace(/\s+/g, ''), ok = DEPS_OPTS.test(opts);
+      for (const n of arg.split(',').map((s) => s.trim()).filter(Boolean)) {
+        // (the project's own: what it loads, not it; TeX looks for it in the main file's directory)
+        const own = cmd === 'input' || cmd === 'include' ? (local.has(norm('/' + n)) ? '/' + n : '/' + n + '.tex')
+          : '/' + n + (/Class|documentclass/.test(cmd) ? '.cls' : '.sty');
+        if (!lib && !tcb && local.has(norm(own))) {
+          if (depth < 4 && !seen.has(norm(own))) { seen.add(norm(own)); scan(cmd === 'input' || cmd === 'include' ? upTo(text(own)) : text(own), depth + 1); }
+          continue;
+        }
+        if (!DEPS_NAME.test(n) || cmd === 'input' || cmd === 'include') continue;
+        if (lib || tcb) add(d.lb, (lib || tcb) + ':' + n, 'l:' + n);
+        else if (/Class|documentclass/.test(cmd)) { if (!d.cls) { d.cls = n; d.co = ok ? opts : ''; } }
+        else add(d.pk, n + (opts && ok ? '[' + opts + ']' : ''), 'p:' + n);
+      }
+    }
+  };
+  scan(upTo(main), 0);
+  for (const [, n] of main.matchAll(/\\bibliographystyle\s*\{\s*([^}\s]+)\s*\}/g)) if (DEPS_NAME.test(n)) add(d.bst, n, 'b:' + n);
+  // the fonts it names itself (\renewcommand{\rmdefault}{ptm}, \fontfamily{phv}): their shapes too
+  for (const t of [upTo(main)].concat([...seen].map(text))) {
+    for (const [, k, n] of t.matchAll(/\\(?:(?:re)?newcommand\*?|def)\s*\{?\s*\\(rm|sf|tt)default\s*\}?\s*\{\s*([^}\s]+)\s*\}/g)) if (DEPS_NAME.test(n)) add(d.fd, k + ':' + n, 'f:' + k + n);
+    for (const [, n] of t.matchAll(/\\fontfamily\s*\{\s*([^}\s\\]+)\s*\}/g)) if (DEPS_NAME.test(n)) add(d.fd, 'ff:' + n, 'f:ff' + n);
+  }
+  return d.cls || d.pk.length ? d : null;
+}
+// {files: [[path, bytes, [path, hash, size]]...] new here, absent: ['type|name' not in the tree...]}, or
+// null: on any error (offline, an old server, busy: 503, no answer in 5 s), none, and TeX finds them as
+// before. (The server's answer within 5 s, its files within 20.)
+async function prefetchDeps() {
+  const ctl = new AbortController();
+  let timer = 0;
+  const ask = async (url) => {
+    clearTimeout(timer); timer = setTimeout(() => ctl.abort(), 5000);
+    const r = await fetch(url, {signal: ctl.signal});
+    clearTimeout(timer); timer = setTimeout(() => ctl.abort(), 20000);
+    if (!r.ok) throw new Error('deps ' + r.status);
+    return r;
+  };
+  try {
+    const d = preambleDeps();
+    if (!d) return null;
+    const u = new URLSearchParams({local: 1, cls: d.cls || 'article', co: d.co});
+    for (const k of ['pk', 'lb', 'bst', 'fd']) for (const x of d[k]) u.append(k, x);
+    const known = new Set(man.tree.map((t) => t[0]).concat((LOCAL.tree || []).map((t) => t[0])));
+    // (the files with the list, unpacked as tree_pack has them, its hash on each header line)
+    const bundle = async () => {
+      const r = await ask('/api/tex/deps?' + u + '&get=1');
+      const buf = new Uint8Array(await r.arrayBuffer()), out = new Map();
+      let i = buf.indexOf(10);
+      const head = JSON.parse(td.decode(buf.subarray(0, i)));
+      for (i++; i < buf.length;) {
+        let j = i; while (j < buf.length && buf[j] !== 10) j++;
+        const [p, n, h] = td.decode(buf.subarray(i, j)).split('\t');
+        if (j + 1 + +n > buf.length) break;
+        out.set(p, [buf.subarray(j + 1, j + 1 + +n), h]);
+        i = j + 1 + +n;
+      }
+      return {head, out};
+    };
+    // a first visit: all of them in one request; else the list, and those not had (if any)
+    let head, got = new Map();
+    if (!(LOCAL.tree || []).length) ({head, out: got} = await bundle());
+    else {
+      head = await (await ask('/api/tex/deps?' + u)).json();
+      const need = head.files.filter((t) => !known.has(t[0]));
+      if (need.length > 8) got = (await bundle()).out;
+      else for (const x of await Promise.all(need.map((t) => getTree(t).then((b) => [t[0], [b, t[1]]], () => null)))) if (x) got.set(x[0], x[1]);
+    }
+    const files = [];
+    for (const t of head.files) {
+      const g = got.get(t[0]);
+      if (!known.has(t[0]) && g && g[1] === t[1]) files.push([t[0], g[0], t]);
+    }
+    // (kept by hash, as getTree keeps them: the project's list has them for the next visit)
+    caches.open(TREE_CACHE).then((c) => Promise.all(files.map(([, b, t]) => c.put(treeUrl(t), new Response(b))))).catch(() => {});
+    return {files, absent: head.absent || []};
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function open(repo) {
   repoName = repo;
   const t0 = performance.now();
@@ -221,10 +351,22 @@ async function open(repo) {
   const extraP = LOCAL ? Promise.all((LOCAL.tree || []).map(async (t) => {
     try { return [t[0], await getTree(t)]; } catch (e) { if ([404, 409, 410].includes(e.status)) post({type: 'stale', tree: t}); return null; }
   })) : null;
-  const [tree, doc, mod, wasmMod, extra] = await Promise.all([treeFiles(), docP, modP, wasmP, extraP]);
+  const depsP = LOCAL ? prefetchDeps() : null;
+  const [tree, doc, mod, wasmMod, extra, deps] = await Promise.all([treeFiles(), docP, modP, wasmP, extraP, depsP]);
   // (not asked again: LaTeX probes for optional files; only if looked up in this same TeX tree)
   if (LOCAL && LOCAL.missingVer && LOCAL.missingVer === treeVer()) for (const k of LOCAL.missing || []) missing.add(k);
   for (const x of extra || []) if (x && !man.tree.some((t) => t[0] === x[0])) { tree.push(x); found.set('x|' + x[0], x[0]); }
+  // the preamble's files (prefetchDeps): kept in the project's list like those TeX fetches ('fetched'),
+  // but not fetched during a run: no run from scratch for them (pre, localtex.js onMsg)
+  if (deps) {
+    for (const k of deps.absent) missing.add(k);
+    for (const [p, data, t] of deps.files) {
+      if (found.has('x|' + p)) continue;
+      tree.push([p, data]); found.set('x|' + p, p);
+      post({type: 'fetched', name: p.slice(p.lastIndexOf('/') + 1), path: p, bytes: data.length, tree: t, pre: true});
+    }
+  }
+  T.deps = deps ? deps.files.length : -1;
   // (a server without 'apart': the format in the pack, gzipped -- unpacked here; in TeX it took ~0.1 s)
   for (const t of tree) if (/\.fmt$/.test(t[0])) t[1] = await unpacked(t[1]);
   const tLoad = performance.now() - t0;
@@ -676,7 +818,7 @@ function startRun(id, from, refresh = 0, hint = null, prepareOnly = false, over 
       if (h !== shown[n - 1]) R.changed = true;
       if (R.paraSent && R.paraPage === undefined) R.paraPage = n;   // (the first page after its lines: see worthGoingOn)
       shown[n - 1] = h;
-      post({type: 'page', run: id, n, hashes: hs, srcb: srcbNow(n), dl, ms: Math.round(performance.now() - R.t0),
+      post({type: 'page', run: id, n, hashes: hs, srcb: R.spec ? undefined : srcbNow(n), dl, ms: Math.round(performance.now() - R.t0),
             prof: firstPage ? R.prof : undefined});
     };
     // the edited paragraph's lines, before its page is done (the page shows them at once)
@@ -745,7 +887,7 @@ function startRun(id, from, refresh = 0, hint = null, prepareOnly = false, over 
         specHashesOf = null;
       }
       // (the format into Cache Storage soon after: a little later than the first page's fonts)
-      const srcb = srcbNow(R.pages);
+      const srcb = R.spec ? undefined : srcbNow(R.pages);   // (a speculative run's positions: in its virtual text, which the page side does not have)
       if (id === 0) { post({type: 'cold', hashes: hs, srcb, ms: Math.round(performance.now() - R.t0)}); if (fmtE) setTimeout(fmtKeep, 2000); }
       else post({type: 'done', run: id, hashes: hs, srcb, ms: Math.round(performance.now() - R.t0), status: code});
       resolve();

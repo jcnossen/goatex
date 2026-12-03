@@ -23,7 +23,24 @@ const FONTS = {};   // "pfb|enc" -> {m, g: {code: [adv, path, text]}, p2: {}} (o
 const IMGS = {};    // url -> HTMLImageElement
 
 // ---------- text normalization and source tokens ----------
-const normW = (w) => w.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+// (a Latin letter without its accents, a dotless i or j the i or j: the page's \"u is a u under a
+// separate accent glyph (OT1, wordsOf), T1's a ü; one letter for one, so a word's letters stay its
+// glyphs)
+const normW = (w) => w.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+  .replace(/[À-ɏḀ-ỿ]/g, (c) => c.normalize('NFD')[0]).replace(/[ıȷ]/g, (c) => (c === 'ı' ? 'i' : 'j'));
+// an accent's own glyph (set over or under a letter by \accent)
+const ACC_GLYPH = /^[¨´¸¯ˆˇ˘˙˚˛˜˝ˋ`^~]$/;
+// a source token's letters and offsets: offset (in the text) of its letter c, and back. (A token
+// with a letter that is a command, \o{}stergaard, has its letters' offsets in m: no caret inside
+// the command.)
+const tokLen = (t) => (t.m ? t.m.length - 1 : t.e - t.s);
+const tokAt = (t, c) => t.s + (t.m ? t.m[Math.max(0, Math.min(c, t.m.length - 1))] : Math.max(0, Math.min(c, t.e - t.s)));
+function tokC(t, offset) {
+  const d = offset - t.s;
+  if (!t.m) return Math.max(0, Math.min(d, t.e - t.s));
+  let c = 0; while (c + 1 < t.m.length && t.m[c + 1] <= d) c++;
+  return c;
+}
 const isWordCh = (ch) => /[\p{L}\p{N}]/u.test(ch);
 
 // arguments that never appear as text on the page (keys, labels, file names, environments)
@@ -159,6 +176,17 @@ function tokensEdit(old, from, to, ins, preText) {
   scheduleChanges();
 }
 
+// a letter that is a command: \o \ss \ae \aa \l \i (with its {}, or the space TeX drops before a
+// letter); an accent on a letter: \"u \'{e} \v{C} \"\i (the letter itself, as the page has it: see
+// wordsOf, normW)
+const LC_LETTER = String.raw`\\(ss|ae|AE|oe|OE|aa|AA|o|O|l|L|i|j)(?![A-Za-z@])(?:\{\}|[ \t](?=\p{L}))?`;
+// (not \= \. -- tabbing's, a code listing's --, nor \t: no part of a word; \r \k \d \b only with
+// braces; a double accent, \'{\^e}, braced)
+const LC_ACCENT = String.raw`\\(?:['"^${'`'}~]|[uvHc](?=[{ \t])|[rkdb](?=\{))[ \t]*(?:\{[ \t]*(?:\\['"^${'`'}~][ \t]*)?(?:([A-Za-z])|\\([ij])(?:\{\})?)[ \t]*\}|([A-Za-z])|\\([ij])(?![A-Za-z@])(?:\{\}|[ \t](?=\p{L}))?)`;
+const LETTER_CMD = new RegExp(`${LC_LETTER}|${LC_ACCENT}`, 'uy');
+const LETTER_OF = {ss: 'ß', ae: 'æ', AE: 'Æ', oe: 'œ', OE: 'Œ', aa: 'å', AA: 'Å', o: 'ø', O: 'Ø', l: 'ł', L: 'Ł', i: 'ı', j: 'ȷ'};
+const LETTER_IN = (lc) => (lc[1] ? LETTER_OF[lc[1]] : lc[2] || lc[4] || ((lc[3] || lc[5]) === 'i' ? 'ı' : 'ȷ'));
+const WORD_RE = new RegExp(String.raw`((?:[\p{L}\p{N}]|${LC_LETTER.replace('(ss|', '(?:ss|')}|${LC_ACCENT.replace(/\((?!\?)/g, '(?:')})+)|\\[A-Za-z@]+\*?|\\[^A-Za-z@]`, 'gu');   // (a control symbol, \\ too: no word's start)
 function lineTokens(line, pos, toks) {
   {
     let cut = line.length;
@@ -168,12 +196,29 @@ function lineTokens(line, pos, toks) {
     }
     const part = line.slice(0, cut), hidden = [];
     for (const m of part.matchAll(HIDDEN_ARGS)) hidden.push([m.index, m.index + m[0].length]);
-    const re = /\\[A-Za-z@]+\*?|[\p{L}\p{N}]+/gu;
+    // (a word: letters, and the commands that are letters, \o \ss \ae \aa \l \i, with their {} or
+    // space; other commands are no part of it)
+    const re = WORD_RE;
+    re.lastIndex = 0;
     let m;
     while ((m = re.exec(part))) {
-      if (m[0][0] === '\\') continue;
+      if (!m[1]) continue;
       const hid = hidden.some(([a, b]) => m.index >= a && m.index < b);
-      toks.push({n: normW(m[0]), s: pos + m.index, e: pos + m.index + m[0].length, hid, lh: hid});
+      const t = {n: '', s: pos + m.index, e: pos + m.index + m[1].length, hid, lh: hid};
+      if (m[1].indexOf('\\') < 0) t.n = normW(m[1]);
+      else {
+        // (each letter command one letter: the offsets of the word's letters, then its end)
+        let w = '', j = 0;
+        const map = [];
+        while (j < m[1].length) {
+          LETTER_CMD.lastIndex = j;
+          const lc = m[1][j] === '\\' ? LETTER_CMD.exec(m[1]) : null;
+          if (lc) { map.push(j); w += LETTER_IN(lc); j += lc[0].length; } else { map.push(j); w += m[1][j]; j++; }
+        }
+        map.push(m[1].length);
+        t.n = normW(w); t.m = map;
+      }
+      toks.push(t);
     }
   }
 }
@@ -461,9 +506,36 @@ function wordsOf(pg, feed) {
     delete cur.ink;
     cur.line = lines.length - 1; ws.push(cur); cur = null;
   };
+  // an accent glyph (OT1's \"u: ¨ set over the u, before it): held; the letter under its middle goes
+  // on the word (the accent no part of it, as the source's \"u or ü is its letter); else as it was.
+  // (An accent set after its letter, \c{S} \d{a}: over the word's last letter, dropped; a second
+  // accent over the first, \'{\^e}: held with it.)
+  let pend = null;
   const glyphAt = (op) => {
     if (op.t !== 'g') return;
     const fd = pg.fonts[op.f], gi = fd && glyphInfo(fd, op.c);
+    // (\d{a}'s dot: a period set under the letter before it, its middle within that letter)
+    if (gi && gi.text === '.' && cur && !pend && Math.abs(op.Y - lastV) < (fd ? fd.size : 655360) * op.sc) {
+      const mid = op.X + gi.a * op.sc / 2;
+      if (mid > lastH && mid < lastH + lastA) return;
+    }
+    if (gi && ACC_GLYPH.test(gi.text)) {
+      const x0 = op.X, x1 = op.X + gi.a * op.sc, mid = (x0 + x1) / 2;
+      if (pend && mid > pend.x0 && mid < pend.x1) return;
+      if (pend) glyphIn(pend.op);
+      pend = null;
+      if (cur && Math.abs(op.Y - lastV) < (fd ? fd.size : 655360) * op.sc && mid > lastH && mid < lastH + lastA) return;
+      pend = {op, x0, x1, mid};
+      return;
+    }
+    if (pend) {
+      const x1 = op.X + (gi ? gi.a : 0) * op.sc;
+      if (!(gi && gi.word[0] && pend.mid > op.X && pend.mid < x1)) glyphIn(pend.op);
+      pend = null;
+    }
+    glyphIn(op, fd, gi);
+  };
+  const glyphIn = (op, fd = pg.fonts[op.f], gi = fd && glyphInfo(fd, op.c)) => {
     const a = (gi ? gi.a : 0) * op.sc, size = (fd ? fd.size : 655360) * op.sc;
     const X = op.X, Y = op.Y;
     // a new line: well below/above the line's baseline (sub- and superscripts are within
@@ -487,7 +559,7 @@ function wordsOf(pg, feed) {
         if (cur) { cur.trail = ch; flush(); }
         // (the glyphs after a word on its line, up to the next word: punctuation, a citation's
         // "[12]" -- caret stops between words, see pageStops)
-        const lw = ws[ws.length - 1], g = {t: ch, x0: X + a * k / nc, x1: X + a * (k + 1) / nc, v: Y, y0: Y - size * 0.75, y1: Y + size * 0.25};
+        const lw = ws[ws.length - 1], g = {t: ch, x0: X + a * k / nc, x1: X + a * (k + 1) / nc, v: Y, y0: Y - size * 0.75, y1: Y + size * 0.25, op};
         if (lw && lw.line === lines.length - 1) (lw.after || (lw.after = [])).push(g);
         else lead.push(g);   // (before the line's first word: "(" or a quote that starts a line)
         continue;
@@ -500,16 +572,17 @@ function wordsOf(pg, feed) {
         cur.nx[e] = cur.ink !== null && inkR !== null ? (cur.ink + inkL) / 2 : (cur.nx[e] + xa) / 2;
       }
       if (!cur) {
-        cur = {t: '', n: '', x0: xa, x1: xa, y0: Y - size * 0.75, y1: Y + size * 0.25, v: Y, nx: [k === 0 && inkR !== null ? Math.min(xa, inkL) : xa], f: op.f, m: !!op.m, ink: null};   // (an italic f's tail)
+        cur = {t: '', n: '', x0: xa, x1: xa, y0: Y - size * 0.75, y1: Y + size * 0.25, v: Y, nx: [k === 0 && inkR !== null ? Math.min(xa, inkL) : xa], f: op.f, m: !!op.m, ink: null, ops: []};   // (an italic f's tail)
         if (lead.length) { cur.lead = lead; lead = []; }
       }
-      cur.t += ch; cur.nx.push(xb); cur.x1 = xb;
+      cur.t += ch; cur.nx.push(xb); cur.x1 = xb; cur.ops.push(op);   // (a ligature's characters: its glyph's source)
       cur.ink = k === nc - 1 ? inkR : null;
       if (Y - size * 0.75 < cur.y0) cur.y0 = Y - size * 0.75;
       if (Y + size * 0.25 > cur.y1) cur.y1 = Y + size * 0.25;
     }
   };
   feed(glyphAt);
+  if (pend) glyphIn(pend.op);
   flush();
   if (ws.length) ws[ws.length - 1].eol = true;
   for (const w of ws) {
@@ -529,6 +602,132 @@ function wordsOf(pg, feed) {
   }
   for (const w of ws) w.lv = lines[w.line].v;   // the baseline of the word's line
   return ws;
+}
+
+// ---------- where a page's glyphs come from ----------
+// TeX's pages say for almost every glyph which bytes of which file made it (texlayout.js srcAt):
+// a character its own byte, text a command made (\cite's "[12]", \ref's "3") the command's name. They
+// are offsets in the text that TeX's run read (PV.srct[p]: the open file's text then, UTF-8); the
+// editor's text may have changed since (typing goes on while TeX works): they hold where the two
+// texts are still the same (their common start and end). Predicted pages: the glyphs of the TeX page
+// they come from (texBase); the edited paragraph's own glyphs have none.
+const U8 = new Map();   // text -> its non-ASCII characters' starts and ends, in bytes and UTF-16 units (null: ASCII)
+function u8Table(t) {
+  let tb = U8.get(t);
+  if (tb !== undefined) return tb;
+  tb = null;
+  if (/[^\x00-\x7f]/.test(t)) {
+    const B = [], U = [], B1 = [], U1 = [];
+    let b = 0;
+    for (let i = 0; i < t.length; i++) {
+      const c = t.charCodeAt(i);
+      if (c < 128) { b++; continue; }
+      B.push(b); U.push(i);
+      if (c < 0x800) b += 2;
+      else if (c >= 0xd800 && c < 0xdc00 && i + 1 < t.length) { b += 4; i++; }
+      else b += 3;
+      B1.push(b); U1.push(i + 1);
+    }
+    tb = {B: Int32Array.from(B), U: Int32Array.from(U), B1: Int32Array.from(B1), U1: Int32Array.from(U1)};
+  }
+  if (U8.size > 6) U8.clear();
+  U8.set(t, tb);
+  return tb;
+}
+// byte offset b of a text -> its UTF-16 offset (inside a character: the character's start)
+function u16At(tb, b) {
+  if (!tb) return b;
+  let lo = 0, hi = tb.B.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (tb.B[m] <= b) lo = m + 1; else hi = m; }
+  if (!lo) return b;
+  const i = lo - 1;
+  return b < tb.B1[i] ? tb.U[i] : tb.U1[i] + (b - tb.B1[i]);
+}
+// text t0 against t: the same up to P, and from E on (in t0; shifted by d in t)
+const SHIFTS = new Map();
+function textShift(t0, t) {
+  if (t0 === t) return null;
+  let sh = SHIFTS.get(t0);
+  if (sh && sh.t === t) return sh;
+  const n0 = t0.length, n = t.length, m = Math.min(n0, n);
+  let P = 0; while (P < m && t0.charCodeAt(P) === t.charCodeAt(P)) P++;
+  let Q = 0; while (Q < m - P && t0.charCodeAt(n0 - 1 - Q) === t.charCodeAt(n - 1 - Q)) Q++;
+  sh = {t, P, E: n0 - Q, d: n - n0};
+  if (SHIFTS.size > 8) SHIFTS.clear();
+  SHIFTS.set(t0, sh);
+  return sh;
+}
+// TeX's page p (the one a prediction shown there was made from)
+function pageOf(p) {
+  const pg = pageNow(PV.hashes[p]);
+  return pg && pg.pred ? pg.texBase || null : pg;
+}
+// page pg's source positions in the open file: {fi (its file id), base, tb, sh, n}, or null (none: a
+// server's page, a run of another file's text, the open file not on the page)
+function srcPg(pg) {
+  if (pg.pred) return pg.texBase && pg.texBase !== pg ? srcPg(pg.texBase) : null;
+  if (!pg.srcFiles || !PV.srct || !S.view || typeof LT === 'undefined' || !LT.rel) { pg._sp = null; return null; }
+  const text = docText(), c = pg._sp;
+  if (c && c.text === text && c.file === S.file && c.st && PV.srct[c.p] === c.st && pageOf(c.p) === pg) return c.sp;
+  let p = 0;
+  for (let q = 1; q <= PV.pages && !p; q++) if (pageOf(q) === pg) p = q;
+  const st = p ? PV.srct[p] : null;
+  let sp = null;
+  if (st && st.b && LT.rel(S.file) === st.path) {
+    const m = srcBases(st.b), want = st.path.replace(/^\.\//, '');
+    for (const fi in pg.srcFiles) {
+      const nm = pg.srcFiles[fi];
+      if ((nm === want || nm === want + '.tex' || nm + '.tex' === want) && m && m[fi] !== undefined) {
+        sp = {fi: +fi, base: m[fi], tb: u8Table(st.text), sh: textShift(st.text, text), n: text.length};
+        break;
+      }
+    }
+  }
+  pg._sp = {text, file: S.file, p, st, sp};
+  return sp;
+}
+// the text and bases page pg's positions were taken with (PV.srct[p]; undefined: a predicted page)
+function srcSt(pg) {
+  if (pg.pred) return undefined;
+  if (!pg.srcFiles) return null;
+  srcPg(pg);
+  return pg._sp ? pg._sp.st : null;
+}
+const sameSt = (a, b) => a === b || (!!a && !!b && a.b === b.b && a.path === b.path && a.text === b.text);
+// the offset in the open file's text (as it is now) of the first source character of glyph op; -1:
+// not known (no position, another file, in what changed since TeX's run)
+function srcOff(sp, op) {
+  if (!sp || !op || op.fi !== sp.fi) return -1;
+  const b0 = sp.base + op.o, u0 = u16At(sp.tb, b0), sh = sp.sh;
+  const o = !sh ? u0 : u16At(sp.tb, b0 + op.ol + 1) <= sh.P ? u0 : u0 >= sh.E ? u0 + sh.d : -1;
+  return o < sp.n ? o : -1;
+}
+// text a command made: a citation's "[12]" or "Maurer et al., 2020", a reference's "3" -- not the
+// words of the bibliography or of a label --, a number, a class's own words. (Text kept by a macro
+// from this file, \title{..}'s or a \newcommand's, says where it was written; an environment that keeps
+// its body and typesets it later (\begin{ack}..) gives its words the \begin's place, \maketitle an
+// amsart title's (made upper case): looked for near it.)
+const GEN = -3;   // (a word's alignment: made by a command; never looked for in the text)
+const CMD = -4;   // (srcWord: made by the command at srcWord.at, not a citation's or reference's)
+const GEN_CMD = /^(?:[a-zA-Z]*cite[a-zA-Z]*|[a-zA-Z]*[rR]ef|[a-zA-Z]*[rR]efrange|url|nolinkurl)$/;
+const ACCENT = new Set(['u', 'v', 'H', 'c', 'd', 'b', 'r', 't', 'k', 'i', 'j', 'o', 'O', 'ae', 'AE', 'oe', 'OE', 'aa', 'AA', 'ss', 'l', 'L']);
+const CMD_REACH = 6000;   // (how far from its command such a word is looked for)
+// word w's place by where TeX says its first glyph comes from: a token index, GEN, CMD, or -1 (not known)
+function srcWord(sp, w, text, toks) {
+  const o = w.ops && w.ops.length ? srcOff(sp, w.ops[0]) : -1;
+  if (o < 0) return -1;
+  if (text.charCodeAt(o) === 92) {
+    let e = o + 1; while (e < text.length && /[A-Za-z@]/.test(text[e])) e++;
+    const name = text.slice(o + 1, e);
+    if (name !== 'href' && name !== 'hyperref' && GEN_CMD.test(name)) return GEN;
+    if (name ? ACCENT.has(name) : /['`^"~=.]/.test(text[o + 1] || '')) return -1;   // (\'Ecole: its letters, by the text)
+    srcWord.at = o;
+    return CMD;
+  }
+  const i = tokIndexAt(toks, o + 1), t = toks[i];
+  if (!t || t.s > o || o >= t.e) return -1;
+  if (t.hid) return GEN;   // (a hidden argument shown: a \url's)
+  return t.n === w.n ? i : -1;
 }
 
 // source token index of every word of page pg (-1: not from the open file / not found):
@@ -558,6 +757,10 @@ function realign(pg, ws, toks) {
 
 function alignPage(pg) {
   const toks = srcTokens(), ws = pageWords(pg);
+  // (TeX's positions for the page changed -- a speculative run's page confirmed by the real one, of
+  // other text --: aligned again)
+  const st = srcSt(pg);
+  if (pg.align && st !== undefined && !sameSt(pg.alignSt, st)) { pg.align = null; pg.alignSeed = null; }
   if (pg.align && pg.alignFor === PV.tokText) return pg.align;
   // an alignment made before the last edits: moved along with the tokens (an edit shifts the
   // tokens after it); only the words that were in (or adjacent to) an edited range are looked for again
@@ -573,12 +776,12 @@ function alignPage(pg) {
         if (i >= e.a) {
           out[k] = i >= e.b ? i + e.dt : -2;
           if (prevOk < e.b && (i < e.b || prevOk < e.a)) {
-            for (let q = k - 1; q >= 0 && out[q] < 0; q--) out[q] = -2;
+            for (let q = k - 1; q >= 0 && out[q] < 0; q--) if (out[q] !== GEN) out[q] = -2;
           }
         }
         prevOk = i;
       }
-      if (prevOk < e.b) for (let q = out.length - 1; q >= 0 && out[q] < 0; q--) out[q] = -2;
+      if (prevOk < e.b) for (let q = out.length - 1; q >= 0 && out[q] < 0; q--) if (out[q] !== GEN) out[q] = -2;
     }
     pg.align = out;
     return realign(pg, ws, toks);
@@ -594,19 +797,27 @@ function alignPage(pg) {
     pg.align = null;
   }
   const out = new Array(ws.length).fill(-1);
+  // (where TeX says the words come from, when it does: that token; text a \cite or \ref made: none)
+  const sp = srcPg(pg), text = sp ? docText() : null;
   let j = -1, miss = 0;
   for (let k = 0; k < ws.length; k++) {
     const w = ws[k];
     if (w.cont || !w.n) continue;
-    let f = -1;
+    let f = sp ? srcWord(sp, w, text, toks) : -1, at = -1;
+    if (f === GEN) { out[k] = GEN; if (w.hy && k + 1 < ws.length) out[k + 1] = GEN; continue; }
+    if (f >= 0) { out[k] = f; j = f; miss = 0; if (w.hy && k + 1 < ws.length) out[k + 1] = f; continue; }
+    if (f === CMD) at = srcWord.at;
+    f = -1;
     // a lone digit or letter (a citation or footnote mark) only right after the previous word
     const reach = w.n.length <= 1 || /^\d+$/.test(w.n) ? 3 : 30;
     if (j >= 0) for (let i = j + 1; i < Math.min(toks.length, j + reach); i++) if (toks[i].n === w.n && !toks[i].hid) { f = i; break; }
     if (f < 0 && (j < 0 || miss >= 3)) { const loc = locateLocal(pg, k); if (loc) f = loc.i; }
+    // (made by a command: only near it; else not this file's text -- no source, as a citation's)
+    if (at >= 0 && f >= 0 && Math.abs(toks[f].s - at) > CMD_REACH) f = -1;
     if (f >= 0) { out[k] = f; j = f; miss = 0; if (w.hy && k + 1 < ws.length) out[k + 1] = f; }
-    else miss++;
+    else { miss++; if (at >= 0) { out[k] = GEN; if (w.hy && k + 1 < ws.length) out[k + 1] = GEN; } }
   }
-  pg.align = out; pg.alignFor = PV.tokText; pg.alignVer = PV.tokVer;
+  pg.align = out; pg.alignFor = PV.tokText; pg.alignVer = PV.tokVer; pg.alignSt = st;
   return out;
 }
 
@@ -625,6 +836,7 @@ async function pvAttach(hashes) {
   if (PV.hyphRepo !== S.repo) { HYPH = null; PV.hyphQ = null; PV.hyphRepo = S.repo; }   // (the document's own exceptions)
   loadHyph();
   PV.hashes = [null, ...hashes]; PV.pages = hashes.length; PV.pred = {};
+  PV.srct = null; PV.srcb = null;   // (the source positions' texts and bases: the old document's)
   PV.of = S.repo + ':' + S.doc;   // (whose pages: agentview.js answers only for these)
   PV.caret = null; PV.anchor = null; PV.echo = null; PV.cd = null;
   if (hashes.length) { const pg = await getPage(hashes[0]); if (pg) PV.size = [pg.w, pg.h]; }
@@ -857,6 +1069,8 @@ async function pvOnView(v) {
     if (v.stale && PV.pred[p]) { if (PV.pred[p] !== hs[p - 1]) delete DL[PV.pred[p]]; delete PV.pred[p]; }
     if (PV.hashes[p] !== hs[p - 1]) { PV.hashes[p] = hs[p - 1]; changed.push(p); }
     if (v.srcb) (PV.srcb = PV.srcb || [])[p] = v.srcb[p - 1];   // (the pages' source bases: texlayout.js srcAt)
+    // (and the open file's text that run read, which the positions are in: srcPg)
+    (PV.srct = PV.srct || [])[p] = v.srcb && v.srcPath && v.text !== undefined ? {text: v.text, path: v.srcPath, b: v.srcb[p - 1]} : null;
   }
   if (!v.stale) {
     for (const p in PV.pred) if (PV.hashes[p] !== PV.pred[p]) delete DL[PV.pred[p]];
@@ -1077,7 +1291,7 @@ function wordSource(pg, k) {
   const al = alignPage(pg), toks = srcTokens();
   const i = al[k];
   if (i >= 0) return {start: toks[i].s, end: toks[i].e, k, i};
-  return locateLocal(pg, k);
+  return i === GEN ? null : locateLocal(pg, k);
 }
 
 // the words around word k, for the server to find it in another file
@@ -1127,7 +1341,7 @@ function posOfSync(offset, near) {
     const pg = pageNow(PV.hashes[p]);
     if (pg) {
       const k = pickK(pg, p, t);
-      if (k >= 0) return {p, k, c: Math.max(0, Math.min(offset - tok.s, tok.e - tok.s)), pg};
+      if (k >= 0) return {p, k, c: tokC(tok, offset), pg};
     }
   }
   return null;
@@ -1145,21 +1359,21 @@ async function posOf(offset, near) {
   for (const p of order) {   // the page word aligned with this token
     const pg = pageNow(PV.hashes[p]) || await getPage(PV.hashes[p]); if (!pg) continue;
     const k = pickK(pg, p, t);
-    if (k >= 0) return {p, k, c: Math.max(0, Math.min(offset - tok.s, tok.e - tok.s)), pg};
+    if (k >= 0) return {p, k, c: tokC(tok, offset), pg};
   }
   for (let p = 1; p <= PV.pages; p++) {   // further away: pages at hand first
     if (order.includes(p)) continue;
     const pg = pageNow(PV.hashes[p]); if (!pg) continue;
     const k = pickK(pg, p, t);
-    if (k >= 0) return {p, k, c: Math.max(0, Math.min(offset - tok.s, tok.e - tok.s)), pg};
+    if (k >= 0) return {p, k, c: tokC(tok, offset), pg};
   }
   const before = toks.slice(Math.max(0, t - 4), t).map(x => x.n), after = toks.slice(t + 1, t + 5).map(x => x.n);
   for (const p of order) {
     const pg = pageNow(PV.hashes[p]) || await getPage(PV.hashes[p]); if (!pg) continue;
-    const ws = pageWords(pg);
+    const ws = pageWords(pg), al = alignPage(pg);
     let best = null;
     ws.forEach((w, k) => {
-      if (w.cont || w.n !== tok.n) return;
+      if (w.cont || w.n !== tok.n || al[k] === GEN) return;
       const sb = [], sa = [];
       for (let j = k - 1; j >= 0 && sb.length < 7; j--) if (!ws[j].cont) sb.push(ws[j].n);
       for (let j = k + 1; j < ws.length && sa.length < 7; j++) if (!ws[j].cont) sa.push(ws[j].n);
@@ -1169,7 +1383,7 @@ async function posOf(offset, near) {
       if (!best || score > best.score) best = {score, k};
     });
     if (best && best.score >= Math.min(2, before.length + after.length))
-      return {p, k: best.k, c: Math.max(0, Math.min(offset - tok.s, tok.e - tok.s)), pg};
+      return {p, k: best.k, c: tokC(tok, offset), pg};
   }
   return null;
 }
@@ -1192,32 +1406,35 @@ function xyOf(pg, k, c) {
 const SHOWN_AS = [['---', '—'], ['--', '–'], ['``', '“'], ["''", '”'], ['`', '‘'], ["'", '’']];
 function pageStops(pg) {
   const text = docText();
-  if (pg.stops && pg.stops.text === text) return pg.stops.list;
-  const ws = pageWords(pg), al = alignPage(pg), toks = srcTokens(), list = [];
+  const st = srcSt(pg);
+  if (pg.stops && pg.stops.text === text && (st === undefined || sameSt(pg.stops.st, st))) return pg.stops.list;
+  const ws = pageWords(pg), al = alignPage(pg), toks = srcTokens(), list = [], sp = srcPg(pg);
   const ks = [];
   for (let k = 0; k < ws.length; k++) if (al[k] >= 0 && !ws[k].cont) ks.push(k);
   const nextTok = (ti, d) => { while (ti >= 0 && ti < toks.length && toks[ti].hid) ti += d; return ti >= 0 && ti < toks.length ? ti : -1; };
   if (ks.length && ws[ks[0]].lead) {
     // before the page's first word: a "(" or a quote that starts it (the source since the word before)
     const k0 = ks[0], t0 = toks[al[k0]], tp = nextTok(al[k0] - 1, -1), st = tp >= 0 ? toks[tp].e : 0;
-    if (t0.s - st <= 300) gapStops(text.slice(st, t0.s), st, ws[k0].lead.map(g => Object.assign({k: k0}, g)), list);
+    if (t0.s - st <= 300) gapStops(text.slice(st, t0.s), st, ws[k0].lead.map(g => Object.assign({k: k0, so: srcOff(sp, g.op)}, g)), list);
   }
   for (let q = 0; q < ks.length; q++) {
     const k = ks[q], w = ws[k], tok = toks[al[k]];
-    for (let c = 0; c <= tok.e - tok.s; c++) { const g = xyOf(pg, k, c); list.push({o: tok.s + c, x: g.x, v: g.v, y0: g.y0, y1: g.y1, k: c > (w.n1 || Infinity) ? k + 1 : k}); }
+    for (let c = 0, n = tokLen(tok); c <= n; c++) { const g = xyOf(pg, k, c); list.push({o: tokAt(tok, c), x: g.x, v: g.v, y0: g.y0, y1: g.y1, k: c > (w.n1 || Infinity) ? k + 1 : k}); }
     // the source between this word and the page's next one, against the glyphs between them
     const k2 = q + 1 < ks.length ? ks[q + 1] : ws.length, t2 = k2 < ws.length ? toks[al[k2]] : null;
     // the glyphs in between: punctuation after words, and the characters of the words the
     // alignment did not place (a formula's letters, a citation's number)
+    // (so: where TeX says a glyph comes from, in the text as it is now; -1: not known)
     const A = [], wl = w.hy ? k + 1 : k;
-    const glyphs = (gs, u) => { for (const g of gs || []) A.push({t: g.t, x0: g.x0, x1: g.x1, v: g.v, y0: g.y0, y1: g.y1, k: u}); };
+    const glyphs = (gs, u) => { for (const g of gs || []) A.push({t: g.t, x0: g.x0, x1: g.x1, v: g.v, y0: g.y0, y1: g.y1, k: u, so: srcOff(sp, g.op)}); };
     glyphs(ws[wl].after, wl);
     let G;
     if (t2 && t2.s > tok.e && t2.s - tok.e <= 2000) {
       for (let u = wl + 1; u < k2; u++) {
         const W = ws[u], cs = [...W.t];
         glyphs(W.lead, u);
-        if (!W.cont && W.nx.length === cs.length + 1) cs.forEach((ch, i) => A.push({t: ch, x0: W.nx[i], x1: W.nx[i + 1], v: W.v, y0: W.y0, y1: W.y1, k: u}));
+        const ops = W.ops && W.ops.length === cs.length ? W.ops : null;
+        if (!W.cont && W.nx.length === cs.length + 1) cs.forEach((ch, i) => A.push({t: ch, x0: W.nx[i], x1: W.nx[i + 1], v: W.v, y0: W.y0, y1: W.y1, k: u, so: ops ? srcOff(sp, ops[i]) : -1}));
         glyphs(W.after, u);
       }
       glyphs(ws[k2].lead, k2);
@@ -1238,7 +1455,7 @@ function pageStops(pg) {
     if (A.length) gapStops(G, tok.e, A, list);
   }
   list.sort((a, b) => a.o - b.o);
-  pg.stops = {text, list};
+  pg.stops = {text, list, st};
   return list;
 }
 // commands that print no glyph of their own (\left: its delimiter is the next source character)
@@ -1246,8 +1463,12 @@ const NO_GLYPH = new Set(['begin', 'end', 'centering', 'raggedright', 'raggedlef
   'tiny', 'scriptsize', 'footnotesize', 'small', 'normalsize', 'large', 'Large', 'LARGE', 'huge', 'Huge', 'par', 'newline', 'linebreak',
   'pagebreak', 'newpage', 'clearpage', 'vfill', 'hfill', 'smallskip', 'medskip', 'bigskip', 'label', 'index', 'nonumber', 'notag', 'protect', 'hspace', 'vspace', 'quad', 'qquad', 'noindent', 'left', 'right', 'middle', 'big', 'Big', 'bigg', 'Bigg', 'bigl', 'bigr', 'Bigl', 'Bigr', 'biggl', 'biggr', 'displaystyle', 'textstyle', 'scriptstyle', 'limits', 'nolimits', 'phantom', 'hphantom', 'vphantom', 'nobreak', 'allowbreak', 'relax', 'ignorespaces', 'xspace']);
 const SAME_GLYPH = {'-': '−', '*': '∗', "'": '′', '’': '′'};   // (in a formula: a minus, an asterisk, a prime)
+// (A's glyphs may say where TeX took them from (so, an offset of the text; -1: not known): a command's
+// glyphs are then the ones from it, a character's glyph the one from it, and a command whose glyphs
+// come from its arguments (\frac{a}{b}, \textbf{x}) has stops inside them)
 function gapStops(G, base, A, list) {
   const same = (t, g) => g === t || SAME_GLYPH[t] === g;
+  const inG = (so) => so >= base && so < base + G.length;   // (from this gap: else not to go by)
   const lit = (i) => {   // the next source character that may show, from i: [index, its glyph text, length]
     for (; i < G.length; i++) {
       const ch = G[i];
@@ -1291,6 +1512,22 @@ function gapStops(G, base, A, list) {
       let j = ai;
       const open = A[ai] && (A[ai].t === '[' || A[ai].t === '('), close = open && (A[ai].t === '[' ? ']' : ')');
       if (NO_GLYPH.has(name) || !name) { si = e; continue; }
+      const so = A[ai] ? A[ai].so : -1;
+      if (so === base + i) {   // (its glyphs: the ones TeX says it made)
+        j = ai; while (j < A.length && A[j].so === so) j++;
+        // (its arguments show too -- "[" a "]" --: on into them, no stop between its name and them)
+        let args = false;
+        for (let q = j; q < A.length && q < j + 40 && !args; q++) args = A[q].so > so && A[q].so < base + e;
+        before(i, ai);
+        if (args) { ai = j; si = nameEnd; from = -1; continue; }
+        list.push(stopAt(base + e, A[j - 1].x1, A[j - 1]));
+        from = -1; ai = j; si = e;
+        continue;
+      }
+      if (inG(so) && so > base + i) {   // (it made none: its arguments did, or what follows)
+        si = so < base + e ? nameEnd : e;
+        continue;
+      }
       if (open && e > nameEnd && /cite|ref/i.test(name)) {   // (a citation's "[1, 2]": to its closing bracket)
         let d = 0, shut = false;
         for (j = ai; j < A.length && j < ai + 40; j++) { if (A[j].t === A[ai].t) d++; else if (A[j].t === close && --d === 0) { j++; shut = true; break; } }
@@ -1306,10 +1543,13 @@ function gapStops(G, base, A, list) {
       continue;
     }
     // a character: the glyph that shows it (a few on at most: a mark TeX added)
-    let j = ai;
-    while (j < A.length && j < ai + 3 && !same(t, A[j].t)) j++;
+    // (TeX says which: that one; or that the next glyph comes from further on: this one shows none)
+    let j = ai, hit = false;
+    for (let q = ai; q < A.length && q < ai + 3 && !hit; q++) if (A[q].so === base + i) { j = q; hit = true; }
+    if (!hit && inG(A[ai].so) && A[ai].so > base + i) { si = i + n; continue; }
+    if (!hit) while (j < A.length && j < ai + 3 && !same(t, A[j].t)) j++;
     from = -1;
-    if (j < A.length && same(t, A[j].t)) {
+    if (j < A.length && (hit || same(t, A[j].t))) {
       before(i, j);
       list.push(stopAt(base + i + n, A[j].x1, A[j]));
       ai = j + 1; miss = 0;
@@ -1805,6 +2045,18 @@ function pageGutter(pg) {
   return out;
 }
 
+// the caret stop nearest x on the line of word w (text a \cite made): before or after the command
+// (dir -1/1: the nearest one left/right of the word)
+function citeStop(pg, w, x, dir) {
+  let best = null, bd = Infinity;
+  for (const s of pageStops(pg)) {
+    if (Math.abs(s.v - w.v) > 0.5 * (w.y1 - w.y0) || (dir < 0 && s.x > w.x0) || (dir > 0 && s.x < w.x1)) continue;
+    const d = Math.abs(s.x - x);
+    if (d < bd) { bd = d; best = s; }
+  }
+  return best && bd < 60 * SP_PER_BP ? best : null;
+}
+
 // source offset at a mouse event, in the open file; {remote} for another file
 async function offsetAt(e, allowRemote) {
   const h = await hit(e); if (!h) return null;
@@ -1814,7 +2066,7 @@ async function offsetAt(e, allowRemote) {
     let c = charAt(w, h.x);
     if (w.cont && k > 0) c += ws[k - 1].n1 || 0;
     const loc = wordSource(h.pg, k);
-    return loc ? {offset: loc.start + Math.min(c, loc.end - loc.start), p: h.p, loc, near: {p: h.p, x: h.x, v: w.v}, c} : {c};
+    return loc ? {offset: loc.i >= 0 ? tokAt(srcTokens()[loc.i], c) : loc.start + Math.min(c, loc.end - loc.start), p: h.p, loc, near: {p: h.p, x: h.x, v: w.v}, c} : {c};
   };
   // (else: the nearest word of the open file's source, in the click's column and line)
   const nearest = () => {
@@ -1826,6 +2078,10 @@ async function offsetAt(e, allowRemote) {
   };
   const k = wordNear(h.pg, h.x, h.y);
   if (k < 0) return nearest();
+  if (alignPage(h.pg)[k] === GEN) {   // (text a command made, a citation's: the caret before or after the command)
+    const s = citeStop(h.pg, ws[k], h.x);
+    return s ? {offset: s.o, p: h.p, near: {p: h.p, x: s.x, v: s.v}} : nearest();
+  }
   const r = at(k);
   if (r.loc) return r;
   if (!allowRemote) return nearest();
@@ -2019,6 +2275,11 @@ async function dblClick(e) {
   const h = await hit(e); if (!h) return;
   const f = formulaAt(h); if (f) { openFormula(h.p, f); return; }   // (a formula: its LaTeX in a box)
   const k = wordNear(h.pg, h.x, h.y); if (k < 0) return;
+  if (alignPage(h.pg)[k] === GEN) {   // (a citation's text: its command selected)
+    const w = pageWords(h.pg)[k], a = citeStop(h.pg, w, w.x0, -1), b = citeStop(h.pg, w, w.x1, 1);
+    if (a && b && a.o < b.o) { PV.anchor = a.o; PV.nearHint = {p: h.p, x: b.x, v: b.v}; setCaret(b.o, h.p, true); }
+    return;
+  }
   const loc = wordSource(h.pg, k);
   if (!loc) {
     const r = await api('/api/doc/locate', {repo: S.repo, ...context(h.pg, k)});
@@ -2495,7 +2756,9 @@ async function lineTarget(dir, edge) {
     const pos = await posOf(PV.caret.offset, PV.cd && PV.cd.p); if (!pos) return null;
     const pg = pos.pg, ws = pageWords(pg), g = xyOf(pg, pos.k, pos.c);
     const ks = ws.map((u, k) => k).filter(k => ws[k].line === g.line);
+    const al = alignPage(pg);
     for (const k of edge < 0 ? ks : ks.slice().reverse()) {
+      if (al[k] === GEN) continue;
       const loc = locateLocal(pg, k);
       if (loc) return edge < 0 ? loc.start : loc.end;
     }
