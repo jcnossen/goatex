@@ -128,7 +128,12 @@
   .git .btns { display:flex; gap:6px; margin:8px 0; flex-wrap:wrap; }
   .git .chg { font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .git .chg b { display:inline-block; width:22px; color:var(--muted); font-weight:600; }
-  .commit { padding:6px 0; border-bottom:1px solid var(--line); }
+  .commit { padding:6px 4px; border-bottom:1px solid var(--line); cursor:pointer; border-radius:4px; }
+  .commit:hover { background:var(--hover); }
+  .commit.base { background:var(--sel); }
+  .basebar { background:var(--sel); border-radius:6px; padding:2px 4px 2px 8px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:52vw; }
+  .basebar .x { border:none; background:none; color:var(--muted); cursor:pointer; font:inherit; padding:0 4px; }
+  .basebar .x:hover { color:var(--fg); }
   .commit .s { font-weight:500; }
   .commit .m { color:var(--muted); font-size:12px; }
   .dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--accent); margin-right:5px; vertical-align:1px; }
@@ -210,6 +215,17 @@ async function start() {
   $('#who').innerHTML = !me.logged_in ? (me.oauth_configured ? '<a class="btn small" href="/auth/github">Sign in with GitHub</a>' : '') : `<a class="btn small" href="#claude" title="Let Claude (claude.ai, Claude Desktop, Claude Code) work on your projects">Connect to Claude</a>
      ${me.avatar ? `<img src="${esc(me.avatar)}" alt="">` : ''}
      ${esc(me.login)} · <a href="/auth/logout" class="muted">sign out</a>`;
+  // a diff link, /diff/owner/repo/<commit>[..<commit>][/file]: the repository in the editor, what
+  // changed since the first commit marked on its pages (the later version: the one being edited)
+  // (the repository: two path segments or more -- GitLab's subgroups)
+  const dm = /^\/diff\/([^/]+(?:\/[^/]+)+?)\/([0-9a-fA-F]{4,40})(?:\.\.([0-9a-fA-F]{4,40}))?(?:\/(.*))?$/.exec(location.pathname);
+  if (dm) {
+    const q = new URLSearchParams({repo: dm[1]});
+    let f = (dm[4] || '').replace(/\/+$/, ''); try { f = decodeURIComponent(f); } catch (e) {}
+    if (f) q.set('file', f);
+    q.set('base', dm[2]); if (dm[3]) q.set('to', dm[3]);
+    history.replaceState(null, '', '/#' + q);
+  }
   window.addEventListener('hashchange', route);
   route();
 }
@@ -217,15 +233,53 @@ async function start() {
 function params() { return Object.fromEntries(new URLSearchParams(location.hash.slice(1))); }
 function route() {
   const p = params();
+  S.base = p.repo && /^[0-9a-fA-F]{4,40}$/.test(p.base || '') ? p.base.toLowerCase() : null;
+  S.baseTo = S.base && /^[0-9a-fA-F]{4,40}$/.test(p.to || '') ? p.to.toLowerCase() : null;
   if (p.repo) openRepo(p.repo, p.file);
   else if (location.hash === '#import') showImport();
   else if (location.hash === '#claude') showClaude();
   else if (location.hash === '#import-gitlab') { importHost = 'gitlab'; showImport(); }
   else showRepos();
 }
-function go(repo, file) {
+function go(repo, file, keepBase) {
   const q = new URLSearchParams({repo}); if (file) q.set('file', file);
+  if (S.base && (keepBase || repo === S.repo)) { q.set('base', S.base); if (S.baseTo) q.set('to', S.baseTo); }   // (a diff stays one, file to file)
   location.hash = q.toString();
+}
+
+// ---------- a diff: what changed since a commit ----------
+// The pages mark what changed since S.base (a commit) instead of since the last commit: the
+// Git panel's commits (a click), or a link /diff/owner/repo/<commit>. The document stays the one
+// being edited. setBase(null): since the last commit again.
+function setBase(rev) {
+  S.base = rev ? rev.toLowerCase() : null; S.baseTo = null;
+  const q = new URLSearchParams(location.hash.slice(1));
+  if (S.base) q.set('base', S.base); else q.delete('base');
+  q.delete('to');
+  history.replaceState(null, '', '/#' + q);
+  if (!S.base) showBase(null);
+  pvLoadHead();
+  markBaseCommit();
+}
+// the bar over the pages: which commit the marks are since, its link, and a way back
+function showBase(c, err) {
+  const el = $('#pbase'); if (!el) return;
+  if (!S.base) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  el.style.display = '';
+  if (err) { el.innerHTML = `<span class="err">${esc(err)}</span> <button class="x" title="Back to the changes since the last commit">✕</button>`; }
+  else if (c) {
+    const link = `/diff/${S.repo}/${c.short}${S.file ? '/' + S.file.split('/').map(encodeURIComponent).join('/') : ''}`;
+    const later = S.baseTo ? ` · <span class="muted" title="The pages are always the version being edited">to the current version, not ${esc(S.baseTo)}</span>` : '';
+    el.innerHTML = `Changes since <a href="${esc(link)}" title="A link to this comparison">${esc(c.short)}</a> <span class="muted">“${esc(c.subject.length > 50 ? c.subject.slice(0, 50) + '…' : c.subject)}” · ${ago(c.time)}</span>${later}
+      <button class="x" title="Back to the changes since the last commit">✕</button>`;
+  } else el.textContent = 'Changes since ' + S.base + '…';
+  el.querySelector('.x') && (el.querySelector('.x').onclick = () => setBase(null));
+  markBaseCommit();
+}
+function markBaseCommit() {
+  // (the commit the base resolved to, once known: a short base can be the start of two)
+  const c = typeof PV !== 'undefined' && PV.head && PV.head.commit, want = c && c.hash.startsWith(S.base || '-') ? c.hash : S.base;
+  for (const d of document.querySelectorAll('#glog .commit')) d.classList.toggle('base', !!want && !!d.dataset.h && (d.dataset.h.startsWith(want) || (d.dataset.h.length < 40 && want.startsWith(d.dataset.h))));
 }
 function ago(t) {
   const s = Date.now() / 1000 - t;
@@ -385,9 +439,9 @@ async function openRepo(repo, file) {
       return;
     }
     S.repo = repo; S.info = r.d; S.file = null; S.doc = null;
-    if (r.d.full_name !== repo) { go(r.d.full_name, file); return; }
+    if (r.d.full_name !== repo) { go(r.d.full_name, file, true); return; }   // (the host's name for it; a diff stays one)
   }
-  if (!file) { file = S.info.mains[0] || null; if (file) history.replaceState(null, '', '#' + new URLSearchParams({repo, file})); }
+  if (!file) { file = S.info.mains[0] || null; if (file) { const q = new URLSearchParams(location.hash.slice(1)); q.set('repo', repo); q.set('file', file); history.replaceState(null, '', '#' + q); } }
   layout(file);
 }
 
@@ -397,7 +451,6 @@ function layout(file) {
   // any other file (.bib, .cls, .sty, ...) is shown as text alone -- Document and Split greyed out
   const withDoc = isMain || (file && S.doc && /\.(tex|ltx)$/i.test(file));
   const textOnly = !!(file && !withDoc && !BIN.test(file));
-  const others = S.info.files.filter(f => !docs().includes(f));
   // (a project kept in this browser, localproj.js: no git -- no right panel; .zip and PDF in the
   // ribbon, its files' tools and drops in the file list, its name renamed in the header)
   const local = LP.is(S.repo);
@@ -413,6 +466,7 @@ function layout(file) {
     <span class="sep"></span>` : textOnly ? `<button class="vbtn" disabled title="Only for a LaTeX document: ${esc(file)} is shown as text">${ICON_DOC}Document</button>
     <button class="vbtn" disabled title="Only for a LaTeX document: ${esc(file)} is shown as text">${ICON_SPLIT}Split</button>
     <span class="sep"></span>` : ''}
+    <span class="stat basebar" id="pbase" style="display:none"></span>
     <span class="stat muted" id="pstat"></span>
     <span class="sp"></span>
     <span class="stat muted" id="estat"></span>
@@ -423,15 +477,7 @@ function layout(file) {
     <button class="btn small" id="gtog" title="Show or hide the commits panel">Git</button>`}
   </div>
   <div class="ws ${withDoc ? '' : 'nopv'} ${m === 'doc' ? 'docview' : ''} ${gitOn ? '' : 'nogit'}">
-    <nav class="side">
-      <h3>Documents</h3>
-      ${docs().length ? docs().map(f => `<div class="f doc ${f === file ? 'cur' : ''}" data-f="${esc(f)}" title="${esc(f)}">${esc(f)}</div>`).join('')
-                      : '<div class="muted" style="padding:4px 8px">No .tex file with \\documentclass</div>'}
-      <h3>Files</h3>
-      ${local ? LP.sideHtml(file) : ''}
-      ${others.map(f => `<div class="f ${BIN.test(f) ? 'bin' : ''} ${f === file ? 'cur' : ''}" data-f="${esc(f)}" title="${esc(f)}">${esc(f)}</div>`).join('')}
-      ${local ? LP.dropHint : ''}
-    </nav>
+    <nav class="side">${sideHtml(file)}</nav>
     <section class="ed">
       <div class="bar"><b>${esc(file || '')}</b></div>
       <div id="cm">${file ? '' : '<div class="empty">Pick a document or file on the left.</div>'}</div>
@@ -472,10 +518,26 @@ function layout(file) {
   // (a drawer closes on a tap beside it)
   $('.ws').addEventListener('pointerdown', (e) => { if (narrow() && !e.target.closest('.side, .git')) $('.ws').classList.remove('showside', 'showgit'); });
   applyCols();
+  bindSide();
+  if (file) loadFile(file, withDoc);
+}
+
+// the file list: the documents, then the other files (file: the open one)
+function sideHtml(file) {
+  const local = LP.is(S.repo), others = S.info.files.filter(f => !docs().includes(f));
+  return `
+      <h3>Documents</h3>
+      ${docs().length ? docs().map(f => `<div class="f doc ${f === file ? 'cur' : ''}" data-f="${esc(f)}" title="${esc(f)}">${esc(f)}</div>`).join('')
+                      : '<div class="muted" style="padding:4px 8px">No .tex file with \\documentclass</div>'}
+      <h3>Files</h3>
+      ${local ? LP.sideHtml(file) : ''}
+      ${others.map(f => `<div class="f ${BIN.test(f) ? 'bin' : ''} ${f === file ? 'cur' : ''}" data-f="${esc(f)}" title="${esc(f)}">${esc(f)}</div>`).join('')}
+      ${local ? LP.dropHint : ''}`;
+}
+function bindSide() {
   for (const el of document.querySelectorAll('.side .f:not(.bin)'))
     el.addEventListener('click', () => go(S.repo, el.dataset.f));
-  if (local) LP.bindSide();
-  if (file) loadFile(file, withDoc);
+  if (LP.is(S.repo)) LP.bindSide();
 }
 
 function setMode(m) {
@@ -633,18 +695,29 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) watc
 window.GTX = {trace: [], mark(kind, extra) { this.trace.push(Object.assign({kind, t: performance.now()}, extra || {})); if (this.trace.length > 2000) this.trace.shift(); }};
 
 async function sendEdit(u) {
+  // (no document -- a pull closed it, it is opening again --: saved as a file, which merges)
+  if (!S.doc) { S.pending = false; clearTimeout(S.saveT); S.saveT = setTimeout(saveFile, 700); return; }
   if (LT.kick()) return;   // (TeX in the browser was stopped on a text that did not finish)
   if (LT.ready && LT.w && LT.edit(u)) return;   // typeset in the browser (localtex.js)
   if (LP.is(S.repo)) { LT.queueSave(S.repo, S.file, S.view.state.doc.toString()); return; }   // (kept here; TeX takes the text when ready)
   if (S.sending || S.conflict) { S.pending = true; return; }
+  // (a file save in flight -- typed while there was no document --: after it, so the two do not cross)
+  if (LT.saving) { S.pending = true; clearTimeout(S.ltWaitT); S.ltWaitT = setTimeout(() => { if (S.pending && !S.sending && S.doc) sendEdit(); }, 150); return; }
   S.sending = true; S.pending = false;
+  // (this edit carries all the text: a file save still waiting -- typed while there was no document --
+  // is not needed, and must not later write its older text over it)
+  clearTimeout(S.saveT); S.saveT = null;
+  const stale = LT.unsaved && LT.unsaved.repo === S.repo && LT.unsaved.path === S.file ? LT.unsaved : null;
+  if (stale) { clearTimeout(LT.saveT); LT.saveT = null; }
   const t0 = performance.now();
   GTX.mark('send');
   const prev = S.lastSent, prevFile = S.sentFile;
   const sent = S.lastSent = S.view.state.doc.toString();
   S.sentFile = S.file;
   // as a change of the text sent last (the server has it, by version), else whole
-  let body = {repo: S.repo, path: S.file, content: sent, ...pvHave()};
+  // (whole: with the version it was typed on -- the server refuses it when the file is no longer
+  // that, e.g. after a pull, and the two are merged below)
+  let body = {repo: S.repo, path: S.file, content: sent, base: LT.base[S.repo + ':' + S.file] || undefined, ...pvHave()};
   if (S.sentVer && prev !== undefined && prevFile === S.file && !/[\uD800-\uDFFF]/.test(sent)) {
     let a = 0; const n = Math.min(prev.length, sent.length);
     while (a < n && prev.charCodeAt(a) === sent.charCodeAt(a)) a++;
@@ -653,12 +726,13 @@ async function sendEdit(u) {
   }
   let r = await api('/api/doc/edit', body);
   if (r.status === 409 && r.d && r.d.resync) {   // the server lost track: the whole text
-    r = await api('/api/doc/edit', {repo: S.repo, path: S.file, content: sent, ...pvHave()});
+    r = await api('/api/doc/edit', {repo: S.repo, path: S.file, content: sent, base: LT.base[S.repo + ':' + S.file] || undefined, ...pvHave()});
   }
   if (r.ok && r.d.ver) S.sentVer = r.d.ver; else if (!r.ok) S.sentVer = 0;
   if (r.ok) { const k = S.repo + ':' + S.file; LT.baseText[k] = sent; sha1hex(sent).then((h) => { LT.base[k] = h; }); }   // (the server wrote it)
   GTX.mark('reply', {server_ms: r.d && r.d.ms, kind: r.d && r.d.kind, view: r.d && r.d.view, pages: r.d && r.d.pages, frm: r.d && r.d.from_pages});
   S.sending = false;
+  if (stale) { if (r.ok) LT.dropUnsaved(stale); else if (LT.unsaved === stale && !LT.saveT) LT.saveT = setTimeout(() => LT.save(), 800); }
   if (r.ok) {
     $('#estat').textContent = 'saved';
     $('#pstat').textContent = `${r.d.kind === 'preview' ? 'page ' + r.d.pages : 'complete'} · ${Math.round(performance.now() - t0)} ms`;
@@ -674,7 +748,9 @@ async function sendEdit(u) {
     S.sentVer = 0; S.conflict = true;   // (nothing sent until it is settled: then the merged text)
     try { await LT.conflict({repo: S.repo, path: S.file, text: sent}, r.d); } finally { S.conflict = false; }
     S.pending = true;
-  } else if (r.status === 409 && !r.d) {   // the server restarted: open the document again
+  } else if (r.status === 409 && !r.d && !S.doc) {   // (a pull closed the document meanwhile: saved as a file, which merges)
+    saveFile();
+  } else if (r.status === 409 && !r.d && S.doc) {   // the server restarted: open the document again
     const main = S.doc;
     S.pending = true; S.doc = null;
     await startDoc(main);
@@ -718,7 +794,9 @@ async function startDoc(file) {
   $('#pstat').textContent = 'compiling…';
   // TeX in the browser starts at once, alongside the server's opening of the document
   if (!(LT.w && LT.docFor === file)) LT.start(file);
-  const r = await api('/api/doc/open', {repo: S.repo, main: file});
+  const seq = S.docSeq = (S.docSeq || 0) + 1, repo = S.repo;
+  const r = await api('/api/doc/open', {repo, main: file});
+  if (seq !== S.docSeq || S.repo !== repo) return;   // (another document opened meanwhile)
   if (!r.ok) { $('#pstat').innerHTML = `<span class="err">${esc((r.d && r.d.error) || 'compile failed')}</span>`; return; }
   S.doc = file; S.lastSeen = r.d.view; S.sentVer = 0;
   await pvAttach(r.d.hashes || []);
@@ -787,10 +865,14 @@ function drawGit(g) {
   $('#gpush').textContent = g.ahead ? `Push ↑${g.ahead}` : 'Push';
   $('#gpull').textContent = g.behind ? `Pull ↓${g.behind}` : 'Pull';
   $('#gcommit').disabled = !g.changes.length;
-  $('#glog').innerHTML = g.commits.length ? g.commits.map(c => `<div class="commit">
+  $('#glog').innerHTML = g.commits.length ? g.commits.map(c => `<div class="commit" data-h="${esc(c.full || c.hash)}" title="Show on the pages what changed since this commit">
       <div class="s">${c.pushed ? '' : '<span class="dot" title="not pushed yet"></span>'}${esc(c.subject)}</div>
       <div class="m">${esc(c.hash)} · ${esc(c.author)} · ${ago(c.time)}</div></div>`).join('')
     : '<span class="muted">No commits yet.</span>';
+  // (a click on a commit: the pages show what changed since it; again: since the last commit)
+  for (const d of document.querySelectorAll('#glog .commit'))
+    d.onclick = () => setBase(d.classList.contains('base') ? null : d.dataset.h);
+  markBaseCommit();
 }
 async function gitRefresh(fetchRemote) {
   if (!S.repo) return;
@@ -807,25 +889,90 @@ async function gitCommit() {
   if (r.ok) { $('#gmsg').value = ''; drawGit(r.d); gitNote('<span class="ok">Committed.</span>'); pvLoadHead(); }
   else gitNote(`<span class="err">${esc((r.d && r.d.error) || 'commit failed')}</span>`);
 }
+// (a push or pull: its button off meanwhile; its outcome under the buttons, where it stays)
+// (S.gitBusy: the status refreshes wait -- git's index lock, a reply drawn over the outcome)
+async function gitBusy(id, f) {
+  const b = $('#' + id); if (b) b.disabled = true;
+  S.gitBusy = true;
+  try { return await f(); } finally { S.gitBusy = false; if ($('#' + id)) $('#' + id).disabled = false; }
+}
 async function gitPush() {
+  const repo = S.repo, host = (S.info && S.info.host) || 'GitHub';
   gitNote('Pushing…');
-  const r = await api('/api/git/push', {repo: S.repo});
-  if (r.ok) { drawGit(r.d); gitNote(`<span class="ok">Pushed to ${(S.info && S.info.host) || 'GitHub'}.</span>`); }
+  const r = await gitBusy('gpush', () => api('/api/git/push', {repo}));
+  if (S.repo !== repo) return;
+  if (r.ok) { drawGit(r.d); gitNote(`<span class="ok">Pushed to ${host}.</span>`); }
   else gitNote(`<span class="err">${esc((r.d && r.d.error) || 'push failed')}</span>`);
 }
+// Pull: the server's commits in, in place -- the same file, view and place on the pages; the file
+// list, the open file and the document's pages brought up to date
 async function gitPull() {
+  const repo = S.repo, host = (S.info && S.info.host) || 'GitHub';
   gitNote('Pulling…');
-  const r = await api('/api/git/pull', {repo: S.repo});
-  if (!r.ok) { gitNote(`<span class="err">${esc((r.d && r.d.error) || 'pull failed')}</span>`); return; }
-  gitNote(`<span class="ok">Up to date with ${(S.info && S.info.host) || 'GitHub'}.</span>`);
-  const f = S.file; S.info = null; S.repo = null; S.doc = null; openRepo(params().repo, f);
+  await gitBusy('gpull', async () => {
+    // (what was typed here saved first -- the editor's and TeX in the browser's saves: the pull
+    // keeps it, the server's autostash)
+    if (S.saveT) { clearTimeout(S.saveT); S.saveT = null; if (S.view && S.file) await saveFile(); }
+    if (LT.unsaved) { clearTimeout(LT.saveT); LT.save(); }
+    for (let i = 0; i < 40 && (S.sending || S.pending || LT.saving || LT.unsaved); i++) await new Promise(r => setTimeout(r, 150));
+    const r = await api('/api/git/pull', {repo});
+    if (S.repo !== repo) return;
+    if (!r.ok) { gitNote(`<span class="err">${esc((r.d && r.d.error) || 'pull failed')}</span>`); return; }
+    drawGit(r.d);
+    if (!r.d.reloaded) { gitNote(`<span class="ok">Already up to date with ${host}.</span>`); return; }
+    // the server closed the document (its files changed): from now on nothing is sent to it -- what
+    // is typed meanwhile is saved against the version it was typed on, so a change the pull made
+    // to the same file is merged with it, not overwritten -- and TeX in the browser reads its files again
+    const doc = S.doc; S.doc = null; LT.stop();
+    const n = r.d.pulled || 0, what = n ? `${n} new commit${n === 1 ? '' : 's'}` : 'the changes';
+    gitNote(`Pulled ${what} from ${host}: updating…`);
+    await refreshProject(doc);
+    if (S.repo === repo) gitNote(`<span class="ok">Pulled ${what} from ${host}.</span>`);
+  });
+}
+// after a pull: the file list, the open file (when nothing typed here is unsaved: else its save
+// merges) and the document doc as the pull left them; the pages where they were, the caret too
+async function refreshProject(doc) {
+  const repo = S.repo, file = S.file;
+  const o = await api('/api/open', {repo});
+  if (S.repo !== repo) return;
+  if (o.ok) { S.info = o.d; if ($('.side')) { $('.side').innerHTML = sideHtml(S.file); bindSide(); } }
+  let same = true;   // (the open file's text unchanged: the caret can stay where it is)
+  if (file && S.file === file && S.view && !BIN.test(file)) {
+    const k = repo + ':' + file;
+    const f = await api('/api/file/version?' + new URLSearchParams({repo, path: file, content: '1'}));
+    if (S.repo === repo && S.file === file && S.view) {
+      const here = S.view.state.doc.toString();
+      const clean = here === LT.baseText[k] && !LT.saving && !(LT.unsaved && LT.unsaved.repo === repo && LT.unsaved.path === file);
+      if (!f.ok && f.status === 404) { same = false; $('#estat').innerHTML = '<span class="err">the pull deleted this file: typing here makes it again</span>'; }
+      else if (f.ok && f.d && f.d.content != null && f.d.content !== here) {
+        same = false;
+        if (clean) {
+          LT.base[k] = f.d.hash; LT.baseText[k] = f.d.content;
+          setEditorText(f.d.content);   // (S.doc is null: not sent anywhere)
+          clearTimeout(S.saveT); S.saveT = null;   // (nothing to save: the server's own text)
+          $('#estat').textContent = 'updated by the pull';
+        }
+        // (else: typed here on the old version -- its save, or the document's first edit, which
+        // carry that version, are refused and merged with the pulled one: LT.conflict)
+      }
+    }
+  }
+  // the document typeset anew where it shows (else when its file is opened again: loadFile)
+  if (doc && S.repo === repo && S.file === file && !S.doc && $('#pages') && (S.file === doc || docs().includes(doc))) {
+    const box = $('#pages'), top = box.scrollTop, car = same && PV.caret ? {o: PV.caret.offset, a: PV.anchor} : null;
+    await startDoc(doc);
+    if (S.repo !== repo || !$('#pages')) return;
+    if (top && !$('#pages').scrollTop) $('#pages').scrollTop = top;   // (unless scrolled meanwhile)
+    if (car && S.view && car.o <= S.view.state.doc.length && !PV.caret) { PV.anchor = car.a; setCaret(car.o, undefined, true); }
+  }
 }
 setInterval(() => {
-  if (!S.repo || !$('#glog') || document.hidden || $('.ws.nogit')) return;
+  if (!S.repo || !$('#glog') || document.hidden || $('.ws.nogit') || S.gitBusy) return;
   if (typeof PV !== 'undefined' && PV.lastKey && performance.now() - PV.lastKey < 2000) return;
   gitRefresh(false);
 }, 4000);
-setInterval(() => { if (S.repo && $('#glog')) gitRefresh(true); }, 60000);
+setInterval(() => { if (S.repo && $('#glog') && !S.gitBusy) gitRefresh(true); }, 60000);
 
 window.addEventListener('load', start);
 </script>

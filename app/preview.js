@@ -1695,12 +1695,21 @@ async function arrowTarget(dir) {
 // PV.head: {file, text (null: a new file), v}; changedToks(): the srcTokens indices changed
 // relative to it (words inserted or replaced, and words next to a deletion), by a Myers diff
 // over words and punctuation.
+// (a diff -- S.base, a commit: what changed since that commit instead)
 async function pvLoadHead() {
   if (!S.repo || !S.file) return;
-  const file = S.file;
-  const r = await api('/api/git/head?' + new URLSearchParams({repo: S.repo, path: file}));
-  if (!r.ok || file !== S.file) return;
-  PV.head = {file, text: r.d.content, v: (PV.head ? PV.head.v : 0) + 1};
+  const file = S.file, base = S.base || null, repo = S.repo;
+  const r = await api('/api/git/head?' + new URLSearchParams({repo, path: file, rev: base || 'HEAD'}));
+  if (file !== S.file || repo !== S.repo || (S.base || null) !== base) return;
+  if (!r.ok) {
+    // (no marks rather than ones since another commit than the bar says)
+    if (PV.head && (base || PV.head.commit)) { PV.head = null; PV.chg = null; for (let p = 1; p <= PV.pages; p++) if (visible(p) && PV.drawn[p]) drawMarks(p); }
+    if (base && typeof showBase === 'function') showBase(null, (r.d && r.d.error) || 'that commit cannot be read');
+    return;
+  }
+  PV.headV = (PV.headV || 0) + 1;
+  PV.head = {file, text: r.d.content, v: PV.headV, commit: base ? r.d.commit : null};
+  if (typeof showBase === 'function') showBase(PV.head.commit);
   PV.chg = null;
   for (let p = 1; p <= PV.pages; p++) if (visible(p) && PV.drawn[p]) drawMarks(p);
 }
@@ -2187,9 +2196,10 @@ function tip(html, e) {
 }
 
 function showOld(H) {
-  if (!H) return '<b>New</b> since the last commit';
+  const since = PV.head && PV.head.commit ? 'since ' + esc(PV.head.commit.short) : 'since the last commit';
+  if (!H) return '<b>New</b> ' + since;
   const o = H.old.trim();
-  if (!o) return H.add ? '<b>Added</b> since the last commit' : 'Changed spacing';
+  if (!o) return H.add ? '<b>Added</b> ' + since : 'Changed spacing';
   const shown = o.length > 400 ? o.slice(0, 400) + '…' : o;
   return `<b>${H.add ? 'Was' : 'Deleted here'}:</b> <span class="old">${esc(shown)}</span>`;
 }

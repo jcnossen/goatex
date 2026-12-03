@@ -386,6 +386,16 @@ const LT = {
     clearTimeout(this.saveT);
     this.saveT = setTimeout(() => this.save(), 800);
   },
+  // (a save of repo:path made needless -- the open document's edit wrote that text, or newer --: dropped,
+  // backup too, so that an older text is not saved over it)
+  dropUnsaved(u) {
+    if (!u || this.unsaved !== u) return;
+    const key = u.repo + ':' + u.path;
+    clearTimeout(this.saveT); this.saveT = null;
+    this.unsaved = null; this.backupDirty = false; clearTimeout(this.backupT); this.backupT = null;
+    delete this.backedBase[key];
+    try { localStorage.removeItem('gtxUnsaved:' + key); localStorage.removeItem('gtxUnsavedBase:' + key); } catch (e) { /* */ }
+  },
   async save() {
     if (this.saving || !this.unsaved) return;
     const u = this.unsaved;
