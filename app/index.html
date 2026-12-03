@@ -87,6 +87,14 @@
   .pg canvas { width:100%; height:100%; display:block; }
   .pg .pnum { position:absolute; right:-34px; bottom:0; font-size:11px; color:var(--muted); }
   .pg .sel > div { position:absolute; background:rgba(47,111,235,.28); pointer-events:none; }
+  .pg { -webkit-touch-callout:none; }
+  /* a selection made by touch: a handle under each end (preview.js, handleDown), as big on the
+     screen under a pinch zoom (--vz), with room around it for a finger */
+  .pg .sel > .selh { position:absolute; z-index:6; width:17px; height:17px; background:#2f6feb; border-radius:50%;
+    pointer-events:auto; touch-action:none; cursor:grab; transform:scale(calc(1 / var(--vz, 1))); }
+  .pg .sel > .selh::before { content:''; position:absolute; inset:-14px; }
+  .pg .sel > .selh-a { margin-left:-17px; border-top-right-radius:0; transform-origin:100% 0; }
+  .pg .sel > .selh-b { border-top-left-radius:0; transform-origin:0 0; }
   .pg .echo { position:absolute; white-space:pre; pointer-events:none; color:#000; background:rgba(255,236,140,.55);
               font-family:"Latin Modern Roman","CMU Serif","Times New Roman",Times,serif; }
   .pg .echo:empty { display:none; }
@@ -112,6 +120,7 @@
   #pvmenu .it { display:flex; padding:6px 10px; border-radius:6px; cursor:pointer; font-weight:500; outline:none; }
   #pvmenu .it:not(.off):hover, #pvmenu .it:focus { background:var(--sel); }
   #pvmenu .it.off { color:var(--muted); opacity:.6; cursor:default; }
+  @media (pointer: coarse) { #pvmenu .k { display:none; } }   /* (no keyboard shortcuts on a phone) */
   #pvmenu .it .k { margin-left:auto; padding-left:28px; color:var(--muted); font-weight:400; }
   #pvmenu .sep { height:1px; background:var(--line); margin:4px 6px; }
   #pvmenu .sub { padding:4px 10px 6px; color:var(--muted); font-size:12.5px; }

@@ -1943,7 +1943,8 @@ function setCaret(offset, p, keepAnchor) {
   focusKb();
 }
 
-function focusKb() { const kb = $('#pkb'); if (kb && document.activeElement !== kb) kb.focus({preventScroll: true}); }
+// (not while a selection handle is dragged: a phone's keyboard would come up mid-drag)
+function focusKb() { const kb = $('#pkb'); if (kb && !PV.hdrag && document.activeElement !== kb) kb.focus({preventScroll: true}); }
 
 // ---------- selection ----------
 function selRange() {
@@ -1953,6 +1954,7 @@ function selRange() {
 
 async function drawSelection() {
   const r = selRange();
+  if (!r && !PV.hdrag) PV.touchSel = false;   // (the handles go with the selection, not while one is dragged)
   if (!r) {
     if (PV.hasSel) { for (const s of document.querySelectorAll('.pg .sel')) s.innerHTML = ''; PV.hasSel = false; }
     return;
@@ -1966,6 +1968,10 @@ async function drawSelection() {
     const pg = p === a.p ? a.pg : p === b.p ? b.pg : await getPage(PV.hashes[p]); if (!pg) continue;
     const el = pgEl(p); if (!el) continue;
     const ws = pageWords(pg), s = el.clientWidth / pg.w;
+    // (a selection made by touch: a handle under each end, to drag -- touchSelect)
+    let hs = '';
+    if (PV.touchSel && p === a.p) hs += `<span class="selh selh-a" data-end="a" style="left:${a.x * s}px;top:${ws[a.k].y1 * s}px"></span>`;
+    if (PV.touchSel && p === b.p) hs += `<span class="selh selh-b" data-end="b" style="left:${b.x * s}px;top:${ws[b.k].y1 * s}px"></span>`;
     const k0 = p === a.p ? a.k : 0, k1 = p === b.p ? b.k : ws.length - 1;
     const lines = new Map();
     for (let k = k0; k <= k1; k++) {
@@ -1979,7 +1985,7 @@ async function drawSelection() {
       else lines.set(w.line, {x0, x1, y0: w.y0, y1: w.y1});
     }
     el.querySelector('.sel').innerHTML = [...lines.values()].map(L =>
-      `<div style="left:${L.x0 * s}px;top:${L.y0 * s}px;width:${Math.max(2, (L.x1 - L.x0) * s)}px;height:${(L.y1 - L.y0) * s}px"></div>`).join('');
+      `<div style="left:${L.x0 * s}px;top:${L.y0 * s}px;width:${Math.max(2, (L.x1 - L.x0) * s)}px;height:${(L.y1 - L.y0) * s}px"></div>`).join('') + hs;
     PV.hasSel = true;
   }
 }
@@ -2167,6 +2173,9 @@ async function offsetAt(e, allowRemote) {
 
 async function mouseDown(e) {
   if (e.button !== 0 || e.target.closest('.fbox')) return;
+  // (the mouse events a browser makes of a touch: not after a long press -- its selection stays --
+  // nor on a selection handle)
+  if (e.target.closest('.selh') || (PV.longPress && performance.now() - PV.longPress < 900)) { e.preventDefault(); return; }
   e.preventDefault();
   focusKb();
   if (e.detail === 2) return;   // the dblclick handler selects the word
@@ -2262,6 +2271,13 @@ function note(text, e) {
 // keeps it; elsewhere it first puts the caret there, as word processors do. Shift+right-click: the
 // browser's menu.
 async function contextMenu(e) {
+  // (a finger's long press: the browser's own contextmenu for it comes after, or just before, ours --
+  // touchSelect does it: the word selected, then this menu)
+  if (!e.touch && (PV.lp || (PV.longPress && performance.now() - PV.longPress < 1500))) {
+    e.preventDefault();
+    if (PV.lp) { const lp = PV.lp; clearTimeout(lp.t); PV.lp = null; touchSelect(lp.x, lp.y, lp.target, lp.id); }
+    return;
+  }
   closeMenu();
   if (e.shiftKey) return;
   e.preventDefault();
@@ -2269,7 +2285,7 @@ async function contextMenu(e) {
   const seq = PV.menuSeq, r0 = selRange();
   const [c, at] = await Promise.all([changeAt(e), offsetAt(e, false)]);
   if (seq !== PV.menuSeq) return;
-  if (at && !(r0 && at.offset >= r0[0] && at.offset <= r0[1])) { PV.nearHint = at.near; setCaret(at.offset, at.p); }
+  if (at && !e.keepSel && !(r0 && at.offset >= r0[0] && at.offset <= r0[1])) { PV.nearHint = at.near; setCaret(at.offset, at.p); }
   const r = selRange(), H = c && c.hunk, on = !!(PV.caret && S.view);
   const item = (a, label, ok, key) => `<div class="it${ok ? '' : ' off'}" role="menuitem" data-a="${a}"${ok ? ' tabindex="-1"' : ' aria-disabled="true"'}>` +
                                       `${label}${key ? `<span class="k">${MODK}${key}</span>` : ''}</div>`;
@@ -2279,10 +2295,10 @@ async function contextMenu(e) {
     item('cut', 'Cut', !!r, 'X') + item('copy', 'Copy', !!r, 'C') + item('paste', 'Paste', on, 'V') + '<div class="sep"></div>' +
     item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A');
   document.body.appendChild(m);
-  const w = m.offsetWidth, h = m.offsetHeight;
+  const w = m.offsetWidth, h = m.offsetHeight, my = e.menuY != null ? e.menuY : e.clientY;   // (by touch: under the finger's word)
   Object.assign(m.style, {left: Math.max(4, Math.min(e.clientX, innerWidth - w - 4)) + 'px',
-                          top: (e.clientY + h > innerHeight - 4 ? Math.max(4, e.clientY - h) : e.clientY) + 'px'});
-  m.focus({preventScroll: true});
+                          top: (my + h > innerHeight - 4 ? Math.max(4, (e.menuY != null ? e.clientY - 34 : my) - h) : my) + 'px'});
+  if (!e.touch) m.focus({preventScroll: true});   // (by touch: the keyboard field keeps it -- typing replaces the selection)
   m.addEventListener('keydown', menuKey);
   m.addEventListener('contextmenu', (ev) => ev.preventDefault());
   m.addEventListener('mousemove', (ev) => { const it = ev.target.closest('.it:not(.off)'); if (it && document.activeElement !== it) it.focus({preventScroll: true}); });
@@ -2331,6 +2347,82 @@ async function menuDo(a, e, c, at) {
     S.view.dispatch({selection: {anchor: 0, head: n}});
     drawCaret(false); drawSelection();
   }
+}
+
+// ---------- touch: a long press selects, handles extend ----------
+// A finger held still on a word (PV.lp, 450 ms): the word selected (as a double-click), handles
+// under its ends and the menu (Cut, Copy, ...) under it. A handle dragged moves that end of the
+// selection -- where the finger is, a little above it, so the finger does not hide it --; let go,
+// the menu again. A tap elsewhere: the caret there, the selection and its handles gone.
+const LONG_MS = 450;
+function touchDown(e) {
+  if (e.pointerType !== 'touch' || !e.isPrimary || e.target.closest('.fbox, .selh, #pvmenu')) { if (PV.lp) { clearTimeout(PV.lp.t); PV.lp = null; } return; }
+  if (PV.lp) clearTimeout(PV.lp.t);
+  closeMenu();   // (a finger on the page, not on the menu: the menu goes, as a click elsewhere closes it)
+  const lp = {x: e.clientX, y: e.clientY, target: e.target, id: e.pointerId};
+  lp.t = setTimeout(() => { if (PV.lp === lp) { PV.lp = null; touchSelect(lp.x, lp.y, lp.target, lp.id); } }, LONG_MS);
+  PV.lp = lp;
+}
+function touchMove(e) {
+  const lp = PV.lp;
+  if (lp && e.pointerId === lp.id && Math.hypot(e.clientX - lp.x, e.clientY - lp.y) > 10) { clearTimeout(lp.t); PV.lp = null; }   // (a scroll)
+}
+function touchUp(e) {
+  const lp = PV.lp; if (lp && e.pointerId === lp.id) { clearTimeout(lp.t); PV.lp = null; }
+  // (the mouse events a browser makes of a long press come when the finger lifts: kept out from then)
+  if (PV.lpFinger === e.pointerId) { PV.lpFinger = null; PV.longPress = performance.now(); }
+}
+async function touchSelect(x, y, target, id) {
+  PV.longPress = performance.now(); PV.lpFinger = id;
+  closeMenu();
+  const ev = {target, clientX: x, clientY: y, preventDefault() {}, shiftKey: false};
+  const file = S.file;
+  await dblClick(ev);
+  PV.longPress = performance.now();
+  if (navigator.vibrate) try { navigator.vibrate(8); } catch (err) { /* */ }
+  // (a formula: its box, no menu; a word of another file: that file opens, selected there)
+  if ((PV.fb && PV.fb.box && PV.fb.box.isConnected) || S.file !== file || S.afterLoad) return;
+  if (selRange()) { PV.touchSel = true; drawSelection(); }
+  contextMenu(Object.assign(ev, {touch: true, keepSel: !!selRange(), menuY: y + 34}));
+}
+function handleDown(e) {
+  const h = e.target.closest('.selh'), r = selRange();
+  if (!h || !r || !PV.caret || PV.hdrag) return;   // (one handle at a time: a second finger is ignored)
+  e.preventDefault(); e.stopPropagation();
+  closeMenu();
+  const id = e.pointerId, end = h.dataset.end, me = {id};
+  PV.hdrag = me;
+  // (the handle is drawn anew at each move -- its element replaced --: the pointer kept by the pages,
+  // which stay, so its moves and its lifting still come)
+  const box = $('#pages'); try { box.setPointerCapture(id); } catch (err) { /* */ }
+  PV.anchor = end === 'a' ? r[1] : r[0];   // (the other end stays)
+  setCaret(end === 'a' ? r[0] : r[1], undefined, true);
+  let last = null, busy = false;
+  const mv = async (ev) => {
+    if (ev.pointerId !== id) return;
+    ev.preventDefault();
+    last = ev;
+    if (busy) return;
+    busy = true;
+    try {
+      while (last && PV.hdrag === me) {
+        const q = last; last = null;
+        const x = q.clientX, y = q.clientY - 26, t = document.elementFromPoint(x, y);   // (above the finger: the handle hangs under the line)
+        const at = t && t.closest('.pg') ? await offsetAt({target: t, clientX: x, clientY: y}, false) : null;
+        if (PV.hdrag === me && at && !at.remote && PV.caret && at.offset !== PV.caret.offset) setCaret(at.offset, at.p, true);
+      }
+    } finally { busy = false; }
+  };
+  const up = (ev) => {
+    if (ev.pointerId !== id) return;
+    removeEventListener('pointermove', mv); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
+    try { box.releasePointerCapture(id); } catch (err) { /* */ }
+    if (PV.hdrag === me) PV.hdrag = null;
+    drawSelection();
+    if (selRange()) contextMenu({target: ev.target, clientX: ev.clientX, clientY: ev.clientY - 26, menuY: ev.clientY + 20,
+                                  preventDefault() {}, shiftKey: false, touch: true, keepSel: true});
+  };
+  addEventListener('pointermove', mv, {passive: false}); addEventListener('pointerup', up); addEventListener('pointercancel', up);
 }
 
 async function mouseMove(e) {
@@ -3207,6 +3299,7 @@ function wordRight(o) {
 function plainSpan(a, b) { return !/[\\{}$%&#^_~]/.test(S.view.state.sliceDoc(a, b)); }
 
 async function keyDown(e) {
+  if ($('#pvmenu') && !/^(Shift|Control|Alt|Meta)$/.test(e.key)) closeMenu();   // (typing: the menu goes -- one shown by touch keeps no focus)
   if (e.isComposing || e.keyCode === 229) return;   // (a key of a composition: the keyboard's own)
   if (!PV.caret || !S.view || PV.caret.file !== S.file) return;
   const o = PV.caret.offset, mod = e.ctrlKey || e.metaKey, n = S.view.state.doc.length;
@@ -3313,6 +3406,7 @@ function endComp() {
 }
 function onInput(e) {
   const kb = e.target;
+  if ($('#pvmenu')) closeMenu();
   if (PV.compEnding) return;
   if (e.type === 'compositionend') {
     PV.composing = false;
@@ -3411,6 +3505,10 @@ function bindPages() {
   window.addEventListener('mouseup', mouseUp);
   box.addEventListener('dblclick', dblClick);
   box.addEventListener('contextmenu', contextMenu);
+  box.addEventListener('pointerdown', (e) => { if (e.target.closest('.selh')) handleDown(e); else touchDown(e); });
+  box.addEventListener('pointermove', touchMove, {passive: true});
+  box.addEventListener('pointerup', touchUp); box.addEventListener('pointercancel', touchUp);
+  box.addEventListener('scroll', () => { if (PV.lp) { clearTimeout(PV.lp.t); PV.lp = null; } }, {passive: true});
   box.addEventListener('mouseleave', () => { clearTimeout(PV.tipT); tip(null); });
   box.addEventListener('scroll', () => { tip(null); if (window.visualViewport && visualViewport.scale > 1.05) rezoom(); });
   if (window.visualViewport) {
@@ -3419,7 +3517,7 @@ function bindPages() {
   }
   // (the user's scrolling ends a glide, and closes the menu: a right-click near the edge may scroll)
   box.addEventListener('wheel', () => { PV.glide = null; closeMenu(); }, {passive: true});
-  document.addEventListener('mousedown', (e) => { if (!e.target.closest('#pvmenu')) closeMenu(); });
+  document.addEventListener('mousedown', (e) => { if (!e.target.closest('#pvmenu') && !(PV.longPress && performance.now() - PV.longPress < 900)) closeMenu(); });
   window.addEventListener('blur', () => closeMenu());
   // (laid out again only when the pages' width changed: a phone's keyboard makes the window shorter)
   window.addEventListener('resize', () => { clearTimeout(PV.rsT); PV.rsT = setTimeout(() => { if (pvWidth() !== PV.builtW) pvBuild(); else rezoom(); }, 200); });
