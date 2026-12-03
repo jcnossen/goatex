@@ -57,6 +57,14 @@ const files = {};              // document files TeX may read: abs path -> Uint8
 let snaps = [];                // checkpoints: {chunks, hashes, size, reads, ver, streams, outs, pages, seq}
 let prevChunks = null, prevHash = null;
 let run = null;                // the run going on: {id, t0, pending edit?}
+let settling = 0;              // runs ended whose BibTeX or rerun has not yet started
+let opening = false;           // open() going on: its kept states and files still loading
+// f once TeX has been idle for 200 ms (the module there; at most 2 minutes of waiting)
+function whenIdle(f, t0 = performance.now(), calm = 0) {
+  const busy = !M || !man || opening || run || pendingEdit || settling > 0;
+  if ((!busy && calm >= 2) || performance.now() - t0 > 120000) { f(); return; }
+  setTimeout(() => whenIdle(f, t0, busy ? 0 : calm + 1), 100);
+}
 let pendingEdit = null;        // the newest edit not yet started: {path, text, run}
 let sent = new Set();          // display lists the page already has
 let fastDefer = false;
@@ -64,12 +72,14 @@ let fastDefer = false;
 self.onmessage = async (e) => {
   const m = e.data;
   try {
-    if (m.type === 'open') { if (m.defer === 'micro') { DEFER = (f) => Promise.resolve().then(f); fastDefer = true; } WTRACE = !!m.wtrace; VERIFY = !!m.verify; mainName = m.main || ''; curFile = m.cur || null; LOCAL = m.local || null; FRESH = !!m.fresh; await open(m.repo); }
+    if (m.type === 'open') { if (m.defer === 'micro') { DEFER = (f) => Promise.resolve().then(f); fastDefer = true; } WTRACE = !!m.wtrace; VERIFY = !!m.verify; mainName = m.main || ''; curFile = m.cur || null; LOCAL = m.local || null; FRESH = !!m.fresh; opening = true; try { await open(m.repo); } finally { opening = false; } }
     else if (m.type === 'edit') edit(m);
     else if (m.type === 'prepare') prepare(m);
     // (the PDF, made by pdfworker.js on the user's request: the document's files as typeset here)
-    else if (m.type === 'files') post({type: 'files', repo: repoName, main: mainName, docDir, man, local: !!LOCAL, files: Object.entries(files), missing: [...missing],
-                                         found: [...found.values()].filter((p) => !p.startsWith(docDir + '/')).map((p) => { try { return [p, M.FS.readFile(p)]; } catch (e) { return null; } }).filter(Boolean)});
+    // (once TeX is done: a run going on, its BibTeX and reruns for cross-references still change
+    // the pages and fetch the fonts the PDF needs)
+    else if (m.type === 'files') whenIdle(() => post({type: 'files', repo: repoName, main: mainName, docDir, man, local: !!LOCAL, files: Object.entries(files), missing: [...missing],
+                                         found: [...found.values()].filter((p) => !p.startsWith(docDir + '/')).map((p) => { try { return [p, M.FS.readFile(p)]; } catch (e) { return null; } }).filter(Boolean)}));
     else if (m.type === 'log') { let text = ''; try { text = M.FS.readFile(docDir + '/' + job + '.log', {encoding: 'utf8'}); } catch (err) { /* none yet */ } post({type: 'log', text}); }   // (TeX's .log of the last run)
     else if (m.type === 'cks') wt('cks', {list: snaps.map((S) => S.pages + ':' + readPos(S, mainPath) + (S.spec ? 's' : '') + (valid(S) ? '' : '!')).join(' ')});   // (?wtrace=1: the checkpoints; s speculative, ! not valid)
   } catch (err) {
@@ -740,12 +750,14 @@ function startRun(id, from, refresh = 0, hint = null, prepareOnly = false, over 
       else post({type: 'done', run: id, hashes: hs, srcb, ms: Math.round(performance.now() - R.t0), status: code});
       resolve();
       // (what follows, after TeX's exit has unwound)
+      settling++;
       setTimeout(() => {
-        if (run) return;
+        if (run) { settling--; return; }
         // the bibliography: BibTeX when the citations, styles or .bib files changed (then a refresh)
         const bib = !pendingEdit && bibNeeded(id === 0);
         if (bib) {
           bibtex().then((changed) => {
+            settling--;
             // a new .bbl, or else the .aux's own change (also when BibTeX could not run)
             if (!run && !pendingEdit) {
               if (changed && R.refresh < 3) pendingEdit = {run: id, refresh: R.refresh + 1};
@@ -755,6 +767,7 @@ function startRun(id, from, refresh = 0, hint = null, prepareOnly = false, over 
           });
           return;
         }
+        settling--;
         if (refresh && !pendingEdit) pendingEdit = refresh;
         if (pendingEdit) startPending();
       }, 0);
@@ -816,8 +829,11 @@ function find(type, name) {
   if (found.has(key)) return found.get(key);   // (fetched before: ls-R does not list it)
   if (missing.has(key) || /^gtx-ckpt/.test(name)) return null;
   // pdfTeX looks for a virtual font for every font (and expansion step): those the document uses
-  // came with the manifest; only a font new here (its metrics fetched now) may have one
-  if (type === 'vf' && !newFonts.has(name.replace(/([+-]\d+)?(\.vf)?$/, ''))) return null;
+  // came with the manifest; only a font new here (its metrics fetched now) may have one. (A project
+  // kept in the browser has no such manifest: the base set's fonts came without their virtual fonts,
+  // so for those it is asked once, not for each expansion step. Without it pdfTeX takes Times as a
+  // font of its own, with no outline: "auto expansion is only possible with scalable fonts".)
+  if (type === 'vf' && !newFonts.has(name.replace(/([+-]\d+)?(\.vf)?$/, '')) && (!LOCAL || /[+-]\d+(\.vf)?$/.test(name))) return null;
   // (synchronous: TeX waits in its call; workers may)
   const get = (url, bin) => {
     const x = new XMLHttpRequest();

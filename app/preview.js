@@ -1707,19 +1707,135 @@ function charAt(w, x) {
   return best;
 }
 
+// A click away from any word (a margin, between paragraphs, right of a paragraph's last line), or
+// on text LaTeX generates (a citation number, a running head): the caret goes where a word
+// processor puts it -- in the click's column, on the line nearest it, before or after that line's
+// word nearest it. Only words of the open file's source (ok(k)) are candidates.
+// Lines: a page's words at one baseline (on a page in two columns, split at the gutter where no
+// word crosses it). Candidates: the lines of the click's column, and those across both (a title, an
+// abstract, a figure* caption).
+function wordNearest(pg, x, y, ok) {
+  const ws = pageWords(pg);
+  if (!ws.length) return -1;
+  const g = pageGutter(pg);
+  const byV = new Map();
+  ws.forEach((w, k) => { if (!ok(k)) return; let a = byV.get(w.v); if (!a) byV.set(w.v, a = []); a.push(k); });
+  const lines = [];
+  for (const ks of byV.values()) {
+    ks.sort((a, b) => ws[a].x0 - ws[b].x0);
+    let cur = null;
+    for (const k of ks) {
+      const w = ws[k];
+      if (!cur || (g !== null && cur.x1 <= g && w.x0 >= g)) lines.push(cur = {ks: [], x0: w.x0, x1: w.x1, y0: w.y0, y1: w.y1});
+      cur.ks.push(k); cur.x1 = Math.max(cur.x1, w.x1); cur.y0 = Math.min(cur.y0, w.y0); cur.y1 = Math.max(cur.y1, w.y1);
+    }
+  }
+  if (!lines.length) return -1;
+  let inCol = lines;
+  if (g !== null) {
+    const right = x >= g;
+    inCol = lines.filter((l) => (right ? l.x1 > g : l.x0 < g));
+    if (!inCol.length) inCol = lines;
+  }
+  let line = null, bd = Infinity;
+  for (const l of inCol) {
+    const dy = y < l.y0 ? l.y0 - y : y > l.y1 ? y - l.y1 : 0;
+    const dx = x < l.x0 ? l.x0 - x : x > l.x1 ? x - l.x1 : 0;
+    const d = dy * 1e3 + dx;   // (the line at the click's height first; across lines, the nearer)
+    if (d < bd) { bd = d; line = l; }
+  }
+  let best = -1; bd = Infinity;
+  for (const k of line.ks) {
+    const w = ws[k], d = x < w.x0 ? w.x0 - x : x > w.x1 ? x - w.x1 : 0;
+    if (d < bd) { bd = d; best = k; }
+  }
+  return best;
+}
+
+// The gutter of a page set in two columns (its middle, sp), else null: the widest strip, at least
+// 6 bp wide in the middle half of the text, that the words of at most a sixth of the baselines cross,
+// with text on each side at the height of a third of the baselines, near the middle of the page
+// (within 8% of its width). (A full-width title or abstract crosses it; on a
+// page in one column the lines of a paragraph cross every strip but a word space, and its
+// paragraphs a table's empty cells.)
+const GUTTER = new WeakMap();
+function pageGutter(pg) {
+  const ws = pageWords(pg);
+  if (GUTTER.has(ws)) return GUTTER.get(ws);
+  let out = null;
+  const byV = new Map();
+  let L = Infinity, R = -Infinity;
+  for (const w of ws) {
+    let a = byV.get(w.v); if (!a) byV.set(w.v, a = []); a.push(w);
+    if (w.x0 < L) L = w.x0; if (w.x1 > R) R = w.x1;
+  }
+  const n = byV.size, nb = Math.ceil((R - L) / SP_PER_BP) + 1;
+  if (n >= 6 && nb > 40) {
+    // how many baselines cover each 1 bp of the text's width (a baseline's words as merged spans)
+    const d = new Int32Array(nb + 1);
+    for (const a of byV.values()) {
+      a.sort((p, q) => p.x0 - q.x0);
+      let s = -1, e = -1;
+      const add = () => { if (s >= 0) { d[s]++; d[e + 1]--; } };
+      for (const w of a) {
+        const ws0 = Math.floor((w.x0 - L) / SP_PER_BP), we = Math.min(nb - 1, Math.floor((w.x1 - L) / SP_PER_BP));
+        if (ws0 > e) { add(); s = ws0; e = we; } else if (we > e) e = we;
+      }
+      add();
+    }
+    const cov = new Int32Array(nb);
+    for (let i = 0, c = 0; i < nb; i++) { c += d[i]; cov[i] = c; }
+    const low = Math.floor(n / 6), lo = Math.floor(nb / 4), hi = Math.ceil(nb * 3 / 4);
+    let best = null;
+    for (let i = lo; i < hi;) {
+      if (cov[i] > low) { i++; continue; }
+      let j = i; while (j < hi && cov[j] <= low) j++;
+      if (j - i >= 6 && (!best || j - i > best[1] - best[0])) best = [i, j];
+      i = j;
+    }
+    if (best) {
+      let l = 0, r = 0;
+      for (let i = 0; i < best[0]; i++) l = Math.max(l, cov[i]);
+      for (let i = best[1]; i < nb; i++) r = Math.max(r, cov[i]);
+      const mid = L + (best[0] + best[1]) / 2 * SP_PER_BP;
+      if (Math.min(l, r) >= Math.max(3, n / 3) && Math.abs(mid - pg.w / 2) < pg.w * 0.08) out = mid;
+    }
+  }
+  GUTTER.set(ws, out);
+  return out;
+}
+
 // source offset at a mouse event, in the open file; {remote} for another file
 async function offsetAt(e, allowRemote) {
   const h = await hit(e); if (!h) return null;
-  const k = wordNear(h.pg, h.x, h.y); if (k < 0) return null;
-  const ws = pageWords(h.pg), w = ws[k];
-  let c = charAt(w, h.x);
-  if (w.cont && k > 0) c += ws[k - 1].n1 || 0;
-  const loc = wordSource(h.pg, k);
-  if (loc) return {offset: loc.start + Math.min(c, loc.end - loc.start), p: h.p, loc, near: {p: h.p, x: h.x, v: w.v}};
-  if (!allowRemote) return null;
-  const r = await api('/api/doc/locate', {repo: S.repo, ...context(h.pg, k)});
-  if (!r.ok) { $('#pstat').innerHTML = `<span class="err">${esc((r.d && r.d.error) || 'not in the source')}</span>`; return null; }
-  return {remote: r.d, c, p: h.p};
+  const ws = pageWords(h.pg);
+  const at = (k) => {
+    const w = ws[k];
+    let c = charAt(w, h.x);
+    if (w.cont && k > 0) c += ws[k - 1].n1 || 0;
+    const loc = wordSource(h.pg, k);
+    return loc ? {offset: loc.start + Math.min(c, loc.end - loc.start), p: h.p, loc, near: {p: h.p, x: h.x, v: w.v}, c} : {c};
+  };
+  // (else: the nearest word of the open file's source, in the click's column and line)
+  const nearest = () => {
+    const al = alignPage(h.pg);
+    const k = wordNearest(h.pg, h.x, h.y, (j) => al[j] >= 0);
+    if (k < 0) return null;
+    const r = at(k);
+    return r.loc ? r : null;
+  };
+  const k = wordNear(h.pg, h.x, h.y);
+  if (k < 0) return nearest();
+  const r = at(k);
+  if (r.loc) return r;
+  if (!allowRemote) return nearest();
+  // a word not of the open file: another file of the document (the server finds it), else text
+  // LaTeX made (a citation number, a reference): the caret by it, in the open file's text
+  const q = await api('/api/doc/locate', {repo: S.repo, ...context(h.pg, k)});
+  if (q.ok) return {remote: q.d, c: r.c, p: h.p};
+  const n = nearest();
+  if (!n) $('#pstat').innerHTML = `<span class="err">${esc((q.d && q.d.error) || 'not in the source')}</span>`;
+  return n;
 }
 
 async function mouseDown(e) {

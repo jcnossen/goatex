@@ -59,9 +59,12 @@ const LT = {
   // (file: started for the document being opened, before the server's view of it is attached:
   // its messages wait until then, see attached)
   start(file, fresh) {
-    this.stop();
-    if (!this.enabled()) return;
     const repo = S.repo, doc = file || S.doc;
+    // (a PDF asked of the worker this one replaces: this one answers it if it is of the same
+    // document; else it fails)
+    const keepPdf = !!(this.pdfFor && this.pdfFor.repo === repo && this.pdfFor.doc === doc && this.enabled());
+    this.stop(keepPdf);
+    if (!this.enabled()) return;
     if (!fresh) this.restarts = 0;
     this.fetchedN = 0;
     this.docFor = doc; this.held = []; this.workerVer = {}; this.vdelta = new URLSearchParams(location.search).get('vdelta') === '1';
@@ -87,6 +90,7 @@ const LT = {
     if (LP.is(repo)) LP.workerFiles(repo, doc).then((local) => { if (this.w === w) w.postMessage(Object.assign(open, {local})); })
       .catch((e) => this.fail(e && e.message || e));
     else w.postMessage(open);
+    if (keepPdf && this.filesWait) w.postMessage({type: 'files'});
     GTX.mark('local-start');
   },
   refetch() {
@@ -104,7 +108,12 @@ const LT = {
     const h = this.held || []; this.held = [];
     for (const m of h) this.onMsg(m);
   },
-  stop() { if (this.w) this.w.terminate(); this.w = null; this.ready = false; },
+  stop(keepPdf) {
+    if (this.w) this.w.terminate();
+    this.w = null; this.ready = false;
+    // (a PDF it was to answer: none now -- the document closed, or TeX stopped on a loop)
+    if (!keepPdf && this.pdfReject) this.pdfReject(new Error('TeX stopped before it had typeset the document'));
+  },
   // (it starts again when the server is back, or in a while: e.g. its files could not be loaded)
   fail(why) {
     this.ready = false; if (this.w) this.w.terminate(); this.w = null;
@@ -220,6 +229,7 @@ const LT = {
     if (!this.w || !this.ready) return Promise.reject(new Error('TeX in the browser is not ready yet'));
     const w0 = this.w;
     this.pdfBusy = new Promise((resolve, reject) => {
+      this.pdfFor = {repo: S.repo, doc: this.docFor}; this.pdfReject = reject;
       this.filesWait = async (m) => {
         if (!m.man || !m.man.engine || !m.man.engine['pdftex-pdf.wasm']) { reject(Object.assign(new Error('no PDF engine on this server'), {noEngine: true})); return; }
         // (a project kept in the browser: the font programs its pages name, of all the tree's: see
@@ -263,7 +273,7 @@ const LT = {
         pw.postMessage({type: 'pdf', repo: m.repo, main: m.main, man: m.man, docDir: m.docDir, files: m.files, missing: m.missing, found: m.found, local: m.local});
       };
       w0.postMessage({type: 'files'});
-    }).finally(() => { this.pdfBusy = null; this.filesWait = null; });
+    }).finally(() => { this.pdfBusy = null; this.filesWait = null; this.pdfFor = null; this.pdfReject = null; });
     return this.pdfBusy;
   },
 
@@ -272,7 +282,7 @@ const LT = {
       if (LP.is(S.repo)) { LP.noteTree(S.repo, m); if (m.type === 'fetched' && m.tree) { this.fetchedN++; if (this.coldDone) this.refetch(); } }
       return;
     }
-    if (m.type === 'files') { const f = this.filesWait; this.filesWait = null; if (f) f(m); return; }
+    if (m.type === 'files') { const f = this.filesWait; this.filesWait = null; this.pdfFor = null; this.pdfReject = null; if (f) f(m); return; }
     if (m.type === 'trace') { GTX.mark('wt', Object.assign({}, m, {t: m.t - performance.timeOrigin})); return; }   // (on the page's clock)
     if (m.type === 'resend') {   // a delta edit did not fit the worker's text: the whole text, if still the newest
       delete this.workerVer[m.path];
