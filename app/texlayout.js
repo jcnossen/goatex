@@ -3197,6 +3197,22 @@ function texDisplayPage(pg, X, near) {
       LEARN.why = 'TeX lines: box rows move'; return null;
     }
   }
+  // (one row of TeX's where the old box had a line more under it -- a caption of two lines made one by the
+  // edit, a short word at its end deleted: the old row's characters hold TeX's text but for that word, few
+  // enough to pass as the edit's run. The page's next line under the row, a baseline or so down, within
+  // the row's width (2.5 sizes down at most: a wider \linespread): if the old row's characters and that
+  // line's hold TeX's text but for one short run, the line was the box's own -- the box loses it, and what
+  // is under it moves up: refused)
+  if ((X.hbox || X.colLine) && tl.length === 1 && !inner) {
+    const xl = x00 + hLo - pt, xr = x00 + hHi + pt, inX = (ch) => !ch.m && pg.fonts[ch.f] && ch.h > xl && ch.h < xr;
+    let below = null;
+    for (const L of lines) if (L.v > lowest + 0.5 * pt && L.v < top + 2.5 * size && L.cs.some(inX) && (!below || L.v < below.v)) below = L;
+    if (below) {
+      const {pKeys, run} = textRun(pg, X, true), byH = (a, b) => a.h - b.h;
+      const row = pg.chars.filter(ch => inX(ch) && ch.v > highest - 0.4 * size && ch.v < lowest + 0.4 * size).sort(byH);
+      if (row.length && run(pKeys([{cs: row}, {cs: below.cs.filter(inX).sort(byH)}])).small) { LEARN.why = 'TeX lines: the box had a line more'; return null; }
+    }
+  }
   if (X.display || colRow) {
     // (and it is this display: a few votes -- an equation number's parentheses -- and the usual distance
     // from the line above can put it on another one; a row placed by the column's margin, another box's

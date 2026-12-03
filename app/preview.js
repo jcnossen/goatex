@@ -1523,6 +1523,26 @@ function pageStops(pg) {
     }
     if (A.length) gapStops(G, tok.e, A, list);
   }
+  // an empty heading (\section{}): a stop in its braces, after its number -- its text is none and its
+  // number TeX's own, so else the caret could not get into it (and none after its }: typing there
+  // would not be in the heading)
+  if (sp && /\{\s*\}/.test(text)) {
+    const re = /\\(?:part|chapter|(?:sub)*section|(?:sub)?paragraph)\*?(?:\[[^\]\n]*\])?\{\s*\}/g;
+    for (let m; (m = re.exec(text));) {
+      const cs = m.index, z = cs + m[0].length - 1, q = text.lastIndexOf('{', z);
+      let best = -1;
+      for (let k = 0; k < ws.length; k++) {
+        const w = ws[k]; if (al[k] >= 0 || !w.ops) continue;
+        if (w.ops.some((op) => { const so = srcOff(sp, op); return so >= cs && so <= z + 1; })) best = k;
+      }
+      if (best < 0) continue;
+      const w = ws[best], size = (w.y1 - w.v) / 0.25;
+      // (the heading's line: no other stop in the command -- before \section, after its } -- the caret
+      // there would type outside the heading)
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].o >= cs && list[i].o <= z + 1 && ws[list[i].k] && ws[list[i].k].line === w.line) list.splice(i, 1);
+      list.push({o: q + 1, x: w.x1 + size, v: w.v, y0: w.y0, y1: w.y1, k: best, gap: true});   // (gap: a stop between tokens, gapStopAt)
+    }
+  }
   list.sort((a, b) => a.o - b.o);
   pg.stops = {text, list, st};
   return list;
@@ -3014,6 +3034,9 @@ async function latexAt(e) {
 // ---------- keyboard and clipboard ----------
 function replaceSel(text) {
   const r = selRange();
+  // (a selection over markup -- part of a heading and the text before it --: deleted as Backspace
+  // deletes it, the commands whole, then the text typed where that leaves the caret)
+  if (r && r[1] > r[0] && !plainSpan(r[0], r[1])) { deleteSel(text); return; }
   edit(r ? r[0] : PV.caret.offset, r ? r[1] : PV.caret.offset, text);
 }
 // a cut: what was copied gone -- the whole command when the copy was it (a title cut: no empty
@@ -3021,10 +3044,15 @@ function replaceSel(text) {
 function cutCopied(lc) {
   if (!PV.caret) return;
   // (the copy's part of a command, a list, a formula: their braces, \begin, \end, delimiters stay)
-  if (lc.args) { replaceSel(''); return; }   // (a \frac's numerator cut: the denominator stays)
+  const r = selRange(), gc = r && groupCut(docText(), r[0], r[1]);
+  if (gc) { PV.anchor = null; edit(gc.a, gc.b, gc.ins); setCaret(gc.a, PV.caret.p, true); tidyAt(gc.a); drawSelection(); return; }   // (\frac{1[}{2]}: \frac{1}{})
+  if (lc.args) { if (r) edit(r[0], r[1], ''); return; }   // (a \frac's numerator cut: the denominator stays)
   let kept = '', at = lc.a;
   for (const [u, v, x] of lc.whole ? [] : lc.keep) { if (u < at) continue; kept += docText().slice(u, v) + (x || ''); at = v; }
-  PV.anchor = null; edit(lc.a, lc.b, kept); drawSelection();
+  PV.anchor = null; edit(lc.a, lc.b, kept);
+  const o = PV.caret.offset, d = sepName(docText(), {a: o, b: o, ins: '', caret: o});   // (\alpha[+x]b: not \alphab)
+  if (d.ins) edit(o, o, d.ins);
+  drawSelection();
 }
 
 // a paste (Ctrl+V, the menu) replaces the selection -- unless it is the selection's own text, as
@@ -3409,6 +3437,375 @@ function wordRight(o) {
 // delete [a, b) unless that would delete LaTeX markup the page doesn't show
 function plainSpan(a, b) { return !/[\\{}$%&#^_~]/.test(S.view.state.sliceDoc(a, b)); }
 
+// ---------- deleting on the page: what it shows, never half of the LaTeX ----------
+// Backspace (dir -1) or Delete (+1) at offset o with the caret on the pages, as in a word processor:
+// a character of what the page shows. The markup around it -- a command's braces, $, \( \) -- is
+// gone over, never deleted by itself: a command stays whole, or goes whole (a symbol, \alpha; a
+// citation or a reference, shown as one thing; a command whose text is gone, \emph{}, $$, x^{}).
+// What shows nothing (\label{..}) is passed over, and so is what ends a command's name (the space
+// in "\item a"). At a section heading (\section{..}): an empty one goes; Backspace at its title's
+// start joins it to the paragraph or heading before (its command gone), Backspace just after it
+// goes into its title; Delete at its title's end joins the heading after; at a paragraph's end
+// the heading after joins the paragraph. \begin, \end, a table's & and \\, a footnote, a caption's
+// or a title's edges and a comment's line end stay.
+// -> {a, b, ins, caret}: the edit; {move}: the caret only; null: nothing.
+const FIELD_CMD = /^(?:cite[a-zA-Z]*|[cC]?ref|eqref|autoref|pageref|nameref|url|href|footnotemark)$/;
+const SILENT_CMD = /^(?:label|index|glossary|nocite|phantomsection|hypertarget|noindent|par|vspace|hspace|smallskip|medskip|bigskip|centering|raggedright|raggedleft|protect)$/;
+const NOTE_CMD = /^(?:footnote|footnotetext|thanks)$/;   // (their text is elsewhere on the page: never into, never unwrapped)
+const TABLE_ENV = /^(?:tabular[x*]?|array|longtable|align|alignat|flalign|eqnarray|gather|multline|split|aligned|gathered|[pbBvV]?matrix|smallmatrix|cases|dcases)\*?$/;
+// (commands whose arguments all show, one after another: Backspace and Delete go from one into the next)
+const FRAC_CMD = /^(?:[dtc]?frac|[dt]?binom|genfrac|sfrac|nicefrac|stackrel|overset|underset)$/;
+// (commands whose arguments do not show -- a file, a package, a definition: never into them)
+const HIDDEN_CMD = /^(?:input|include|includeonly|includegraphics|includepdf|lstinputlisting|bibliography|bibliographystyle|addbibresource|usepackage|RequirePackage|documentclass|graphicspath|newcommand|renewcommand|providecommand|newenvironment|renewenvironment|def|let|setlength|addtolength|newlength|setcounter|addtocounter|pagestyle|thispagestyle|pagenumbering|newtheorem|theoremstyle|DeclareMathOperator|color|rule|definecolor|colorlet|selectlanguage|hypersetup|geometry|captionsetup|setlist|linespread|fontsize|usetikzlibrary|tikzset|pgfplotsset|sisetup|numberwithin|counterwithin|bibitem|raisebox|resizebox|scalebox|parbox|makebox|framebox)\*?$/;
+// (a delimiter command: \left( .. \right) go together, its delimiter with it -- never by itself)
+const DELIM_CMD = /^(?:left|right|middle|[bB]igg?[lrm]?)$/;
+const afterDelim = (text, i) => /\\(?:left|right|middle|[bB]igg?[lrm]?)\s*$/.test(text.slice(Math.max(0, i - 12), i));
+// a table's & and row ends \\ in s (not \&)
+const tabMarks = (s) => (s.match(/\\\\\s*|\\[\s\S]|&/g) || []).filter((t) => t === '&' || t.startsWith('\\\\'));
+// is the [ at i an optional argument's (\item[..], \begin{x}[..]), its ] not deletable by itself?
+function optOpen(text, i) {
+  if (text[i] !== '[' || escaped(text, i)) return false;
+  const pre = text.slice(Math.max(0, i - 60), i);
+  return (/\\[A-Za-z@]+\*?\s*$/.test(pre) && !afterDelim(text, i)) || /\\(?:begin|end)\{[^}]*\}$/.test(pre);
+}
+function optClose(text, i) {
+  if (text[i] !== ']') return false;
+  const j = text.lastIndexOf('[', i);
+  return j >= 0 && i - j < 300 && text.indexOf(']', j) === i && optOpen(text, j);
+}
+// does [a, b) take a \left without its \right (or the other way), or a delimiter without its command?
+function lrCut(text, a, b) {
+  const s = text.slice(a, b), n = (re) => (s.match(re) || []).length;
+  return n(/\\left(?![A-Za-z])/g) !== n(/\\right(?![A-Za-z])/g) || afterDelim(text, a) || afterDelim(text, b);
+}
+// an edit that would join a command's name to a letter after it (\alpha+b -> \alphab): a space
+// between them
+function sepName(text, r) {
+  const next = r.ins ? r.ins[0] : text[r.b];
+  if (!/[A-Za-z@]/.test(next || '')) return r;
+  const m = /\\[A-Za-z@]+$/.exec(text.slice(Math.max(0, r.a - 40), r.a));
+  if (!m || escaped(text, r.a - m[0].length)) return r;
+  return {a: r.a, b: r.b, ins: ' ' + r.ins, caret: r.caret >= r.a ? r.caret + 1 : r.caret};
+}
+// a selection from inside a command's argument (or a bare group, x^{..}) out of it: the group's }
+// stays, and a fraction's further arguments keep their braces -- \frac{1[}{2]} -> \frac{1}{},
+// \frac{1}{[2}+x] -> \frac{1}{}, \emph{wo[rd} x] -> \emph{wo}. -> {a, b, ins}, or null (not such a
+// selection, or all of the command's text: the cut takes the command)
+function groupCut(text, a, b) {
+  const q1 = openBefore(text, a); if (q1 < 0) return null;
+  const z1 = closeOf(text, q1); if (z1 < a || z1 >= b) return null;
+  const c = cmdOf(text, q1);
+  if (c && (BLOCK_CMD.test(c.name) || HIDDEN_CMD.test(c.name) || c.name === 'begin' || c.name === 'end')) return null;
+  if (!wholeSpan(text, a, z1)) return null;
+  let ins = '}', i = z1 + 1;
+  while (c && FRAC_CMD.test(c.name) && text[i] === '{') {   // (the fraction's further arguments)
+    const z = closeOf(text, i); if (z < 0) return null;
+    if (z >= b) {   // (the selection ends in it)
+      if (!wholeSpan(text, i + 1, b)) return null;
+      if (!text.slice(q1 + 1, a).trim() && !text.slice(b, z).trim() && text[z + 1] !== '{') return null;   // (all of it)
+      return {a, b, ins: ins + '{'};
+    }
+    ins += '{}'; i = z + 1;
+  }
+  return wholeSpan(text, i, b) ? {a, b, ins} : null;
+}
+// after a deletion at o: a group left empty goes with its command (\emph{}, x^{}, $$)
+function tidyAt(o) {
+  const d = tidyDel(docText(), {a: o, b: o, ins: '', caret: o});
+  if (d.a !== o || d.b !== o) { edit(d.a, d.b, ''); PV.anchor = null; setCaret(d.caret, PV.caret.p, true); }
+}
+// the environment the offset o is in ('' none near)
+function envAt(text, o) {
+  const st = [], R = /\\(begin|end)\{([^}]*)\}/g;
+  R.lastIndex = Math.max(0, o - SCAN_REACH);
+  for (let m; (m = R.exec(text)) && m.index < o;) {
+    if (m[1] === 'begin') st.push(m[2]);
+    else { const k = st.lastIndexOf(m[2]); if (k >= 0) st.length = k; }
+  }
+  return st.length ? st[st.length - 1] : '';
+}
+// is o inside a command's name (\sect|ion)?
+function inCmdName(text, o) {
+  if (!/[A-Za-z@]/.test(text[o] || '') || !/[A-Za-z@]/.test(text[o - 1] || '')) return false;
+  let i = o - 1; while (i > 0 && /[A-Za-z@]/.test(text[i - 1])) i--;
+  return i > 0 && text[i - 1] === '\\' && !escaped(text, i - 1);
+}
+// does [a, b) take nothing half: its braces and $ balanced, no \begin or \end, no command's name
+// cut, no table's & or \\ -- deleting it leaves the LaTeX whole
+function wholeSpan(text, a, b) {
+  const s = text.slice(a, b);
+  let d = 0, dollars = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '\\') { i++; continue; }
+    if (c === '{') d++;
+    else if (c === '}' && --d < 0) return false;
+    else if (c === '$') dollars++;
+    else if (c === '%') return false;
+  }
+  if (d || dollars % 2 || /\\(?:begin|end)\b/.test(s)) return false;
+  if (inMath(text, a) !== inMath(text, b)) return false;
+  if (inCmdName(text, a) || inCmdName(text, b) || (/[A-Za-z@]/.test(s[0] || '') && inCmdName(text, a + 1) && text[a - 1] === '\\')) return false;
+  if (/[A-Za-z@]/.test(text[b] || '') && /^\\[A-Za-z@]*$/.test(s.slice(s.lastIndexOf('\\')))) return false;
+  if (lrCut(text, a, b)) return false;
+  if (tabMarks(s).length && TABLE_ENV.test(envAt(text, a))) return false;
+  return true;
+}
+// a deletion r ({a, b, ins: '', caret}) that empties a group: its command too -- \emph{}, $$, x^{},
+// x^ -- unless it is a heading, which stays, empty, as a word processor's empty heading does
+function tidyDel(text, r) {
+  const l = text[r.a - 1], n = text[r.b];
+  if ((l === '^' || l === '_') && !escaped(text, r.a - 1) && inMath(text, r.a)) return {a: r.a - 1, b: r.b, ins: '', caret: r.a - 1};   // (x^2: the 2 gone, the ^ too)
+  if (l === '$' && n === '$' && !escaped(text, r.a - 1) && inMath(text, r.a) && text[r.a - 2] !== '$' && text[r.b + 1] !== '$') return {a: r.a - 1, b: r.b + 1, ins: '', caret: r.a - 1};
+  if (l === '{' && n === '}' && !escaped(text, r.a - 1)) {
+    if ((text[r.a - 2] === '^' || text[r.a - 2] === '_') && !escaped(text, r.a - 2)) return {a: r.a - 2, b: r.b + 1, ins: '', caret: r.a - 2};
+    const c = cmdOf(text, r.a - 1);
+    if (c && !BLOCK_CMD.test(c.name) && c.name !== 'begin' && c.name !== 'end' && text[r.a - 2] !== '}' && text[r.b + 1] !== '{' && text[r.a - 2] !== ']')
+      return {a: c.cs, b: r.b + 1, ins: '', caret: c.cs};
+  }
+  return r;
+}
+function pageDelete(text, o, dir) {
+  if (inCmdName(text, o)) return null;
+  // (a section heading: \section{..}, \chapter{..} -- not a caption, a title, a footnote)
+  const heading = (q) => {
+    const c = q >= 0 ? cmdOf(text, q) : null, z = c ? closeOf(text, q) : -1;
+    return c && z >= 0 && SECT_CMD.test(c.name) ? {cs: c.cs, q, z, name: c.name} : null;
+  };
+  const empty = (h) => !text.slice(h.q + 1, h.z).trim();
+  const removeHead = (h) => {   // (with its line, when the line is its own)
+    let a = h.cs, b = h.z + 1;
+    const ls = text.lastIndexOf('\n', a - 1) + 1, le0 = text.indexOf('\n', b), le = le0 < 0 ? text.length : le0;
+    if (!text.slice(ls, a).trim() && !text.slice(b, le).trim()) { a = ls; b = le0 < 0 ? text.length : le + 1; }
+    return {a, b, ins: '', caret: a};
+  };
+  const contentEnd = (i) => { while (i > 0 && /\s/.test(text[i - 1])) i--; return i; };
+  const headBefore = (i) => {   // (over what shows nothing between: \section{..}\label{..})
+    for (let n = 0; n < 4; n++) {
+      const j = contentEnd(i);
+      if (j < 1 || text[j - 1] !== '}' || escaped(text, j - 1)) return null;
+      const q = openOf(text, j - 1), c = q >= 0 ? cmdOf(text, q) : null;
+      if (c && SILENT_CMD.test(c.name)) { i = c.cs; continue; }
+      const h = heading(q);
+      return h && h.z === j - 1 ? h : null;
+    }
+    return null;
+  };
+  const headAfter = (i) => {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    const m = /^\\([A-Za-z]+)\*?(?:\[[^\]\n]*\])?\{/.exec(text.slice(i, i + 300));
+    if (!m || !SECT_CMD.test(m[1])) return null;
+    const q = i + m[0].length - 1, z = closeOf(text, q);
+    return z >= 0 ? {cs: i, q, z, name: m[1]} : null;
+  };
+  // (a paragraph's line ends at j: text in the document's body -- not a line of commands, a
+  // comment, the preamble, a formula)
+  const paraLine = (j) => {
+    if (j < 1) return false;
+    const line = text.slice(text.lastIndexOf('\n', j - 1) + 1, j), t = line.trim();
+    if (!t || /(^|[^\\])%/.test(line) || inMath(text, j)) return false;
+    const bd = text.indexOf('\\begin{document}');
+    if (bd >= 0 && bd > j) return false;
+    if (/^(?:\\[A-Za-z@]+\*?(?:\[[^\]]*\])?(?:\{[^{}]*\})*\s*)+$/.test(t)) return false;   // (\usepackage{..}, \appendix, \includegraphics{..})
+    if (/\\[A-Za-z@]+$/.test(t)) return false;   // (it ends in a command's name: \centering)
+    if (/^\\(?:item|\[|\])/.test(t) || /\\\]$/.test(t) || envAt(text, j) && !/^(?:document|abstract|quote|quotation|center|flushleft|flushright|minipage)$/.test(envAt(text, j))) return false;
+    return true;
+  };
+  // (the heading's title joined to the paragraph at pe: its command gone; what followed it stays a
+  // paragraph of its own)
+  const joinPara = (pe, h) => {
+    const after = h.z + 1, brk = text[after] === '\n' && text[after + 1] !== '\n' && text.slice(after).trim() ? '\n' : '';
+    return {a: pe, b: after, ins: text.slice(h.q + 1, h.z) + brk, caret: pe};
+  };
+  const one = (a, b) => tidyDel(text, {a, b, ins: '', caret: a});
+  // (whitespace at a that ends a command's name -- "\item a", "\LaTeX for" --: not deleted, the
+  // name would take what follows)
+  const endsName = (a) => /\\[A-Za-z@]+$/.test(text.slice(Math.max(0, a - 40), a)) && !escaped(text, text.slice(0, a).search(/\\[A-Za-z@]+$/));
+  const table = (i) => TABLE_ENV.test(envAt(text, i));
+  if (dir < 0) {
+    // at a heading's title's start
+    const g = groupAround(text, o), h = g && g.q + 1 === o ? heading(g.q) : null;
+    if (h) {
+      if (empty(h)) return removeHead(h);
+      const hb = headBefore(h.cs);
+      if (hb && empty(hb)) return removeHead(hb);
+      if (hb) {   // (into the heading before: one title; a \label between them after it)
+        const between = text.slice(hb.z + 1, h.cs).trim();
+        return {a: hb.z, b: h.z + 1, ins: text.slice(h.q + 1, h.z) + '}' + between, caret: hb.z};
+      }
+      const pe = contentEnd(h.cs);
+      return paraLine(pe) ? joinPara(pe, h) : null;
+    }
+    // just after a heading: into its title (an empty one goes)
+    const hb = headBefore(o);
+    if (hb) return empty(hb) ? removeHead(hb) : {move: hb.z};
+    let q = o;
+    for (let n = 0; n < 60 && q > 0; n++) {
+      const c = text[q - 1];
+      if (c === '}' && !escaped(text, q - 1)) {
+        const gq = openOf(text, q - 1), c2 = gq >= 0 ? cmdOf(text, gq) : null;
+        if (!c2) { q--; continue; }   // (a bare group, x^{2}'s: into it)
+        if (SECT_CMD.test(c2.name)) { const h2 = heading(gq); return h2 && empty(h2) ? removeHead(h2) : {move: q - 1}; }
+        if (NOTE_CMD.test(c2.name) || HIDDEN_CMD.test(c2.name) || c2.name === 'begin' || c2.name === 'end') return null;
+        if (SILENT_CMD.test(c2.name)) { q = c2.cs; continue; }
+        if (FIELD_CMD.test(c2.name) || !text.slice(gq + 1, q - 1).trim()) return one(c2.cs, q);
+        q--; continue;   // (into \emph{..}, a caption)
+      }
+      if (c === '{' && !escaped(text, q - 1)) {
+        const c2 = cmdOf(text, q - 1);
+        if (c2 && SECT_CMD.test(c2.name)) return q === o ? null : pageDelete(text, q, -1);   // (out of a group at a title's start)
+        if (c2 && (BLOCK_CMD.test(c2.name) || c2.name === 'begin' || c2.name === 'end')) return null;
+        if (text[q - 2] === '}' && !escaped(text, q - 2) && c2 && FRAC_CMD.test(c2.name)) return {move: q - 2};   // (a fraction's denominator's start: into the numerator)
+        if (!c2 && (text[q - 2] === '^' || text[q - 2] === '_') && !escaped(text, q - 2)) { q -= 2; continue; }   // (out of x^{..}: before its ^)
+        q = c2 ? c2.cs : q - 1; continue;   // (out of \emph{..}: before it)
+      }
+      if (c === '$' && !escaped(text, q - 1)) { q--; continue; }
+      if (/[()[\]]/.test(c) && text[q - 2] === '\\' && !escaped(text, q - 2)) { q -= 2; continue; }   // (\( \) \[ \])
+      if (/[A-Za-z@]/.test(c)) {   // (a command's name: the command, as one)
+        let i = q - 1; while (i > 0 && /[A-Za-z@]/.test(text[i - 1])) i--;
+        if (i > 0 && text[i - 1] === '\\' && !escaped(text, i - 1)) {
+          const name = text.slice(i, q);
+          if (SILENT_CMD.test(name)) { q = i - 1; continue; }
+          if (name === 'begin' || name === 'end' || name === 'item' || BLOCK_CMD.test(name) || DELIM_CMD.test(name)) return null;
+          return one(i - 1, q);
+        }
+      }
+      if (/\s/.test(c) && inMath(text, q - 1) && inMath(text, q)) { q--; continue; }   // (a formula's spaces show nothing)
+      if (/\s/.test(c) && endsName(q - 1)) return null;
+      if (c === '[' && optOpen(text, q - 1)) return null;   // (\item[|Label])
+      if (c === ']' && optClose(text, q - 1)) return {move: q - 1};
+      if (c === '\n') { const ls = text.lastIndexOf('\n', q - 2) + 1; if (/(^|[^\\])%/.test(text.slice(ls, q - 1))) return null; }
+      if (c === '&' && !escaped(text, q - 1) && table(q)) return null;
+      let a = q - 1;
+      if (a > 0 && text[a - 1] === '\\' && !escaped(text, a - 1)) {   // (\%, \&, \\: as one)
+        if (c === '\\' && table(q)) return null;   // (a table's row end)
+        a--;
+      } else if (/[\uDC00-\uDFFF]/.test(c) && a > 0) a--;
+      if (afterDelim(text, a)) return null;   // (\right)'s delimiter)
+      return one(a, q);
+    }
+    return null;
+  }
+  // Delete: at a heading's title's end
+  const g = groupAround(text, o), h = g && g.z === o ? heading(g.q) : null;
+  if (h) {
+    if (empty(h)) return removeHead(h);
+    const ha = headAfter(h.z + 1);
+    if (ha && empty(ha)) return removeHead(ha);
+    return ha ? {a: h.z, b: ha.q + 1, ins: '', caret: h.z} : null;
+  }
+  // at a paragraph's end before a heading: the heading's title joins it
+  const ha = headAfter(o);
+  if (ha) return empty(ha) ? removeHead(ha) : paraLine(contentEnd(o)) && contentEnd(o) === o ? joinPara(o, ha) : null;
+  let q = o;
+  for (let n = 0; n < 60 && q < text.length; n++) {
+    const c = text[q];
+    if (c === '\\' && !escaped(text, q)) {
+      const m = /^\\([A-Za-z@]+)\*?/.exec(text.slice(q, q + 60));
+      if (!m) {
+        if (/[()[\]]/.test(text[q + 1] || '')) { q += 2; continue; }
+        if (text[q + 1] === '\\' && table(q)) return null;   // (a table's row end)
+        if (afterDelim(text, q)) return null;   // (\left\{)
+        return one(q, q + 2);   // (\%, \&, \\: as one)
+      }
+      const name = m[1];
+      if (name === 'begin' || name === 'end' || name === 'item' || NOTE_CMD.test(name) || HIDDEN_CMD.test(name) || DELIM_CMD.test(name)) return null;
+      if (SECT_CMD.test(name)) { const h2 = headAfter(q); return h2 && empty(h2) ? removeHead(h2) : h2 ? {move: h2.q + 1} : null; }
+      let e = q + m[0].length;
+      const args = [];
+      for (;;) {
+        if (text[e] === '[') { const z = text.indexOf(']', e); if (z < 0 || z - e > 300) break; e = z + 1; continue; }
+        if (text[e] !== '{') break;
+        const z = closeOf(text, e); if (z < 0) break;
+        args.push([e, z]); e = z + 1;
+      }
+      if (SILENT_CMD.test(name)) { q = e; continue; }
+      if (BLOCK_CMD.test(name)) return args.length ? {move: args[0][0] + 1} : null;   // (a caption: into its text)
+      if (FIELD_CMD.test(name) || args.every(([u, v]) => !text.slice(u + 1, v).trim())) return one(q, e);
+      q = (FRAC_CMD.test(name) ? args[0] : args[args.length - 1])[0] + 1; continue;   // (into \emph{..}; into \textcolor{red}{..}'s text)
+    }
+    if (c === '{' && !escaped(text, q)) { q++; continue; }
+    if (c === '}' && !escaped(text, q)) {
+      const gq = openOf(text, q), c2 = gq >= 0 ? cmdOf(text, gq) : null;
+      if (c2 && SECT_CMD.test(c2.name)) return q === o ? null : pageDelete(text, q, 1);   // (out of a group at a title's end)
+      if (c2 && (BLOCK_CMD.test(c2.name) || c2.name === 'begin' || c2.name === 'end')) return null;
+      if (text[q + 1] === '{' && c2 && FRAC_CMD.test(c2.name)) return {move: q + 2};   // (a numerator's end: into the denominator)
+      while (c2 && text[q + 1] === '{') { const z = closeOf(text, q + 1); if (z < 0) break; q = z; }   // (a command's further arguments: over them)
+      q++; continue;
+    }
+    if (c === '$' && !escaped(text, q)) { q++; continue; }
+    if ((c === '^' || c === '_') && !escaped(text, q) && inMath(text, q)) { q++; continue; }   // (into x^2's script: the ^ goes with it)
+    if (c === '%' && !escaped(text, q)) return null;
+    if (c === '&' && table(q)) return null;
+    if (/\s/.test(c) && inMath(text, q) && inMath(text, q + 1)) { q++; continue; }
+    if (c === '[' && optOpen(text, q)) { q++; continue; }   // (into \item[..]'s label)
+    if (c === ']' && optClose(text, q)) return null;
+    if (/\s/.test(c) && endsName(q)) return null;
+    if (c === '\n') { const ls = text.lastIndexOf('\n', q - 1) + 1; if (/(^|[^\\])%/.test(text.slice(ls, q))) return null; }
+    if (afterDelim(text, q)) return null;
+    return one(q, q + (/[\uD800-\uDBFF]/.test(c) ? 2 : 1));
+  }
+  return null;
+}
+// a Backspace or Delete on the pages: pageDelete's edit, the caret where it says
+function pageDeleteKey(dir) {
+  const text = docText();
+  let r = pageDelete(text, PV.caret.offset, dir);
+  if (!r) return;
+  if (r.move !== undefined) { moveTo(r.move, false); return; }
+  r = sepName(text, r);
+  edit(r.a, r.b, r.ins);
+  if (r.caret !== r.a + r.ins.length) { PV.anchor = null; setCaret(r.caret, PV.caret.p, true); }
+}
+// the selection deleted on the pages (and typed over: ins): a selection that takes nothing half --
+// balanced braces and $, no \begin or \end -- goes as it is (typing over a whole title keeps the
+// heading, over a formula's whole text keeps the formula); else as a cut deletes it, a command's
+// braces kept around what is left of it, the whole command when all of its text went; in a table,
+// its & and \\ stay
+function deleteSel(ins = '') {
+  const r = selRange(); if (!r) return;
+  const text = docText();
+  const s = text.slice(r[0], r[1]);
+  const put = (d) => {   // (the edit; the caret after what was typed)
+    d = sepName(text, d);
+    edit(d.a, d.b, d.ins);
+    if (d.caret !== d.a + d.ins.length) { PV.anchor = null; setCaret(d.caret, PV.caret.p, true); }
+  };
+  // (an optional argument's [ or ] in it, the other one not: that one stays -- \item[La[bel te]xt -> \item[La]xt)
+  const z0 = text.indexOf(']', r[0]);
+  const pre = optOpen(text, r[0]) && z0 >= r[1] ? '[' : '';
+  const post = z0 >= r[0] && z0 < r[1] && text.lastIndexOf('[', z0) < r[0] && optClose(text, z0) ? ']' : '';
+  // (one opened in it, with its command, closed after it: that ] goes too -- no stray ] on the page)
+  let stray = -1;
+  for (let j = text.indexOf('[', r[0] + 1); j >= 0 && j < r[1]; j = text.indexOf('[', j + 1)) {
+    const z = text.indexOf(']', j);
+    if (z >= r[1] && optOpen(text, j)) { stray = z; break; }
+  }
+  if (lrCut(text, r[0], r[1])) return;   // (half of \left( .. \right): nothing)
+  if (wholeSpan(text, r[0], r[1])) {
+    let d = ins || pre || post ? {a: r[0], b: r[1], ins: pre + ins + post, caret: r[0] + pre.length + ins.length} : tidyDel(text, {a: r[0], b: r[1], ins: '', caret: r[0]});
+    if (stray >= d.b && !/[{}$\\]/.test(text.slice(d.b, stray))) d = {a: d.a, b: stray + 1, ins: d.ins + text.slice(d.b, stray), caret: d.caret};
+    put(d);
+    return;
+  }
+  // (in a table: its & and \\ stay)
+  const tm = tabMarks(s);
+  const balanced = () => { let d = 0, m = 0; for (let i = 0; i < s.length; i++) { const c = s[i]; if (c === '\\') { i++; continue; } if (c === '{') d++; else if (c === '}' && --d < 0) return false; else if (c === '$') m++; } return !d && !(m % 2); };
+  if (tm.length && TABLE_ENV.test(envAt(text, r[0])) && !/\\(?:begin|end)\b/.test(s) && balanced()) {
+    put({a: r[0], b: r[1], ins: ins + tm.join(' '), caret: r[0] + ins.length});
+    return;
+  }
+  if (tm.length && TABLE_ENV.test(envAt(text, r[0]))) return;   // (a row's & or \\ with half a group: nothing)
+  const gc = groupCut(text, r[0], r[1]);
+  if (gc) {
+    put({a: gc.a, b: gc.b, ins: ins + gc.ins, caret: gc.a + ins.length});
+    if (!ins) tidyAt(gc.a);
+    return;
+  }
+  cutCopied(latexCopy(text, r[0], r[1]));
+  if (ins) { const o = PV.caret.offset, d = sepName(docText(), {a: o, b: o, ins, caret: o + ins.length}); edit(d.a, d.b, d.ins); }
+}
+
 async function keyDown(e) {
   if ($('#pvmenu') && !/^(Shift|Control|Alt|Meta)$/.test(e.key)) closeMenu();   // (typing: the menu goes -- one shown by touch keeps no focus)
   if (e.isComposing || e.keyCode === 229) return;   // (a key of a composition: the keyboard's own)
@@ -3440,11 +3837,10 @@ async function keyDown(e) {
       moveTo(e.key === 'ArrowLeft' ? wordLeft(o) : wordRight(o), e.shiftKey);
     } else if (e.key === 'Backspace' || e.key === 'Delete') {
       e.preventDefault();
-      if (selRange()) { replaceSel(''); return; }
+      if (selRange()) { deleteSel(); return; }
       const a = e.key === 'Backspace' ? wordLeft(o) : o, b = e.key === 'Backspace' ? o : wordRight(o);
       if (b > a && plainSpan(a, b)) edit(a, b, '');
-      else if (e.key === 'Backspace' && o > 0) edit(o - 1, o, '');
-      else if (e.key === 'Delete' && o < n) edit(o, o + 1, '');
+      else pageDeleteKey(e.key === 'Backspace' ? -1 : 1);   // (markup in the word's way: a character, as without Ctrl)
     }
     return;   // c/x/v: the clipboard events below
   }
@@ -3460,8 +3856,9 @@ async function keyDown(e) {
       if (t !== null) moveTo(t, e.shiftKey);
       return;
     }
-    case 'Backspace': e.preventDefault(); if (selRange()) replaceSel(''); else if (o > 0) edit(o - 1, o, ''); return;
-    case 'Delete': e.preventDefault(); if (selRange()) replaceSel(''); else if (o < n) edit(o, o + 1, ''); return;
+    // (what the page shows, never half of a command: pageDelete)
+    case 'Backspace': e.preventDefault(); if (selRange()) deleteSel(); else pageDeleteKey(-1); return;
+    case 'Delete': e.preventDefault(); if (selRange()) deleteSel(); else pageDeleteKey(1); return;
     case 'Enter':
       e.preventDefault();
       if (!selRange() && !e.shiftKey) formulaPeek();   // (the box for the formula the caret is in now)
