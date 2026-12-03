@@ -23,6 +23,8 @@ function ltVer(text) {
   }
   return {len: text.length, bytes: text.length + extra, na, ex};
 }
+// the text TeX reads of text (conflicts.js: git's conflict markers commented out)
+function ltTex(text) { return typeof cfTex === 'function' ? cfTex(text) : text; }
 // the byte offset of a UTF-16 position
 function ltByte(v, pos) { let b = pos; for (let i = 0; i < v.na.length && v.na[i] < pos; i++) b += v.ex[i]; return b; }
 // the layout after replacing [from, to) by ins (positions in the old text)
@@ -80,8 +82,11 @@ const LT = {
     // (the open file's text as it is in the editor: the worker typesets that, not the server's copy,
     // which may be older: unsaved, or offline)
     const cur = S.view && S.file ? {path: this.rel(S.file), text: S.view.state.doc.toString()} : null;
-    if (cur) this.workerVer[cur.path] = ltVer(cur.text);
-    this.texts[0] = cur && S.file === doc ? cur.text : undefined;
+    const curText = cur && cur.text;
+    this.texSent = {}; this.masked = {};
+    if (cur) { cur.text = ltTex(cur.text); this.texSent[cur.path] = cur.text; this.masked[cur.path] = cur.text !== curText; this.workerVer[cur.path] = ltVer(cur.text); }
+    this.texts[0] = cur && S.file === doc ? curText : undefined;
+    this.texRun = {0: cur && S.file === doc && cur.text !== curText ? cur.text : undefined};
     this.paths = {0: cur && S.file === doc ? cur.path : undefined};   // (the file each text is of, as TeX names it)
     const open = {type: 'open', repo, main: doc, cur, defer: new URLSearchParams(location.search).get('defer'),
                   wtrace: new URLSearchParams(location.search).get('wtrace') === '1',
@@ -166,14 +171,15 @@ const LT = {
   },
 
   // an edit (the editor's text changed): typeset here; save in the background
-  edit(u) {
+  // (retex: the text as it was, typeset again -- a conflict's choice hovered, conflicts.js --; not saved)
+  edit(u, retex) {
     const hint = S.editHint && S.editHint.file === S.file ? S.editHint : null;
     const text = hint ? hint.text : S.view.state.doc.toString(), path = this.rel(S.file);
     if (path === null) return false;
     const run = ++this.seq;
     this.texts[run] = text; (this.textAt = this.textAt || {})[run] = S.editSeq || 0; (this.paths = this.paths || {})[run] = path;
     (this.sentAt = this.sentAt || {})[run] = performance.now();
-    for (const k of Object.keys(this.texts)) if (+k < run - 30 && +k !== 0) { delete this.texts[k]; delete this.textAt[k]; delete this.paths[k]; }
+    for (const k of Object.keys(this.texts)) if (+k < run - 30 && +k !== 0) { delete this.texts[k]; delete this.textAt[k]; delete this.paths[k]; if (this.texRun) delete this.texRun[k]; }
     S.lastSent = text;
     this.t0 = performance.now();
     GTX.mark('send', {local: true, run});
@@ -183,26 +189,34 @@ const LT = {
       let n = 0;
       u.changes.iterChanges((fA, tA, fB, tB, ins) => { if (++n === 1) delta = {from: fA, to: tA, insert: ins.toString()}; else delta = null; });
     }
+    // (the text TeX reads: a file with conflict markers has them commented out (conflicts.js); its
+    // change is then that of the text TeX read last -- a marker typed or removed changes more)
+    this.texSent = this.texSent || {}; this.masked = this.masked || {};
+    const tex = ltTex(text), last = this.texSent[path];
+    if (tex !== text || retex || this.masked[path]) delta = last !== undefined ? cfDelta(last, tex) : null;
+    this.masked[path] = tex !== text;
+    this.texSent[path] = tex;
+    (this.texRun = this.texRun || {})[run] = tex !== text ? tex : undefined;   // (the text TeX read: its byte offsets, preview.js srcPg)
     const wv = this.workerVer[path], sent = performance.timeOrigin + performance.now();
     let nv = null;
-    if (wv && wv.na && delta && wv.len - (delta.to - delta.from) + delta.insert.length === text.length) {
+    if (wv && wv.na && delta && wv.len - (delta.to - delta.from) + delta.insert.length === tex.length) {
       const bytes = LT_TE.encode(delta.insert);
       nv = ltSplice(wv, delta.from, delta.to, delta.insert, bytes.length);
       if (nv) {
         const m = {type: 'edit', path, delta: {from: ltByte(wv, delta.from), to: ltByte(wv, delta.to), bytes, oldLen: wv.bytes}, run, sent};
-        if (this.vdelta) m.full = text;   // (?vdelta=1: the worker checks the delta against the whole text)
+        if (this.vdelta) m.full = tex;   // (?vdelta=1: the worker checks the delta against the whole text)
         this.workerVer[path] = nv;
         this.w.postMessage(m, [bytes.buffer]);
       }
     }
     if (!nv) {
-      this.workerVer[path] = ltVer(text);
-      this.w.postMessage({type: 'edit', path, text, run, sent});
+      this.workerVer[path] = ltVer(tex);
+      this.w.postMessage({type: 'edit', path, text: tex, run, sent});
     }
     // watchdog: the oldest edit without a page, 10 s on (not reset by later edits: a TeX stuck in
     // a loop takes none of them)
     if (!this.dogT) { this.dogRun = run; this.dogT = setTimeout(() => this.dogCheck(), 10000); }
-    this.queueSave(S.repo, S.file, text);
+    if (!retex) this.queueSave(S.repo, S.file, text);
     return true;
   },
 
@@ -289,8 +303,10 @@ const LT = {
     if (m.type === 'resend') {   // a delta edit did not fit the worker's text: the whole text, if still the newest
       delete this.workerVer[m.path];
       if (m.run === this.seq && this.texts[m.run] !== undefined) {
-        this.workerVer[m.path] = ltVer(this.texts[m.run]);
-        this.w.postMessage({type: 'edit', path: m.path, text: this.texts[m.run], run: m.run});
+        const tex = ltTex(this.texts[m.run]);
+        this.workerVer[m.path] = ltVer(tex); (this.texSent = this.texSent || {})[m.path] = tex;
+        (this.texRun = this.texRun || {})[m.run] = tex !== this.texts[m.run] ? tex : undefined;
+        this.w.postMessage({type: 'edit', path: m.path, text: tex, run: m.run});
       }
       return;
     }
@@ -345,6 +361,7 @@ const LT = {
       const kind = m.type === 'page' ? 'preview' : 'done';
       if (text === undefined && run) return;
       pvOnView({view: 0, kind, pages: m.n, hashes: m.hashes, srcb: m.srcb, srcPath: this.paths && this.paths[run], dl: m.dl || {}, text, at: this.textAt && this.textAt[run],
+                tex: this.texRun && this.texRun[run],
                 stale: !S.view || text === undefined || S.view.state.doc.toString() !== text});
     }
   },

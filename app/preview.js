@@ -678,7 +678,7 @@ function srcPg(pg) {
     for (const fi in pg.srcFiles) {
       const nm = pg.srcFiles[fi];
       if ((nm === want || nm === want + '.tex' || nm + '.tex' === want) && m && m[fi] !== undefined) {
-        sp = {fi: +fi, base: m[fi], tb: u8Table(st.text), sh: textShift(st.text, text), n: text.length};
+        sp = {fi: +fi, base: m[fi], tb: u8Table(st.tex && st.tex.length === st.text.length ? st.tex : st.text), sh: textShift(st.text, text), n: text.length};
         break;
       }
     }
@@ -1037,6 +1037,10 @@ function rezoom() {
 function drawMarks(p, pg) {
   const el = pgEl(p); if (!el) return;
   pg = pg || pageNow(PV.hashes[p]);
+  // (a file with conflict markers: each side's words tinted, a card at each conflict -- conflicts.js;
+  // what is in a conflict is not underlined as changed)
+  const cs = typeof cfNow === 'function' ? cfNow() : [];
+  if (pg && (cs.length || el.querySelector('.cfl'))) cfDrawPage(p, pg, el, pageWords(pg), alignPage(pg), el.clientWidth / pg.w);
   const chg = PV.chg && PV.chg.for === PV.tokText ? PV.chg.map : (scheduleChanges(), null);
   let box = el.querySelector('.marks');
   if (!pg || !chg || !chg.size) { if (box && box.firstChild) box.textContent = ''; return; }
@@ -1045,6 +1049,7 @@ function drawMarks(p, pg) {
   for (let k = 0; k < ws.length; k++) {
     const w = ws[k];
     if (al[k] < 0 || !chg.has(al[k])) { prev = null; continue; }
+    if (cs.length) { const o = PV.toks[al[k]] && PV.toks[al[k]].s; if (cs.some((c) => o >= c.a && o < c.b)) { prev = null; continue; } }
     const size = (w.y1 - w.v) / 0.25, y = Math.max(w.v, w.lv) + size * 0.13, th = Math.max(size * 0.065 * s, 1.6);
     const x0 = prev && prev.line === w.line && w.x0 - prev.x1 < size * 0.7 ? prev.x1 : w.x0;
     html += `<i style="left:${(x0 * s).toFixed(1)}px;top:${(y * s).toFixed(1)}px;width:${((w.x1 - x0) * s).toFixed(1)}px;height:${th.toFixed(1)}px"></i>`;
@@ -1112,7 +1117,9 @@ async function pvOnView(v) {
     if (PV.hashes[p] !== hs[p - 1]) { PV.hashes[p] = hs[p - 1]; changed.push(p); }
     if (v.srcb) (PV.srcb = PV.srcb || [])[p] = v.srcb[p - 1];   // (the pages' source bases: texlayout.js srcAt)
     // (and the open file's text that run read, which the positions are in: srcPg)
-    (PV.srct = PV.srct || [])[p] = v.srcb && v.srcPath && v.text !== undefined ? {text: v.text, path: v.srcPath, b: v.srcb[p - 1]} : null;
+    // (tex: the text TeX read, when it was not the editor's -- conflict markers commented out, the
+    // same length in UTF-16, not always in bytes: its own byte offsets)
+    (PV.srct = PV.srct || [])[p] = v.srcb && v.srcPath && v.text !== undefined ? {text: v.text, tex: v.tex, path: v.srcPath, b: v.srcb[p - 1]} : null;
   }
   if (!v.stale) {
     for (const p in PV.pred) if (PV.hashes[p] !== PV.pred[p]) delete DL[PV.pred[p]];
@@ -2542,6 +2549,29 @@ function formulaBox(p, sp, st) {
       if (t.o < a || t.o > b || Math.abs(t.v - st.v) > 120 * SP_PER_BP) continue;
       if (!n++) { x0 = x1 = t.x; y0 = t.y0; y1 = t.y1; }
       x0 = Math.min(x0, t.x); x1 = Math.max(x1, t.x); y0 = Math.min(y0, t.y0); y1 = Math.max(y1, t.y1);
+    }
+    // (and the ink of every glyph and rule TeX says comes from the formula: the stops are where a
+    // caret goes -- a fraction's numerator, a superscript, a radical or a fraction bar reach past them)
+    // (only what its LaTeX makes: an equation's number comes from its \end{equation})
+    const sp = srcPg(pg2), near = (v) => Math.abs(v - st.v) <= 120 * SP_PER_BP, ia = f.s, ib = f.s + f.len;
+    if (sp) {
+      const add = (gx0, gx1, gy0, gy1) => {
+        if (!n++) { x0 = gx0; x1 = gx1; y0 = gy0; y1 = gy1; }
+        x0 = Math.min(x0, gx0); x1 = Math.max(x1, gx1); y0 = Math.min(y0, gy0); y1 = Math.max(y1, gy1);
+      };
+      for (const w of pageWords(pg2)) {
+        if (!w.ops || !near(w.v)) continue;
+        const nx = w.nx && w.nx.length === w.ops.length + 1 ? w.nx : null;
+        for (let i = 0; i < w.ops.length; i++) {
+          const o = srcOff(sp, w.ops[i]);
+          if (o >= ia && o < ib) add(nx ? nx[i] : w.x0, nx ? nx[i + 1] : w.x1, w.y0, w.y1);
+        }
+      }
+      for (const op of pg2.ops) {
+        if (op.t !== 'r' || !near(op.v)) continue;
+        const o = srcOff(sp, op);
+        if (o >= ia && o < ib) add(op.h, op.h + op.w, op.v - op.ht, op.v);
+      }
     }
     if (!n && !first) return;
     Object.assign(hl.style, {left: (x0 * k - 3) + 'px', top: (y0 * k - 3) + 'px', width: ((x1 - x0) * k + 6) + 'px', height: ((y1 - y0) * k + 6) + 'px'});

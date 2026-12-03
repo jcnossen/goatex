@@ -2489,6 +2489,112 @@ function texParaLines(pg, X, near) {
     }
   }
   const set = texLineSet(pg, tl.slice(j), P.lines, x00, fdOf);
+  // (x00, the lines' origin, is the page's first character less TeX's: right while the line's left edge is
+  // rigid. A centred or right-aligned line (\centering, flushright: a \leftskip that stretches) starts where
+  // its width puts it -- its old start says nothing of the new one. So a line of TeX's with the page's line's
+  // characters, in its fonts, but not where the page has them (the origin is not this one): refused)
+  if (!nested) {
+    const pt = 65536, sl = tl.slice(j);
+    for (let i = 0; i < set.length; i++) {
+      const t = sl[i], o = P.lines[i] && P.lines[i].cs.filter(c => !c.m);
+      if (set[i].same || !o || o.length !== t.cs.length || !t.cs.length || !t.cs.every((c, k) => o[k].f === c.f && o[k].c === c.c)) continue;
+      if (t.cs.some((c, k) => Math.abs(o[k].h - (x00 + c.h)) > 0.05 * pt)) { LEARN.why = 'TeX lines: a line as the page\'s but elsewhere'; return null; }
+    }
+    // (a line but the one x00 is taken from starting with the page's line's first character, in its font, but
+    // not at x00 + TeX's start: the same. At it: it confirms x00 -- a centred line starts where it did only
+    // if its width did not change, and then x00 is right --, as a line of TeX's where the page has it does)
+    let confirmed = set.some(s => s.same);
+    for (let i = 1; i < Math.min(set.length, P.lines.length); i++) {
+      const t = sl[i], o = P.lines[i].cs.find(c => !c.m);
+      if (!t.cs.length || !o || o.f !== t.cs[0].f || o.c !== t.cs[0].c) continue;
+      if (Math.abs(o.h - (x00 + t.cs[0].h)) > 0.05 * pt) { LEARN.why = 'TeX lines: a line as the page\'s but elsewhere'; return null; }
+      confirmed = true;
+    }
+    // (nothing confirms x00: the page's lines but the paragraph's first starting at more than one place (its
+    // left edge not rigid); or, with fewer than two of them to tell, a centred line, or a lone line reaching
+    // the right edge from right of the margin (flush right) -- not a list item's: its labelled first line full,
+    // the rest hanging at one edge --: refused)
+    if (!confirmed) {
+      // (and TeX's lines but the first starting, by x00, where the page's lines do, letters or digits at
+      // both, 1.5 pt for their protrusion: else x00 is not right -- a first character protruding, an
+      // indent added or removed --)
+      const plain = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+      for (let i = 1; i < Math.min(set.length, P.lines.length); i++) {
+        const t = sl[i], o = P.lines[i].cs.find(c => !c.m);
+        if (t.cs.length && o && plain(t.cs[0].c) && plain(o.c) && Math.abs(o.h - (x00 + t.cs[0].h)) > 1.5 * pt) { LEARN.why = 'TeX lines: a line\'s start not known (its left edge may stretch)'; return null; }
+      }
+      const xs =P.lines.slice(j === 0 ? 1 : 0).map(l => l.cs.find(c => !c.m)).filter(Boolean).map(c => c.h);
+      const L1 = P.lines[0], lone = P.lines.length === 1 && L1.justified && !P.open && L1.x0 > P.L + (P.indent || 0) + pt;
+      if ((xs.length && Math.max(...xs) - Math.min(...xs) > pt) || (xs.length < 2 && !P.hang && (P.align === 'c' || P.lines.some(l => l.centered) || lone))) {
+        LEARN.why = 'TeX lines: a line\'s start not known (its left edge may stretch)'; return null;
+      }
+    }
+    // (its first line as tall and its last as deep as they were, by their ink: else what is next to it may
+    // move -- \lineskip between it and a display or a tall line --. A change is absorbed where the line next
+    // to it, of text, is a \baselineskip away (that one's depth or height and this one's within it, 0.5 pt of
+    // room); with nothing above in its column, a first line no taller than 0.8 of its size (\topskip))
+    const inkP = (L, k) => Math.max(0, ...L.cs.filter(c => !c.m).map(c => { const e = pg.fonts[c.f] && tfmHD(pg.fonts[c.f], c.c); return e ? (k ? e[1] + c.v - L.v : e[0] - (c.v - L.v)) : Infinity; }));
+    const inkT = (l, k) => Math.max(0, ...l.cs.map(c => { const e = tfmHD(fdOf(c.f), c.c); return e ? (k ? e[1] + c.dv : e[0] - c.dv) : Infinity; }));
+    // (a size with no baseline distance found on the page -- a heading --: 1.15 of it, less than LaTeX's)
+    const geo = geometry(pg, lines), bsOf = (L) => (geo && geo.bsBy && geo.bsBy[L.size]) || 1.15 * L.size;
+    const xl = Math.min(P.col ? P.col.L : P.L, ...P.lines.map(l => l.x0)), xr = Math.max(P.col ? P.col.R : P.R, ...P.lines.map(l => l.x1));   // (its column)
+    const mathy = (L) => L.cs.filter(c => pg.fonts[c.f] && isMathFont(pg.fonts[c.f])).length > 0.5 * L.cs.length;
+    const nextTo = (ref, dir) => { let b = null; for (const L of lines) if (L !== ref && dir * (L.v - ref.v) > 0.1 * pt && L.x1 > xl && L.x0 < xr && (!b || dir * (L.v - b.v) < 0)) b = L; return b; };
+    // (the line next to it the next box in TeX's list only if it is a line of text like it: nothing of the
+    // page between them (a picture, a rule -- a table's, the footnotes' --), its size, starting at the margin
+    // or the indent, not centred, not math, a baseline (and a little glue) away -- a table's row or a box's
+    // first line is no line of TeX's list: the box's height or depth is not that line's)
+    const ind = (P.col && P.col.indent) || P.indent || 0, offM = (L) => Math.abs(L.x0 - xl) >= pt && Math.abs(L.x0 - xl - ind) >= pt;
+    const textNb = (ref, N) => {
+      const a = Math.min(ref.v, N.v), b = Math.max(ref.v, N.v), d = b - a, bs = bsOf(ref);
+      if (pg.ops.some(op => (op.t === 'i' && op.v > a - ref.size && op.v - op.ht < b + ref.size) ||
+          (op.t === 'r' && (op.m || (op.v > a && op.v - op.ht < b && op.h < xr && op.h + op.w > xl))))) return false;
+      if (!(!mathy(N) && !N.centered && Math.abs(N.size - ref.size) < 0.05 * ref.size && d >= bs - 0.1 * pt && d <= bs + 0.2 * ref.size && !offM(N))) return false;
+      // (and a paragraph's: full, or the one past it full, a baseline on -- a table's rows, set by struts and
+      // \lineskip as like as not, are not full)
+      if (N.justified) return true;
+      const M = nextTo(N, N.v > ref.v ? 1 : -1);
+      return !!M && M.justified && !offM(M) && Math.abs(Math.abs(M.v - N.v) - bs) < 0.1 * pt && Math.abs(M.size - ref.size) < 0.05 * ref.size;
+    };
+    // (TeX's line's or the page's with a rule in it (\fbox, \underline, a strut's): its ink is not its height)
+    const ruled = (L) => pg.ops.some(op => op.t === 'r' && !op.m && op.v > L.v - 1.2 * L.size && op.v - op.ht < L.v + 0.6 * L.size && op.h < xr && op.h + op.w > xl);
+    const La = P.lines[0], Lz = P.lines[P.lines.length - 1];
+    if (j === 0 && sl.length && sl[0].cs.length) {
+      const hO = inkP(La, 0), hN = inkT(sl[0], 0);
+      // (TeX's line taller than its ink: a strut, a phantom -- no ink, no rule)
+      if (!(Math.abs(hO - hN) <= 0.05 * pt) || sl[0].rs.length || ruled(La) || sl[0].ht > hN + 0.05 * pt) {
+        const Lp = nextTo(La, -1), h = Math.max(hO, hN, sl[0].ht || 0);
+        // (no line above: nothing of the page above it either -- under a rule or a picture no \topskip)
+        const bare = () => !pg.ops.some(op => op.v < La.v && (op.t === 'i' || (op.t === 'r' && (op.m || (op.h < xr && op.h + op.w > xl)))));
+        if (!(Lp ? textNb(La, Lp) && inkP(Lp, 1) + h <= bsOf(La) - 0.5 * pt : h <= 0.8 * La.size && bare())) { LEARN.why = 'TeX lines: the first line\'s height changes'; return null; }
+      }
+    }
+    if (!P.open && sl.length && sl[sl.length - 1].cs.length) {
+      const tz = sl[sl.length - 1], dO = inkP(Lz, 1), dN = inkT(tz, 1);
+      if (!(Math.abs(dO - dN) <= 0.05 * pt) || tz.rs.length || ruled(Lz) || tz.dp > dN + 0.05 * pt) {
+        const Ln = nextTo(Lz, 1);
+        if (Ln && !(textNb(Lz, Ln) && Math.max(dO, dN, tz.dp || 0) + inkP(Ln, 0) <= bsOf(Ln) - 0.5 * pt)) { LEARN.why = 'TeX lines: the last line\'s depth changes'; return null; }
+      }
+      // (a display after it -- a line below not at the margin or the indent (a formula, a numbered one reaching
+      // the right margin, one of text alone), within 4 baselines --: TeX takes the short
+      // skips above it if it starts right of the last line's end and 2 em (\predisplaysize). The last line's
+      // end moved: the same choice for the old end and the new -- the display's left edge, its leftmost
+      // character, on the same side of both, 2 pt away --, else refused)
+      const Ln = nextTo(Lz, 1), t = sl[sl.length - 1], c = t.cs[t.cs.length - 1];
+      const endO = Lz.x1, endN = x00 + c.h + cwidth(fdOf(c.f), c.c);
+      if (Ln && offM(Ln) && Ln.v - Lz.v < 4 * bsOf(Lz) && Math.abs(endO - endN) > 0.05 * pt) {
+        // (the display's own rows: from that line down, not at the margin or the indent, 2.5 sizes apart at
+        // most (\\[1ex]) -- not the text after it ("where $x$ is"), at the margin: its left edge would pass
+        // any end)
+        const rows = [Ln];
+        for (const L of lines.filter(L => L.v > Ln.v + 0.1 * pt && L.x1 > xl && L.x0 < xr).sort((a, b) => a.v - b.v)) {
+          const q = rows[rows.length - 1]; if (L.v - q.v > 2.5 * q.size || !offM(L)) break; rows.push(L);
+        }
+        const left = Math.min(...rows.map(L => L.x0)), pO = endO + 2 * Lz.size, pN = endN + 2 * Lz.size;
+        if (!(Math.abs(left - pO) >= 2 * pt && Math.abs(left - pN) >= 2 * pt && (left > pO) === (left > pN))) { LEARN.why = 'TeX lines: the skip above the display after it may change'; return null; }
+      }
+    }
+  }
   // the paragraph as the page shows it already (TeX's lines of a paragraph the edit did not change):
   // nothing to do
   if (j === 0 && set.length === P.lines.length && set.every(sl => sl.same) && tl.every(l => !l.rs.length)) { LEARN.why = 'TeX lines: unchanged'; return null; }
@@ -2892,6 +2998,13 @@ function texDisplayPage(pg, X, near) {
   const split = X.cellBox && best && tl.length === 1 && rowStart(best.x00) >= 2;
   const farC = (b) => (e) => Math.abs(e.top - b.top) > 0.1 * pt || Math.abs(e.x00 - b.x00) > 0.25 * tl[0].w;
   if (best && (X.hbox || X.colLine) && !held && !best.wide && rivals(atX(best), [...votes.values()].map(atX), split ? farC(best) : farV(best))) { LEARN.why = 'TeX lines: like text elsewhere on the page'; return null; }
+  // (a cell's line the edit split, its characters after the edit the more: their place taken. A left-aligned
+  // cell starts where those before it are -- unless right-aligned --: with votes on the same baseline at
+  // another place within the line's width, the place taken is known only where other rows' cells begin)
+  // (nor any place: an edit in a cell's first characters leaves too few where they were to vote, one at
+  // the end of a centred or right-aligned cell moves them all -- one place, by the edit's width or half of
+  // it. So only where other rows' cells begin)
+  if (best && X.cellBox && !held && rowStart(best.x00) < 2) { LEARN.why = 'TeX lines: a cell\'s line split by the edit'; return null; }
   if (!best && X.hbox && !colRow) { LEARN.why = 'TeX lines: box contents move'; return null; }
   if (!best) {
     // (a centered display without an equation number: all its characters moved sideways with its new

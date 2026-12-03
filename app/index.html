@@ -161,6 +161,7 @@
   .gop { border:1px solid var(--accent); border-radius:8px; padding:8px 10px; margin-bottom:10px; font-size:12.5px; background:var(--sel); }
   .gop .btns { margin:6px 0 0; align-items:center; }
   .gitmsg .askc + a, .gop .askc + a { margin-left:4px; }
+  .gop .cfl a { cursor:pointer; text-decoration:underline; margin-right:6px; }
   .ws.nogit .git { display:none; }
   /* a project kept in this browser (localproj.js): its name renames on click; the file list takes drops */
   /* a phone (narrow screen): the page the screen's width; the file list (and the commits) a drawer
@@ -880,6 +881,35 @@ async function pollViews() {
   } finally { S.polling = false; }
 }
 
+// Ctrl+S (Cmd+S): there is nothing to save by hand -- each edit is saved by itself within a second
+// (to the server, a copy kept in this browser until it is; a project kept in the browser: to its
+// storage there) --: what is pending saved now, and a mark that it is, not the browser's Save page.
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 's') return;
+  e.preventDefault();
+  if (!S.repo || !S.view) return;
+  (async () => {
+    if (S.saveT) { clearTimeout(S.saveT); S.saveT = null; if (S.file) await saveFile(); }
+    if (LT.unsaved) { clearTimeout(LT.saveT); LT.save(); }
+    for (let i = 0; i < 40 && (LT.saving || LT.unsaved || S.sending || S.pending); i++) await new Promise((r) => setTimeout(r, 100));
+    const ok = !LT.unsaved && !LT.saving;
+    savedMark(ok ? (LP.is(S.repo) ? 'Saved in this browser' : 'Saved') : 'Not saved yet: kept in this browser, saved when the server is reached', ok);
+  })();
+}, true);
+function savedMark(text, ok) {
+  let m = $('#savedmark');
+  if (!m) {
+    m = document.createElement('div'); m.id = 'savedmark';
+    m.style.cssText = 'position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:50;padding:7px 14px;border-radius:8px;'
+      + 'font:13px system-ui,sans-serif;color:#fff;box-shadow:0 2px 10px rgba(0,0,0,.2);transition:opacity .3s;pointer-events:none';
+    document.body.appendChild(m);
+  }
+  m.textContent = (ok ? '✓ ' : '') + text;
+  m.style.background = ok ? 'rgba(30,30,34,.88)' : 'rgba(170,60,30,.92)';
+  m.style.opacity = '1';
+  clearTimeout(savedMark.t); savedMark.t = setTimeout(() => { m.style.opacity = '0'; }, ok ? 1200 : 3500);
+}
+
 // ---------- git panel ----------
 function drawGit(g) {
   if (!$('#glog')) return;
@@ -895,6 +925,7 @@ function drawGit(g) {
   $('#gpush').textContent = g.ahead ? `Push ↑${g.ahead}` : 'Push';
   $('#gpull').textContent = g.behind ? `Pull ↓${g.behind}` : 'Pull';
   $('#gcommit').disabled = !g.changes.length;
+  $('#gcommit').textContent = g.op === 'merge' ? 'Finish merge' : 'Commit';
   $('#glog').innerHTML = g.commits.length ? g.commits.map(c => `<div class="commit" data-h="${esc(c.full || c.hash)}" title="Show on the pages what changed since this commit">
       <div class="s">${c.pushed ? '' : '<span class="dot" title="not pushed yet"></span>'}${esc(c.subject)}</div>
       <div class="m">${esc(c.hash)} · ${esc(c.author)} · ${ago(c.time)}</div></div>`).join('')
@@ -911,7 +942,8 @@ async function gitRefresh(fetchRemote) {
 }
 function gitNote(html) { if ($('#gnote')) $('#gnote').innerHTML = html; }
 async function gitCommit() {
-  const msg = $('#gmsg').value.trim();
+  const host = (S.info && S.info.host) || 'GitHub';
+  const msg = $('#gmsg').value.trim() || (S.gitOp === 'merge' ? `Merge the changes from ${host}` : '');
   if (!msg) { gitNote('<span class="err">Write a commit message first.</span>'); $('#gmsg').focus(); return; }
   const repo = S.repo;
   gitNote('Committing…');
@@ -952,9 +984,13 @@ async function gitPull() {
     await gitFlush();   // (the pull keeps what was typed: the server's autostash)
     const r = await api('/api/git/pull', {repo});
     if (S.repo !== repo) return;
-    if (!r.ok) { gitFail((r.d && r.d.error) || 'pull failed', 'Pulling from ' + host + ' failed'); return; }
+    if (!r.ok) {
+      gitFail((r.d && r.d.error) || 'pull failed', 'Pulling from ' + host + ' failed');
+      if (r.d && r.d.commit_first) $('#gmsg').focus();
+      return;
+    }
     drawGit(r.d);
-    if (r.d.note) { gitNote(esc(r.d.note)); return; }
+    if (r.d.note && !r.d.reloaded) { gitNote(esc(r.d.note)); return; }
     if (!r.d.reloaded) { gitNote(`<span class="ok">Already up to date with ${host}.</span>`); return; }
     // the server closed the document (its files changed): from now on nothing is sent to it -- what
     // is typed meanwhile is saved against the version it was typed on, so a change the pull made
@@ -964,7 +1000,7 @@ async function gitPull() {
     gitNote(`Pulled ${what} from ${host}: updating…`);
     await refreshProject(doc);
     pvLoadHead();
-    if (S.repo === repo) gitNote(`<span class="ok">Pulled ${what} from ${host}.</span>`);
+    if (S.repo === repo) gitNote(r.d.conflicts && r.d.conflicts.length ? esc(r.d.note || 'Conflicts') : `<span class="ok">Pulled ${what} from ${host}.</span>`);
   });
 }
 
@@ -1018,16 +1054,29 @@ async function gitFlush() {
 // Ask Claude, Abort
 function drawOp(g) {
   const el = $('#gop'); if (!el) return;
-  if (!g.op) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  S.gitLast = g; S.gitOp = g.op || null;
+  if (typeof CF !== 'undefined' && CF.rebase !== (g.op === 'rebase')) { CF.rebase = g.op === 'rebase'; CF.memo = {text: null, list: []}; }
   const cf = g.changes.filter((c) => /U|AA|DD/.test(c.code)).map((c) => c.path);
-  const what = g.op === 'merge' ? (g.merging ? esc(g.merging.replace(/^Merge /, 'Merging ')) : 'A merge') : 'A rebase';
+  if (!g.op && !cf.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const what = g.op === 'merge' ? (g.merging ? esc(g.merging.replace(/^Merge /, 'Merging ')) : 'A merge') : g.op === 'rebase' ? 'A rebase' : 'A pull';
+  // (the open file's conflicts: a link to each on the page, conflicts.js)
+  const here = typeof cfNow === 'function' ? cfNow() : [];
+  const open = S.file && cf.includes(S.file);
+  const fin = g.op === 'merge' ? 'Finish merge' : g.op === 'rebase' ? 'commit (that goes on with the rebase)' : 'commit';
+  let body;
+  if (here.length) body = `: ${here.length} conflict${here.length === 1 ? '' : 's'} in ${esc(S.file)}. At each, on the page, keep yours (blue), the other (orange), both, or edit.
+      <div class="cfl">${here.map((c, i) => `<a data-i="${i}">Conflict ${i + 1}</a>`).join('')}</div>${cf.length > (open ? 1 : 0) ? `<div>Also in: ${cf.filter((f) => f !== S.file).slice(0, 4).map(esc).join(', ')}</div>` : ''}`;
+  else if (cf.length && !(open && cf.length === 1)) body = `: conflicts in ${cf.slice(0, 4).map(esc).join(', ')}${cf.length > 4 ? ', …' : ''}. Open each to choose what to keep, then ${fin}.`;
+  else body = cf.length ? `: all conflicts resolved. ${g.op === 'merge' ? 'Finish merge' : 'Commit'} to conclude it.` : g.op === 'rebase' ? ': commit to go on with it, or abort it.' : ': Finish merge to conclude it.';
   el.style.display = '';
-  el.innerHTML = `<b>${what}</b> is in progress${cf.length ? `: ${cf.length} file${cf.length === 1 ? '' : 's'} with conflicts (${cf.slice(0, 4).map(esc).join(', ')}${cf.length > 4 ? ', …' : ''}). Choose what to keep between the <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> and <code>&gt;&gt;&gt;&gt;&gt;&gt;&gt;</code> lines, then commit${g.op === 'rebase' ? ' (that goes on with the rebase)' : ''}.` : g.op === 'rebase' ? ': commit to go on with it, or abort it.' : ': commit to finish it.'}
-    <div class="btns">${askClaudeLink(`${g.op === 'merge' ? (g.merging || 'A merge') : 'A rebase'} is in progress${cf.length ? ' with conflicts in ' + cf.join(', ') : ''}. Help me resolve it`)}
-    <button class="btn small" id="gabort" title="Back to before the ${g.op}">Abort ${g.op}</button></div>`;
-  $('#gabort').onclick = gitAbort;
-  if (S.gitBusy) $('#gabort').disabled = true;   // (an abort under way: not a second one from a redraw)
+  el.innerHTML = `<b>${what}</b> is in progress${body}
+    <div class="btns">${askClaudeLink(`${g.op === 'merge' ? (g.merging || 'A merge') : g.op === 'rebase' ? 'A rebase' : 'A pull'} left conflicts${cf.length ? ' in ' + cf.join(', ') : ''}. Help me resolve them`)}
+    ${g.op ? `<button class="btn small" id="gabort" title="Back to before the ${g.op}">Abort ${g.op}</button>` : ''}</div>`;
+  for (const a of el.querySelectorAll('.cfl a')) a.onclick = () => cfShow(+a.dataset.i);
+  if ($('#gabort')) { $('#gabort').onclick = gitAbort; if (S.gitBusy) $('#gabort').disabled = true; }   // (an abort under way: not a second one from a redraw)
 }
+// (the open file's conflicts changed -- one chosen, a marker typed --: the panel again)
+function drawOpConflicts() { if (S.gitLast) drawOp(S.gitLast); }
 async function gitAbort() {
   if (!confirm('Abort it? The files go back to how they were before it.')) return;
   const repo = S.repo;
@@ -1110,6 +1159,7 @@ window.addEventListener('load', start);
 <script src="/static/merge.js"></script>
 <script src="/static/localproj.js"></script>
 <script src="/static/localtex.js"></script>
+<script src="/static/conflicts.js"></script>
 <script src="/static/agentview.js"></script>
 </body>
 </html>

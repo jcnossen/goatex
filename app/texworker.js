@@ -47,6 +47,31 @@ const post = (m) => self.postMessage(m);
 const status = (text) => post({type: 'status', text});
 const te = new TextEncoder(), td = new TextDecoder('latin1');
 
+// A .tex file of the document with git's conflict markers (a pull that clashed), other than the one
+// open in the editor (localtex.js masks that one, conflicts.js): the marker lines, and a diff3 base's
+// lines, made comments -- a % for each line's first byte, so the bytes are as many and every position
+// stays the file's. Both sides are typeset, as on the open file's page.
+function cfMaskBytes(path, d) {
+  if (!/\.(tex|ltx)$/i.test(path) || !d || d.length < 7) return d;
+  const n = d.length, run = (ls, le, c) => {
+    if (le - ls < 7) return false;
+    for (let k = 0; k < 7; k++) if (d[ls + k] !== c) return false;
+    return ls + 7 === le || d[ls + 7] === 32 || d[ls + 7] === 13;
+  };
+  let out = null, st = 0;   // (0: outside, 1: the first side, 2: the base, 3: the second side)
+  for (let ls = 0; ls < n;) {
+    let le = d.indexOf(10, ls); if (le < 0) le = n;
+    let mask = st === 2;
+    if (run(ls, le, 60)) { st = 1; mask = true; }
+    else if (st === 1 && run(ls, le, 124)) { st = 2; mask = true; }
+    else if ((st === 1 || st === 2) && run(ls, le, 61) && (le - ls === 7 || (le - ls === 8 && d[ls + 7] === 13))) { st = 3; mask = true; }
+    else if (st === 3 && run(ls, le, 62)) { st = 0; mask = true; }
+    if (mask) { if (!out) out = d.slice(); out[ls] = 37; }
+    ls = le + 1;
+  }
+  return out || d;
+}
+
 let M = null;                  // the module
 let man = null;                // the manifest
 let docDir = '', job = '', mainPath = '';
@@ -372,6 +397,7 @@ async function open(repo) {
   const tLoad = performance.now() - t0;
   T.tree = Math.round(performance.now() - tq); T.doc = 0; tq = performance.now();
   status('starting TeX…');
+  for (const x of doc) x[1] = cfMaskBytes(x[0], x[1]);
   for (const [p, data] of doc) files[p] = data;
   // the file open in the editor: as it is there (newer than the server's copy when not saved yet)
   if (curFile && curFile.path) {
@@ -1001,6 +1027,7 @@ function find(type, name) {
     } else {
       data = get('/api/doc/raw?' + q(Object.assign({p: j.p, h: j.h}, /\.pdf$/i.test(j.p) ? {stub: '1'} : {})), true);
       if (!data) return null;
+      data = cfMaskBytes(j.p, data);
       path = norm(docDir + '/' + j.p);
       files[path] = data; written.set(path, data);
       if (run) run.files[path] = data;
