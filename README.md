@@ -18,24 +18,44 @@ through the document: an edit goes on from the checkpoint before it, typesets th
 changed and stops once the pages after it come out as before. So the time to see an edit no longer
 grows with the length of the paper.
 
-Five arXiv papers (November 2026), a keystroke in the middle of the text against one stock
-`pdflatex` run of the same source:
+Five arXiv papers (November 2026):
 
-| Paper | Pages | Stock pdflatex, one run | GOATeX: the paragraph's new lines | GOATeX: the new page | Faster |
-|---|---:|---:|---:|---:|---:|
-| 2611.12627 | 23 | 11.8 s | 4 ms | 20 ms | ~590× |
-| 2611.02182 | 15 | 3.1 s | 9 ms | 52 ms | ~60× |
-| 2611.16453 | 28 | 1.9 s | 4 ms | 25 ms | ~78× |
-| 2611.01604 | 31 | 1.3 s | 6 ms | 17 ms | ~77× |
-| 2611.13398 | 14 | 1.1 s | 5 ms | 18 ms | ~62× |
+| Paper | Pages | Whole PDF: stock pdflatex | Whole PDF: GOATeX | Faster | In the browser: all pages | In the browser: whole PDF | In the browser: an edit |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 2611.12627 | 23 | 11.9 s | 11.5 s | 1.03× | 1.6 s | 15.9 s | 4 ms |
+| 2611.02182 | 15 | 3.2 s | 2.4 s | 1.32× | 3.8 s | 3.2 s | 9 ms |
+| 2611.16453 | 28 | 1.6 s | 1.5 s | 1.09× | 2.0 s | 1.9 s | 4 ms |
+| 2611.01604 | 31 | 1.07 s | 0.88 s | 1.22× | 1.5 s | 1.5 s | 6 ms |
+| 2611.13398 | 14 | 0.95 s | 0.84 s | 1.13× | 1.3 s | 1.4 s | 5 ms |
 
-(medians of 32 edits; GOATeX's engine as WebAssembly in Node 22, pdflatex natively from TeX Live
-2026, the same machine. "Faster" compares the new page with the full run.) Jumping to any page and
-typesetting from there takes 18–111 ms.
+- **Whole PDF** is one full run over the document, natively: stock pdfTeX from TeX Live 2026, and
+  GOATeX's pdfTeX built from the same source with its changes (faster macro expansion). Both write
+  the same PDF, apart from its `/ID`, which pdfTeX derives in part from the output file's path.
+  **Faster** compares these two.
+- **In the browser** is GOATeX's engine as WebAssembly (measured in Node 22). *All pages* is what
+  the editor does when it opens a document: the whole document typeset once, onto the screen. *Whole
+  PDF* is the Download PDF button.
 
-The engine is also faster on a whole document: built natively, GOATeX's pdfTeX typesets these
-papers from scratch 1.0–1.4× faster than stock pdfTeX (macro expansion), and its PDF is
-byte-for-byte the same as stock pdfTeX's.
+These are second runs (the `.aux` file there), median of 3, on one machine. *An edit* comes from an
+earlier measurement on the same machine, with an earlier build: a keystroke in the middle of the
+text, and the time until the paragraph's new lines are typeset (median of 32 edits). The whole page
+with the edit follows in 17–52 ms, and jumping to any page and typesetting from there takes 18–111 ms.
+
+So GOATeX is not much faster than pdflatex at typesetting a whole document, and in the browser,
+where WebAssembly is slower than native code, it takes about as long as a pdflatex run. The
+difference is what happens after that. pdflatex runs over the whole document again for every
+change. GOATeX starts from the checkpoint just before the change and stops as soon as the pages
+after it come out as before, so an edit shows in milliseconds, however long the paper is.
+
+**Pages on screen versus a PDF.** The editor's TeX writes no PDF. Each page comes out as a display
+list (the glyphs, rules and figure boxes TeX placed, with their positions), which the page draws on
+a canvas from the fonts' outlines. That is not less work than a PDF: the editor's engine also
+records which place in the source every glyph came from (for the caret and for clicking on the
+page), so for most of these papers its pages on screen take as long as their PDF, or a little
+longer. A PDF has a cost of its own in its figures: pdfTeX copies JPEG and PDF figures into it as
+they are, but has to decode and compress again some PNGs. 2611.12627 has such PNGs, and they are
+almost all of its PDF run: 15.9 s for its PDF, 1.6 s for its pages on screen. So the editor makes
+the PDF only when you ask for it, with the same engine built with PDF output, in the background.
 
 ## Run it
 

@@ -170,7 +170,7 @@ function tokensEdit(old, from, to, ins, preText) {
     const map = new Map();
     for (const [i, h] of PV.chg.map) if (i < a) map.set(i, h); else if (i >= b) map.set(i + dt, h);
     for (let i = a; i < a + mid.length; i++) if (mid[i - a].s <= from + ins.length && mid[i - a].e >= from) map.set(i, -1);
-    PV.chg = {for: text, hv: PV.chg.hv, map, rough: true};
+    PV.chg = {for: text, hv: PV.chg.hv, map, hs: PV.chg.hs, later: PV.chg.later, rough: true};   // (hs: the hunks its values index)
   } else PV.chg = null;
   if (PV.chg) PV.chg.stale = true;   // recomputed exactly when typing pauses
   scheduleChanges();
@@ -1039,18 +1039,32 @@ function drawMarks(p, pg) {
   pg = pg || pageNow(PV.hashes[p]);
   // (a file with conflict markers: each side's words tinted, a card at each conflict -- conflicts.js;
   // what is in a conflict is not underlined as changed)
+  // (the formula box: around the formula as this page now shows it -- each key's page, TeX's or predicted)
+  if (PV.fb && PV.fb.p === p && PV.fb.place) PV.fb.place(false);
   const cs = typeof cfNow === 'function' ? cfNow() : [];
   if (pg && (cs.length || el.querySelector('.cfl'))) cfDrawPage(p, pg, el, pageWords(pg), alignPage(pg), el.clientWidth / pg.w);
   const chg = PV.chg && PV.chg.for === PV.tokText ? PV.chg.map : (scheduleChanges(), null);
   let box = el.querySelector('.marks');
   if (!pg || !chg || !chg.size) { if (box && box.firstChild) box.textContent = ''; return; }
   const ws = pageWords(pg), al = alignPage(pg), s = el.clientWidth / pg.w;   // (CSS px per sp)
+  // (words deleted -- a hunk that adds none --: a red bar where they were, once, instead of the
+  // words on both sides underlined; what they were on hovering it)
+  const hs = PV.chg.hs || [], dels = new Set();
   let html = '', prev = null;
   for (let k = 0; k < ws.length; k++) {
     const w = ws[k];
     if (al[k] < 0 || !chg.has(al[k])) { prev = null; continue; }
     if (cs.length) { const o = PV.toks[al[k]] && PV.toks[al[k]].s; if (cs.some((c) => o >= c.a && o < c.b)) { prev = null; continue; } }
     const size = (w.y1 - w.v) / 0.25, y = Math.max(w.v, w.lv) + size * 0.13, th = Math.max(size * 0.065 * s, 1.6);
+    const D = hs[chg.get(al[k])], t = PV.toks[al[k]];
+    if (D && !D.add && D.old.trim() && t) {
+      if (!dels.has(D)) {
+        dels.add(D);
+        const x = t.e <= D.ns ? w.x1 + size * 0.06 : w.x0 - size * 0.06, bw = Math.max(size * 0.09 * s, 2);
+        html += `<b style="left:${(x * s - bw / 2).toFixed(1)}px;top:${((w.v - size * 0.78) * s).toFixed(1)}px;width:${bw.toFixed(1)}px;height:${(size * 1.0 * s).toFixed(1)}px"></b>`;
+      }
+      prev = null; continue;
+    }
     const x0 = prev && prev.line === w.line && w.x0 - prev.x1 < size * 0.7 ? prev.x1 : w.x0;
     html += `<i style="left:${(x0 * s).toFixed(1)}px;top:${(y * s).toFixed(1)}px;width:${((w.x1 - x0) * s).toFixed(1)}px;height:${th.toFixed(1)}px"></i>`;
     prev = w;
@@ -1062,7 +1076,7 @@ function drawMarks(p, pg) {
     box.style.cssText = 'position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none';
     if (!document.getElementById('marks-css')) {
       const st = document.createElement('style'); st.id = 'marks-css';
-      st.textContent = '.pg .marks i { position:absolute; background:#2f6feb; }';
+      st.textContent = '.pg .marks i { position:absolute; background:#2f6feb; } .pg .marks b { position:absolute; background:#d93025; border-radius:1px; }';
       document.head.appendChild(st);
     }
     el.insertBefore(box, el.querySelector('canvas').nextSibling);
@@ -1105,7 +1119,13 @@ async function pvOnView(v) {
   await Promise.all(hs.map((h, i) => (PV.hashes[i + 1] !== h && need(i) ? getPage(h) : null)));
   // is it a view of the text as it is now? (decided after the wait: typing may have gone on)
   if (v.text !== undefined && S.view) v.stale = docText() !== v.text;
-  const n = v.kind === 'done' ? hs.length : Math.max(PV.pages, hs.length);
+  // (a run that failed before the page of the formula being typed in its box came out -- a brace not
+  // closed yet: TeX read on to the end and stopped, the pages from there never shipped --: the pages
+  // shown after its last stay, as while a run is under way, until one gets that far. Else the page,
+  // and the box, would go at such a key. Only while the box is open: a document that always has an
+  // error, shorter after a deletion, loses its last pages as it should)
+  const broken = v.kind === 'done' && v.status && PV.fb && PV.fb.editing && PV.fb.p > hs.length;
+  const n = v.kind === 'done' && !broken ? hs.length : Math.max(PV.pages, hs.length);
   const prevN = PV.pages, rebuild = n !== prevN;
   const changed = [], prevPg = {};
   for (let p = 1; p <= hs.length; p++) prevPg[p] = pageNow(PV.hashes[p]);
@@ -1712,11 +1732,20 @@ async function arrowTarget(dir) {
 // relative to it (words inserted or replaced, and words next to a deletion), by a Myers diff
 // over words and punctuation.
 // (a diff -- S.base, a commit: what changed since that commit instead)
+// (a range of commits -- S.base the one before the oldest, rev^, S.baseTo the newest --: what those
+// commits changed that the text still has, PV.head.to the newest's text: the words changed since
+// S.base, but not since S.baseTo)
 async function pvLoadHead() {
   if (!S.repo || !S.file) return;
-  const file = S.file, base = S.base || null, repo = S.repo;
-  const r = await api('/api/git/head?' + new URLSearchParams({repo, path: file, rev: base || 'HEAD'}));
-  if (file !== S.file || repo !== S.repo || (S.base || null) !== base) return;
+  const file = S.file, base = S.base || null, to = base && S.baseTo || null, repo = S.repo;
+  const get = (rev) => api('/api/git/head?' + new URLSearchParams({repo, path: file, rev}));
+  const [r, rt] = await Promise.all([get(base || 'HEAD'), to ? get(to) : null]);
+  if (file !== S.file || repo !== S.repo || (S.base || null) !== base || ((base && S.baseTo) || null) !== to) return;
+  if (rt && !rt.ok) {   // (no marks rather than another comparison's)
+    if (PV.head) { PV.head = null; PV.chg = null; for (let p = 1; p <= PV.pages; p++) if (visible(p) && PV.drawn[p]) drawMarks(p); }
+    if (typeof showBase === 'function') showBase(null, (rt.d && rt.d.error) || 'that commit cannot be read');
+    return;
+  }
   if (!r.ok) {
     // (no marks rather than ones since another commit than the bar says)
     if (PV.head && (base || PV.head.commit)) { PV.head = null; PV.chg = null; for (let p = 1; p <= PV.pages; p++) if (visible(p) && PV.drawn[p]) drawMarks(p); }
@@ -1724,7 +1753,8 @@ async function pvLoadHead() {
     return;
   }
   PV.headV = (PV.headV || 0) + 1;
-  PV.head = {file, text: r.d.content, v: PV.headV, commit: base ? r.d.commit : null};
+  PV.head = {file, text: r.d.content, v: PV.headV, commit: base ? r.d.commit : null,
+             to: rt ? {file, text: rt.d.content, v: PV.headV, commit: rt.d.commit} : null};
   if (typeof showBase === 'function') showBase(PV.head.commit);
   PV.chg = null;
   for (let p = 1; p <= PV.pages; p++) if (visible(p) && PV.drawn[p]) drawMarks(p);
@@ -1771,13 +1801,14 @@ function myers(a, b, maxD) {
 // the changes since the last commit: [{ns, ne: range in the current text, os, oe: range in
 // the committed text, add: new words, del: removed words}], from the gaps between matched
 // words and punctuation (whitespace between them included, so a revert is exact)
-function hunks() {
-  if (!S.view || !PV.head || PV.head.file !== S.file || PV.head.text === null) return null;
+// (H: PV.head, or the text it is compared with -- PV.head.to, the newest commit of a range)
+function hunks(H = PV.head) {
+  if (!S.view || !H || H.file !== S.file || H.text === null) return null;
   srcTokens();
-  if (PV.hk && PV.hk.for === PV.tokText && PV.hk.hv === PV.head.v) return PV.hk.list;
-  const old = PV.head.text, cur = PV.tokText;
-  if (old === cur) { PV.hk = {for: cur, hv: PV.head.v, list: []}; return PV.hk.list; }
-  const A = PV.head.toks || (PV.head.toks = richTokens(old));
+  if (H.hk && H.hk.for === PV.tokText) return H.hk.list;
+  const old = H.text, cur = PV.tokText;
+  if (old === cur) { H.hk = {for: cur, list: []}; return H.hk.list; }
+  const A = H.toks || (H.toks = richTokens(old));
   // skip identical character prefix/suffix so only the changed middle of cur is regex-tokenized
   const minLen = Math.min(old.length, cur.length);
   let cp = 0;
@@ -1817,7 +1848,7 @@ function hunks() {
     for (let m = 0; m < mid.length; m++) emit(p0 + mid[m][0], b0 + mid[m][1]);
     emit(a1, b1);
   } else list = null;
-  PV.hk = {for: cur, hv: PV.head.v, list};
+  H.hk = {for: cur, list};
   return list;
 }
 
@@ -1853,22 +1884,30 @@ function changedToks() {
   if (!S.view || !PV.head || PV.head.file !== S.file) return null;
   const toks = srcTokens();
   if (PV.chg && PV.chg.for === PV.tokText && PV.chg.hv === PV.head.v && !PV.chg.stale) return PV.chg.map;
+  const map = tokHunks(toks, PV.head);
+  // (a range of commits: not the words changed after its newest -- added or replaced since: those
+  // are not the range's; a word beside a later deletion still is)
+  let later = null;
+  if (PV.head.to) { for (const i of tokHunks(toks, PV.head.to, true).keys()) map.delete(i); later = hunks(PV.head.to) || []; }
+  PV.chg = {for: PV.tokText, hv: PV.head.v, map, hs: hunks() || [], later};
+  return map;
+}
+// the words changed relative to H's text: srcTokens index -> hunks(H) index (-1: a new file, all)
+// (added: only words added or replacing others, not those beside a deletion)
+function tokHunks(toks, H, added) {
   const map = new Map();
-  if (PV.head.text === null) toks.forEach((t, i) => map.set(i, -1));   // a new file: all of it
-  else {
-    const hs = hunks() || [];
-    let j = 0;
-    toks.forEach((t, i) => {
-      while (j < hs.length && hs[j].ne < t.s) j++;
-      for (let h = j; h < hs.length && hs[h].ns <= t.e; h++) {
-        const H = hs[h];
-        const inside = H.add > 0 && t.e > H.ns && t.s < H.ne;
-        const beside = H.add === 0 && (t.e === H.ns || t.s === H.ne || (t.s < H.ne && t.e > H.ns));
-        if (inside || beside) { map.set(i, h); break; }
-      }
-    });
-  }
-  PV.chg = {for: PV.tokText, hv: PV.head.v, map};
+  if (H.text === null) { toks.forEach((t, i) => map.set(i, -1)); return map; }
+  const hs = hunks(H) || [];
+  let j = 0;
+  toks.forEach((t, i) => {
+    while (j < hs.length && hs[j].ne < t.s) j++;
+    for (let h = j; h < hs.length && hs[h].ns <= t.e; h++) {
+      const D = hs[h];
+      const inside = D.add > 0 && t.e > D.ns && t.s < D.ne;
+      const beside = !added && D.add === 0 && (t.e === D.ns || t.s === D.ne || (t.s < D.ne && t.e > D.ns));
+      if (inside || beside) { map.set(i, h); break; }
+    }
+  });
   return map;
 }
 
@@ -2214,9 +2253,12 @@ async function changeAt(e) {
   if (k < 0) return null;
   const i = alignPage(h.pg)[k], chg = changedToks();
   if (i < 0 || !chg || !chg.has(i)) return null;
-  const hs = hunks();
-  const hunk = hs && chg.get(i) >= 0 ? hs[chg.get(i)] : null;
-  return {hunk, p: h.p};
+  const hs = (PV.chg && PV.chg.hs) || hunks();
+  const hunk = hs && chg.get(i) >= 0 ? hs[chg.get(i)] || null : null;
+  // (a range of commits: the hunk is since the commit before it -- what was there then -- and may
+  // take in later edits too: then what it was is not what these commits replaced)
+  const mixed = !!(hunk && PV.chg && PV.chg.later && PV.chg.later.some((L) => L.ns < hunk.ne && L.ne > hunk.ns));
+  return {hunk, p: h.p, mixed, range: !!(PV.head && PV.head.to)};
 }
 
 function tip(html, e) {
@@ -2228,12 +2270,12 @@ function tip(html, e) {
 }
 
 function showOld(H) {
-  const since = PV.head && PV.head.commit ? 'since ' + esc(PV.head.commit.short) : 'since the last commit';
+  const since = PV.head && PV.head.to && PV.head.to.commit ? 'in these commits' : PV.head && PV.head.commit ? 'since ' + esc(PV.head.commit.short) : 'since the last commit';
   if (!H) return '<b>New</b> ' + since;
   const o = H.old.trim();
   if (!o) return H.add ? '<b>Added</b> ' + since : 'Changed spacing';
   const shown = o.length > 400 ? o.slice(0, 400) + '…' : o;
-  return `<b>${H.add ? 'Was' : 'Deleted here'}:</b> <span class="old">${esc(shown)}</span>`;
+  return `<b>${H.add ? 'Was' : 'Deleted here'}:</b> <span class="old del">${esc(shown)}</span>`;
 }
 
 async function hoverChange(e) {
@@ -2244,7 +2286,7 @@ async function hoverChange(e) {
   PV.tipT = setTimeout(async () => {
     const c = await changeAt(e);
     if (seq !== PV.tipSeq) return;
-    if (c) { tip(showOld(c.hunk) + '<div class="hint">Right-click to undo this change</div>', e); return; }
+    if (c) { tip(c.range ? (c.mixed ? '<b>Changed in these commits</b>, and since' : showOld(c.hunk)) : showOld(c.hunk) + '<div class="hint">Right-click to undo this change</div>', e); return; }
     // (else, after a moment more: the LaTeX of a title, a formula, a citation...)
     PV.tipT = setTimeout(async () => {
       const src = PV.fb && PV.fb.box.isConnected ? null : await latexAt(e);
@@ -2293,7 +2335,7 @@ async function contextMenu(e) {
   const [c, at] = await Promise.all([changeAt(e), offsetAt(e, false)]);
   if (seq !== PV.menuSeq) return;
   if (at && !e.keepSel && !(r0 && at.offset >= r0[0] && at.offset <= r0[1])) { PV.nearHint = at.near; setCaret(at.offset, at.p); }
-  const r = selRange(), H = c && c.hunk, on = !!(PV.caret && S.view);
+  const r = selRange(), H = c && !c.range && c.hunk, on = !!(PV.caret && S.view);   // (a range of commits: no undo -- it would put back the text from before the range, later edits too)
   const item = (a, label, ok, key) => `<div class="it${ok ? '' : ' off'}" role="menuitem" data-a="${a}"${ok ? ' tabindex="-1"' : ' aria-disabled="true"'}>` +
                                       `${label}${key ? `<span class="k">${MODK}${key}</span>` : ''}</div>`;
   const m = document.createElement('div');
@@ -2762,6 +2804,7 @@ function groupAround(text, o) {
 // Cut in part: an emphasis, a list, a formula keeps its command around the part (\textbf{..},
 // \begin{itemize}..\end{itemize}, $..$); a heading's or a title's part is its text. {text, a, b: the
 // source it stands for, whole: text is that source}
+const SECT_CMD = /^(?:part|chapter|(?:sub)*section|(?:sub)?paragraph)$/;
 const BLOCK_CMD = /^(?:part|chapter|(?:sub)*section|(?:sub)?paragraph|title|author|date|caption|thanks|footnote|footnotetext|address|affil|affiliation|email|institute|keywords)$/;
 const WRAP_ENV = /^(?:itemize|enumerate|description|equation|align|alignat|flalign|gather|multline|eqnarray|math|displaymath|quote|quotation|center|flushleft|flushright|verse)\*?$/;
 const LIST_ENV = /^(?:itemize|enumerate|description)$/;
@@ -2854,15 +2897,18 @@ function latexCopy(text, a, b) {
   if (mpre && !sameM && ms.e >= a && ms.b <= b) keep.push([ms.e, ms.b]);
   if (mpost && !sameM && me.a >= a && me.s <= b) keep.push([me.a, me.s]);
   let pre = '', post = '';
+  // (a heading is carried too: part of a section's title copied with what follows it pastes as a
+  // section of its own, not as half of one -- pasteFit puts it on lines of its own)
+  const carry = (c) => c && (!BLOCK_CMD.test(c.name) || SECT_CMD.test(c.name)) && c.name !== 'begin' && c.name !== 'end';
   for (const x of cl) {
     const q = openOf(text, x.i), c = q >= 0 ? cmdOf(text, q) : null;
-    if (c && !BLOCK_CMD.test(c.name) && c.name !== 'begin' && c.name !== 'end') pre = text.slice(c.cs, q + 1) + pre;
+    if (carry(c)) pre = text.slice(c.cs, q + 1) + pre;
     else drop.push([x.i, x.i + 1]);
     keep.push([x.i, x.i + 1]);
   }
   for (const x of op) {
     const c = cmdOf(text, x.i);
-    if (c && !BLOCK_CMD.test(c.name) && c.name !== 'begin' && c.name !== 'end') post += '}';
+    if (carry(c)) post += '}';
     else drop.push([c && c.cs >= a ? c.cs : x.i, x.i + 1]);
     keep.push([c && c.cs >= a ? c.cs : x.i, x.i + 1]);
   }

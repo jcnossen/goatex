@@ -111,6 +111,7 @@
   }
   #pvtip { position:fixed; z-index:50; max-width:420px; background:var(--card); color:var(--fg); border:1px solid var(--line);
            border-radius:8px; padding:7px 10px; font-size:13px; box-shadow:0 4px 14px rgba(0,0,0,.18); pointer-events:none; display:none; }
+  #pvtip .old.del { text-decoration: line-through; text-decoration-color:#d93025; }
   #pvtip .old, #pvmenu .old { font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; background:var(--hover); border-radius:4px; padding:0 3px; }
   #pvtip .hint { color:var(--muted); font-size:12px; margin-top:4px; }
   #pvnote { position:fixed; z-index:61; max-width:420px; background:var(--card); color:var(--fg); border:1px solid var(--line);
@@ -163,6 +164,8 @@
   .gitmsg .askc + a, .gop .askc + a { margin-left:4px; }
   .gop .cfl a { cursor:pointer; text-decoration:underline; margin-right:6px; }
   .ws.nogit .git { display:none; }
+  .ws.nomarks .pg .marks { display:none; }
+  .btn.tog.on { background:var(--sel); border-color:var(--accent); color:var(--accent); }
   /* a project kept in this browser (localproj.js): its name renames on click; the file list takes drops */
   /* a phone (narrow screen): the page the screen's width; the file list (and the commits) a drawer
      over it, behind the Files (Git) button; Split: the source above the pages */
@@ -257,7 +260,7 @@ async function start() {
 function params() { return Object.fromEntries(new URLSearchParams(location.hash.slice(1))); }
 function route() {
   const p = params();
-  S.base = p.repo && /^[0-9a-fA-F]{4,40}$/.test(p.base || '') ? p.base.toLowerCase() : null;
+  S.base = p.repo && (p.to ? /^[0-9a-fA-F]{4,40}\^?$/ : /^[0-9a-fA-F]{4,40}$/).test(p.base || '') ? p.base.toLowerCase() : null;   // (base^: a range's, with its to)
   S.baseTo = S.base && /^[0-9a-fA-F]{4,40}$/.test(p.to || '') ? p.to.toLowerCase() : null;
   if (p.repo) openRepo(p.repo, p.file);
   else if (location.hash === '#import') showImport();
@@ -275,11 +278,12 @@ function go(repo, file, keepBase) {
 // The pages mark what changed since S.base (a commit) instead of since the last commit: the
 // Git panel's commits (a click), or a link /diff/owner/repo/<commit>. The document stays the one
 // being edited. setBase(null): since the last commit again.
-function setBase(rev) {
-  S.base = rev ? rev.toLowerCase() : null; S.baseTo = null;
+function setBase(rev, to) {
+  S.base = rev ? rev.toLowerCase() : null; S.baseTo = S.base && to ? to.toLowerCase() : null;
+  if (!to) S.rangeFrom = S.base;   // (where a Shift-click's range starts)
   const q = new URLSearchParams(location.hash.slice(1));
   if (S.base) q.set('base', S.base); else q.delete('base');
-  q.delete('to');
+  if (S.baseTo) q.set('to', S.baseTo); else q.delete('to');
   history.replaceState(null, '', '/#' + q);
   if (!S.base) showBase(null);
   pvLoadHead();
@@ -291,19 +295,48 @@ function showBase(c, err) {
   if (!S.base) { el.style.display = 'none'; el.innerHTML = ''; return; }
   el.style.display = '';
   if (err) { el.innerHTML = `<span class="err">${esc(err)}</span> <button class="x" title="Back to the changes since the last commit">✕</button>`; }
+  else if (S.baseTo && typeof PV !== 'undefined' && PV.head && PV.head.to && PV.head.to.commit) {
+    // (a range of commits: what they changed, as far as the version being edited still has it)
+    const t = PV.head.to.commit, rows = baseRows(), oldest = rows.length ? rows[rows.length - 1].dataset.h : null;
+    const n = rows.length, sub = t.subject.length > 40 ? t.subject.slice(0, 40) + '…' : t.subject;
+    el.innerHTML = `Changes in ${n > 1 ? `${n} commits, ${esc(oldest.slice(0, 7))} … ` : !n ? `the commits after ${esc(S.base.replace(/\^$/, '').slice(0, 7))} up to ` : 'commit '}${esc(t.short)} <span class="muted">“${esc(sub)}”</span>
+      <span class="muted" title="The pages are the version being edited: what these commits changed that it still has">· <span style="color:#2f6feb">added</span>, <span style="color:#d93025">deleted</span></span>
+      <button class="x" title="Back to the changes since the last commit">✕</button>`;
+  }
   else if (c) {
     const link = `/diff/${S.repo}/${c.short}${S.file ? '/' + S.file.split('/').map(encodeURIComponent).join('/') : ''}`;
-    const later = S.baseTo ? ` · <span class="muted" title="The pages are always the version being edited">to the current version, not ${esc(S.baseTo)}</span>` : '';
+    const later = '';
     el.innerHTML = `Changes since <a href="${esc(link)}" title="A link to this comparison">${esc(c.short)}</a> <span class="muted">“${esc(c.subject.length > 50 ? c.subject.slice(0, 50) + '…' : c.subject)}” · ${ago(c.time)}</span>${later}
       <button class="x" title="Back to the changes since the last commit">✕</button>`;
   } else el.textContent = 'Changes since ' + S.base + '…';
   el.querySelector('.x') && (el.querySelector('.x').onclick = () => setBase(null));
   markBaseCommit();
 }
+// does the commit row's hash h match rev (either may be short)?
+function sameRev(h, rev) { return !!h && !!rev && (h.startsWith(rev) || (h.length < 40 && rev.startsWith(h))); }
+// the Git panel's commit rows a range (S.base..S.baseTo) covers: newest first; [] if not one
+function baseRows() {
+  const rows = [...document.querySelectorAll('#glog .commit')];
+  if (!S.base || !S.baseTo) return [];
+  const first = S.base.endsWith('^') ? S.base.slice(0, -1) : null;
+  const i = rows.findIndex((d) => sameRev(d.dataset.h, S.baseTo));
+  const j = rows.findIndex((d) => sameRev(d.dataset.h, first || S.base));
+  if (i < 0) return [];
+  return rows.slice(i, j < 0 ? rows.length : first ? j + 1 : j);
+}
 function markBaseCommit() {
+  if (S.baseTo) { const sel = new Set(baseRows()); for (const d of document.querySelectorAll('#glog .commit')) d.classList.toggle('base', sel.has(d)); return; }
   // (the commit the base resolved to, once known: a short base can be the start of two)
   const c = typeof PV !== 'undefined' && PV.head && PV.head.commit, want = c && c.hash.startsWith(S.base || '-') ? c.hash : S.base;
-  for (const d of document.querySelectorAll('#glog .commit')) d.classList.toggle('base', !!want && !!d.dataset.h && (d.dataset.h.startsWith(want) || (d.dataset.h.length < 40 && want.startsWith(d.dataset.h))));
+  for (const d of document.querySelectorAll('#glog .commit')) d.classList.toggle('base', sameRev(d.dataset.h, want));
+}
+// Shift-click on a commit: the range from the commit clicked before to this one, both included
+function setRange(h) {
+  const rows = [...document.querySelectorAll('#glog .commit')];
+  const a = rows.findIndex((d) => sameRev(d.dataset.h, S.rangeFrom)), b = rows.findIndex((d) => d.dataset.h === h);
+  if (a < 0 || b < 0) { setBase(h); return; }
+  const newer = rows[Math.min(a, b)].dataset.h, older = rows[Math.max(a, b)].dataset.h;
+  setBase(older + '^', newer);
 }
 function ago(t) {
   const s = Date.now() / 1000 - t;
@@ -479,6 +512,7 @@ function layout(file) {
   // ribbon, its files' tools and drops in the file list, its name renamed in the header)
   const local = LP.is(S.repo);
   const gitOn = !local && localStorage.getItem('gtxGit') !== '0';
+  const marksOn = localStorage.getItem('gtxMarks') !== '0';   // (the marks of what changed on the pages)
   const m = withDoc ? mode() : 'split';
   $('#crumb').innerHTML = local ? LP.crumbHtml()
     : `/ <a href="#repo=${encodeURIComponent(S.repo)}" class="muted">${esc(S.info.title || S.repo)}</a> <span class="tag">${esc(S.info.branch)}</span>`;
@@ -497,10 +531,11 @@ function layout(file) {
     ${local ? `<button class="btn small" id="lpzip" type="button" title="Download the project's files as a .zip">Download .zip</button>
     ${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser)">Download PDF</a>'
               : `<button class="btn small" type="button" disabled title="Open the document (its .tex file) to make its PDF">Download PDF</button>`}`
-    : `${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser; Shift-click: the server\'s PDF)">PDF</a>' : ''}
+    : `${withDoc ? `<button class="btn small tog ${marksOn ? 'on' : ''}" id="mtog" aria-pressed="${marksOn}" title="Mark what changed since the last commit (blue), or show the pages as they are">Changes</button>` : ''}
+    ${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser; Shift-click: the server\'s PDF)">PDF</a>' : ''}
     <button class="btn small" id="gtog" title="Show or hide the commits panel">Git</button>`}
   </div>
-  <div class="ws ${withDoc ? '' : 'nopv'} ${m === 'doc' ? 'docview' : ''} ${gitOn ? '' : 'nogit'}">
+  <div class="ws ${withDoc ? '' : 'nopv'} ${m === 'doc' ? 'docview' : ''} ${gitOn ? '' : 'nogit'} ${marksOn || local ? '' : 'nomarks'}">
     <nav class="side">${sideHtml(file)}</nav>
     <section class="ed">
       <div class="bar"><b>${esc(file || '')}</b></div>
@@ -536,6 +571,11 @@ function layout(file) {
       ws.classList.toggle('nogit');
       localStorage.setItem('gtxGit', ws.classList.contains('nogit') ? '0' : '1');
       applyCols(); if ($('#pages')) pvRelayout();
+    };
+    if ($('#mtog')) $('#mtog').onclick = () => {   // (the change marks on or off: the pages as they are)
+      const on = !$('.ws').classList.toggle('nomarks');
+      $('#mtog').classList.toggle('on', on); $('#mtog').setAttribute('aria-pressed', String(on));
+      localStorage.setItem('gtxMarks', on ? '1' : '0');
     };
     $('#gcommit').onclick = gitCommit; $('#gpush').onclick = gitPush; $('#gpull').onclick = gitPull;
     $('#gbranch').onclick = branchMenu;
@@ -826,7 +866,15 @@ async function startDoc(file) {
   if (seq !== S.docSeq || S.repo !== repo) return;   // (another document opened meanwhile)
   if (!r.ok) { $('#pstat').innerHTML = `<span class="err">${esc((r.d && r.d.error) || 'compile failed')}</span>`; return; }
   S.doc = file; S.lastSeen = r.d.view; S.sentVer = 0;
-  await pvAttach(r.d.hashes || []);
+  // (files with git's conflict markers -- a pull that clashed --: the server's TeX typesets the markers
+  // as text; TeX in the browser reads them commented out (conflicts.js). The pages shown stay -- or
+  // none, on a first opening -- until it has typeset them.)
+  const unmerged = LT.enabled() && (S.cfLoading || (S.gitLast && S.gitLast.changes.some((c) => /U|AA|DD/.test(c.code) && (c.path === S.file || c.path === file))));
+  if (unmerged && PV.of === repo + ':' + file && PV.pages) {   // (the caret and selection were in the text before: gone, as pvAttach does)
+    PV.pred = {}; PV.caret = null; PV.anchor = null; PV.echo = null; PV.cd = null;
+    if (PV.fb) formulaHide();
+    paintCaret(); drawSelection();
+  } else await pvAttach(unmerged ? [] : (r.d.hashes || []));
   $('#pstat').textContent = r.d.fresh ? `compiled in ${r.d.cold_ms} ms` : `${r.d.pages} pages`;
   attachDoc(true);
   if (LT.w && LT.docFor === file) LT.attached(); else LT.start();   // (TeX in the browser: from when it is ready, edits need no server)
@@ -873,6 +921,11 @@ async function pollViews() {
       for (const v of r.d.views) {
         if (v.view <= S.lastSeen) continue;
         S.lastSeen = Math.max(S.lastSeen, v.view);
+        // (the open file has git's conflict markers: the server's TeX reads the files as they are, the
+        // markers typeset as text -- TeX in the browser reads them commented out, conflicts.js)
+        // (also while git has the open file unmerged: just after a pull, before the editor has its new text)
+        if (LT.enabled() && ((typeof cfNow === 'function' && S.view && cfNow().length) || S.cfLoading
+            || (S.gitLast && S.gitLast.changes.some((c) => /U|AA|DD/.test(c.code) && c.path === S.file)))) continue;
         // a view of a run whose text is not known here (a refresh, a restart): of the text sent last
         const text = (S.runText && S.runText[v.run]) ?? (v.run > (S.lastRun || 0) ? S.lastSent : undefined);
         if (v.hashes) pvOnView(Object.assign(v, {text, stale: !S.view || text === undefined || S.view.state.doc.toString() !== text}), r.d.pages);
@@ -926,13 +979,19 @@ function drawGit(g) {
   $('#gpull').textContent = g.behind ? `Pull ↓${g.behind}` : 'Pull';
   $('#gcommit').disabled = !g.changes.length;
   $('#gcommit').textContent = g.op === 'merge' ? 'Finish merge' : 'Commit';
-  $('#glog').innerHTML = g.commits.length ? g.commits.map(c => `<div class="commit" data-h="${esc(c.full || c.hash)}" title="Show on the pages what changed since this commit">
+  $('#glog').innerHTML = g.commits.length ? g.commits.map(c => `<div class="commit" data-h="${esc(c.full || c.hash)}" title="Click: show on the pages what changed since this commit. Shift-click another: what the commits between them changed">
       <div class="s">${c.pushed ? '' : '<span class="dot" title="not pushed yet"></span>'}${esc(c.subject)}</div>
       <div class="m">${esc(c.hash)} · ${esc(c.author)} · ${ago(c.time)}</div></div>`).join('')
     : '<span class="muted">No commits yet.</span>';
   // (a click on a commit: the pages show what changed since it; again: since the last commit)
-  for (const d of document.querySelectorAll('#glog .commit'))
-    d.onclick = () => setBase(d.classList.contains('base') ? null : d.dataset.h);
+  // (Shift-click: the commits from the one clicked before to this one -- what they changed)
+  for (const d of document.querySelectorAll('#glog .commit')) {
+    d.onmousedown = (e) => { if (e.shiftKey) e.preventDefault(); };   // (no text selected)
+    d.onclick = (e) => {
+      if (e.shiftKey && S.rangeFrom) setRange(d.dataset.h);
+      else setBase(d.classList.contains('base') && !S.baseTo ? null : d.dataset.h);
+    };
+  }
   markBaseCommit();
 }
 async function gitRefresh(fetchRemote) {
@@ -989,6 +1048,7 @@ async function gitPull() {
       if (r.d && r.d.commit_first) $('#gmsg').focus();
       return;
     }
+    S.cfLoading = !!(r.d.reloaded && r.d.conflicts && r.d.conflicts.length);   // (the files are read again: the open one's conflicts not known until then)
     drawGit(r.d);
     if (r.d.note && !r.d.reloaded) { gitNote(esc(r.d.note)); return; }
     if (!r.d.reloaded) { gitNote(`<span class="ok">Already up to date with ${host}.</span>`); return; }
@@ -998,7 +1058,7 @@ async function gitPull() {
     const doc = S.doc; S.doc = null; LT.stop();
     const n = r.d.pulled || 0, what = n ? `${n} new commit${n === 1 ? '' : 's'}` : 'the changes';
     gitNote(`Pulled ${what} from ${host}: updating…`);
-    await refreshProject(doc);
+    try { await refreshProject(doc); } finally { S.cfLoading = false; drawOpConflicts(); }
     pvLoadHead();
     if (S.repo === repo) gitNote(r.d.conflicts && r.d.conflicts.length ? esc(r.d.note || 'Conflicts') : `<span class="ok">Pulled ${what} from ${host}.</span>`);
   });
@@ -1064,7 +1124,8 @@ function drawOp(g) {
   const open = S.file && cf.includes(S.file);
   const fin = g.op === 'merge' ? 'Finish merge' : g.op === 'rebase' ? 'commit (that goes on with the rebase)' : 'commit';
   let body;
-  if (here.length) body = `: ${here.length} conflict${here.length === 1 ? '' : 's'} in ${esc(S.file)}. At each, on the page, keep yours (blue), the other (orange), both, or edit.
+  if (S.cfLoading && cf.length) body = `: conflicts in ${cf.slice(0, 4).map(esc).join(', ')}${cf.length > 4 ? ', …' : ''}. Loading them…`;
+  else if (here.length) body = `: ${here.length} conflict${here.length === 1 ? '' : 's'} in ${esc(S.file)}. At each, on the page, keep yours (blue), the other (orange), both, or edit.
       <div class="cfl">${here.map((c, i) => `<a data-i="${i}">Conflict ${i + 1}</a>`).join('')}</div>${cf.length > (open ? 1 : 0) ? `<div>Also in: ${cf.filter((f) => f !== S.file).slice(0, 4).map(esc).join(', ')}</div>` : ''}`;
   else if (cf.length && !(open && cf.length === 1)) body = `: conflicts in ${cf.slice(0, 4).map(esc).join(', ')}${cf.length > 4 ? ', …' : ''}. Open each to choose what to keep, then ${fin}.`;
   else body = cf.length ? `: all conflicts resolved. ${g.op === 'merge' ? 'Finish merge' : 'Commit'} to conclude it.` : g.op === 'rebase' ? ': commit to go on with it, or abort it.' : ': Finish merge to conclude it.';

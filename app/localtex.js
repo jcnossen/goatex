@@ -360,7 +360,7 @@ const LT = {
       if (m.type === 'done') $('#pstat').textContent = `complete · ${m.ms} ms`;
       const kind = m.type === 'page' ? 'preview' : 'done';
       if (text === undefined && run) return;
-      pvOnView({view: 0, kind, pages: m.n, hashes: m.hashes, srcb: m.srcb, srcPath: this.paths && this.paths[run], dl: m.dl || {}, text, at: this.textAt && this.textAt[run],
+      pvOnView({view: 0, kind, pages: m.n, hashes: m.hashes, srcb: m.srcb, status: m.status, srcPath: this.paths && this.paths[run], dl: m.dl || {}, text, at: this.textAt && this.textAt[run],
                 tex: this.texRun && this.texRun[run],
                 stale: !S.view || text === undefined || S.view.state.doc.toString() !== text});
     }
@@ -447,6 +447,13 @@ const LT = {
         delete this.backedBase[key];
         try { localStorage.removeItem('gtxUnsaved:' + key); localStorage.removeItem('gtxUnsavedBase:' + key); } catch (e) { /* */ }
         if (!S.pending) $('#estat').textContent = 'saved';
+        // (the Git panel showing no changes yet: told now, not at its next refresh)
+        // (the panel shown; at most every 5 s: with no changes to list -- a file git ignores -- it stays empty)
+        const ws = document.querySelector('.ws');
+        if ($('#gchg') && !$('#gchg').textContent && typeof gitRefresh === 'function' && !S.gitBusy && ws && !ws.classList.contains('nogit')
+            && !(performance.now() - (this.grAt || -1e9) < 5000)) {
+          this.grAt = performance.now(); clearTimeout(this.grT); this.grT = setTimeout(() => { if (!S.gitBusy) gitRefresh(false); }, 250);
+        }
       } else this.save();
     } else if (r && r.d && r.d.error && LP.is(u.repo)) {   // (kept in this browser: not the network -- e.g. its storage is full)
       this.flushBackup();
