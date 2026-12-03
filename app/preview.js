@@ -1019,6 +1019,8 @@ function dropZoomed(p) {
   cv.width = 0; cv.height = 0; PV.drawn[p] = null;
   if (PV.obs) { PV.obs.unobserve(el); PV.obs.observe(el); }   // (drawn again if it is near the view after all)
 }
+// (the pinch zoom, for the caret's CSS: as thin on the screen at any zoom)
+function setVz() { document.documentElement.style.setProperty('--vz', Math.max(1, visualViewport.scale).toFixed(3)); }
 // the zoom or the view changed: the pages near the view at the resolution they want now
 function rezoom() {
   clearTimeout(PV.zoomT);
@@ -1896,7 +1898,7 @@ function paintCaret() {
   // batch layout reads before style writes (no forced synchronous reflow)
   const s = pageScale(PV.cd.p), x = PV.cd.x * s, y = PV.cd.y0 * s, h = (PV.cd.y1 - PV.cd.y0) * s;
   const kb = $('#pkb'), offL = kb ? el.offsetLeft : 0, offT = kb ? el.offsetTop : 0;
-  Object.assign(caret.style, {display: 'block', left: (x - 1) + 'px', top: y + 'px', height: h + 'px'});
+  Object.assign(caret.style, {display: 'block', left: x + 'px', top: y + 'px', height: h + 'px'});   // (centred on x: its CSS margin)
   if (caret.getAnimations) {
     const anims = caret.getAnimations();
     for (let i = 0; i < anims.length; i++) anims[i].currentTime = 0;
@@ -3042,7 +3044,10 @@ function bindPages() {
   box.addEventListener('contextmenu', contextMenu);
   box.addEventListener('mouseleave', () => { clearTimeout(PV.tipT); tip(null); });
   box.addEventListener('scroll', () => { tip(null); if (window.visualViewport && visualViewport.scale > 1.05) rezoom(); });
-  if (window.visualViewport) { visualViewport.addEventListener('resize', rezoom); visualViewport.addEventListener('scroll', rezoom); }
+  if (window.visualViewport) {
+    visualViewport.addEventListener('resize', rezoom); visualViewport.addEventListener('scroll', rezoom);
+    visualViewport.addEventListener('resize', setVz); setVz();
+  }
   // (the user's scrolling ends a glide, and closes the menu: a right-click near the edge may scroll)
   box.addEventListener('wheel', () => { PV.glide = null; closeMenu(); }, {passive: true});
   document.addEventListener('mousedown', (e) => { if (!e.target.closest('#pvmenu')) closeMenu(); });

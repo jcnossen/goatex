@@ -89,8 +89,15 @@
   .pg .echo:empty { display:none; }
   .kb { position:absolute; width:2px; height:1.2em; padding:0; border:0; margin:0; opacity:0; resize:none; overflow:hidden;
         font-size:16px; z-index:-1; pointer-events:none; caret-color:transparent; }
-  .caret { position:absolute; width:2px; background:#111; display:none; pointer-events:none; animation: blink 1.05s steps(1) infinite; }
+  .caret { position:absolute; width:2px; margin-left:-1px; background:#111; display:none; pointer-events:none; animation: blink 1.05s steps(1) infinite; }
   #pages:not(:focus-within) .caret { background:#888; animation:none; }
+  /* a touch screen: a thin I-beam, as thin on the screen under a pinch zoom (--vz: the zoom) */
+  @media (pointer: coarse) {
+    .caret { --cw:calc(1.2px / var(--vz, 1)); width:var(--cw); margin-left:calc(var(--cw) / -2); }
+    .caret::before, .caret::after { content:''; position:absolute; left:50%; width:calc(6px / var(--vz, 1)); height:var(--cw);
+      margin-left:calc(-3px / var(--vz, 1)); background:inherit; }
+    .caret::before { top:0; } .caret::after { bottom:0; }
+  }
   #pvtip { position:fixed; z-index:50; max-width:420px; background:var(--card); color:var(--fg); border:1px solid var(--line);
            border-radius:8px; padding:7px 10px; font-size:13px; box-shadow:0 4px 14px rgba(0,0,0,.18); pointer-events:none; display:none; }
   #pvtip .old, #pvmenu .old { font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; background:var(--hover); border-radius:4px; padding:0 3px; }
