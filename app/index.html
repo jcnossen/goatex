@@ -138,6 +138,20 @@
   .commit .m { color:var(--muted); font-size:12px; }
   .dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--accent); margin-right:5px; vertical-align:1px; }
   .gitmsg { font-size:12.5px; margin-top:4px; }
+  .askc { display:inline-block; margin-top:4px; }
+  .brbtn { border:1px solid var(--line); background:var(--card); color:var(--fg); border-radius:6px; padding:1px 7px; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; cursor:pointer; text-transform:none; letter-spacing:0; max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; vertical-align:middle; }
+  .brbtn:hover { border-color:var(--accent); }
+  .brmenu { border:1px solid var(--line); border-radius:8px; background:var(--card); margin:0 0 8px; padding:4px; box-shadow:0 4px 14px rgba(0,0,0,.12); }
+  .brmenu .b { display:flex; gap:6px; align-items:baseline; padding:4px 6px; border-radius:5px; cursor:pointer; }
+  .brmenu .b:hover { background:var(--hover); }
+  .brmenu .b.cur { cursor:default; background:var(--sel); }
+  .brmenu .n { font:12.5px ui-monospace, SFMono-Regular, Menlo, monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; }
+  .brmenu .w { color:var(--muted); font-size:11.5px; white-space:nowrap; }
+  .brmenu form { display:flex; gap:4px; padding:4px 2px 2px; border-top:1px solid var(--line); margin-top:4px; }
+  .brmenu input { flex:1; min-width:0; padding:3px 6px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:12.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .gop { border:1px solid var(--accent); border-radius:8px; padding:8px 10px; margin-bottom:10px; font-size:12.5px; background:var(--sel); }
+  .gop .btns { margin:6px 0 0; align-items:center; }
+  .gitmsg .askc + a, .gop .askc + a { margin-left:4px; }
   .ws.nogit .git { display:none; }
   /* a project kept in this browser (localproj.js): its name renames on click; the file list takes drops */
   /* a phone (narrow screen): the page the screen's width; the file list (and the commits) a drawer
@@ -485,6 +499,7 @@ function layout(file) {
     ${withDoc ? `<section class="pv"><div class="gutter" id="gutter" title="Drag to resize; double-click to reset"></div>
       <div id="pages" tabindex="0"></div></section>` : ''}
     ${local ? '' : `<aside class="git">
+      <div id="gop" class="gop" style="display:none"></div>
       <h3>Changes <span id="gchg" class="muted"></span></h3>
       <div id="gfiles" class="muted">…</div>
       <textarea id="gmsg" placeholder="Commit message"></textarea>
@@ -494,7 +509,8 @@ function layout(file) {
         <button class="btn small" id="gpull">Pull</button>
       </div>
       <div id="gnote" class="gitmsg muted"></div>
-      <h3>Commits <span class="muted" id="gbranch"></span></h3>
+      <h3>Commits <button class="brbtn" id="gbranch" title="Switch to another branch, or make one">…</button></h3>
+      <div id="gbrmenu" class="brmenu" style="display:none"></div>
       <div id="glog" class="muted">…</div>
     </aside>`}
   </div>`;
@@ -512,6 +528,7 @@ function layout(file) {
       applyCols(); if ($('#pages')) pvRelayout();
     };
     $('#gcommit').onclick = gitCommit; $('#gpush').onclick = gitPush; $('#gpull').onclick = gitPull;
+    $('#gbranch').onclick = branchMenu;
     gitRefresh(true);
   }
   $('#vfiles').onclick = () => { const ws = $('.ws'); ws.classList.remove('showgit'); ws.classList.toggle('showside'); };
@@ -861,7 +878,11 @@ function drawGit(g) {
   $('#gfiles').innerHTML = g.changes.length
     ? g.changes.map(c => `<div class="chg" title="${esc(c.path)}"><b>${esc(c.code.trim() || '·')}</b>${esc(c.path)}</div>`).join('')
     : '<span class="muted">No uncommitted changes.</span>';
-  $('#gbranch').textContent = g.branch;
+  const detached = g.branch === 'HEAD' || g.branch === '(detached)';
+  $('#gbranch').textContent = (detached ? 'no branch' : g.branch) + ' ▾';
+  $('#gbranch').title = detached ? 'On no branch: click to switch to one, or make one' : `On branch ${g.branch}: click to switch to another branch, or make one`;
+  S.branch = detached ? null : g.branch;
+  drawOp(g);
   $('#gpush').textContent = g.ahead ? `Push ↑${g.ahead}` : 'Push';
   $('#gpull').textContent = g.behind ? `Pull ↓${g.behind}` : 'Pull';
   $('#gcommit').disabled = !g.changes.length;
@@ -883,11 +904,20 @@ function gitNote(html) { if ($('#gnote')) $('#gnote').innerHTML = html; }
 async function gitCommit() {
   const msg = $('#gmsg').value.trim();
   if (!msg) { gitNote('<span class="err">Write a commit message first.</span>'); $('#gmsg').focus(); return; }
-  if (S.sending || S.pending) await new Promise(r => setTimeout(r, 400));
+  const repo = S.repo;
   gitNote('Committing…');
-  const r = await api('/api/git/commit', {repo: S.repo, message: msg});
-  if (r.ok) { $('#gmsg').value = ''; drawGit(r.d); gitNote('<span class="ok">Committed.</span>'); pvLoadHead(); }
-  else gitNote(`<span class="err">${esc((r.d && r.d.error) || 'commit failed')}</span>`);
+  await gitBusy('gcommit', async () => {
+    await gitFlush();
+    const r = await api('/api/git/commit', {repo, message: msg});
+    if (S.repo !== repo) return;
+    if (r.ok) { $('#gmsg').value = ''; drawGit(r.d); }
+    // (a rebase gone on: it wrote the files -- read again in place, as after a pull)
+    if (r.d && r.d.reloaded) { const doc = S.doc; S.doc = null; LT.stop(); await refreshProject(doc); }
+    if (S.repo !== repo) return;
+    pvLoadHead();
+    if (r.ok) gitNote(r.d.note ? esc(r.d.note) : '<span class="ok">Committed.</span>');
+    else gitFail((r.d && r.d.error) || 'commit failed', r.d && (r.d.files || r.d.reloaded) ? 'Committing failed' : '');
+  });
 }
 // (a push or pull: its button off meanwhile; its outcome under the buttons, where it stays)
 // (S.gitBusy: the status refreshes wait -- git's index lock, a reply drawn over the outcome)
@@ -910,15 +940,12 @@ async function gitPull() {
   const repo = S.repo, host = (S.info && S.info.host) || 'GitHub';
   gitNote('Pulling…');
   await gitBusy('gpull', async () => {
-    // (what was typed here saved first -- the editor's and TeX in the browser's saves: the pull
-    // keeps it, the server's autostash)
-    if (S.saveT) { clearTimeout(S.saveT); S.saveT = null; if (S.view && S.file) await saveFile(); }
-    if (LT.unsaved) { clearTimeout(LT.saveT); LT.save(); }
-    for (let i = 0; i < 40 && (S.sending || S.pending || LT.saving || LT.unsaved); i++) await new Promise(r => setTimeout(r, 150));
+    await gitFlush();   // (the pull keeps what was typed: the server's autostash)
     const r = await api('/api/git/pull', {repo});
     if (S.repo !== repo) return;
-    if (!r.ok) { gitNote(`<span class="err">${esc((r.d && r.d.error) || 'pull failed')}</span>`); return; }
+    if (!r.ok) { gitFail((r.d && r.d.error) || 'pull failed', 'Pulling from ' + host + ' failed'); return; }
     drawGit(r.d);
+    if (r.d.note) { gitNote(esc(r.d.note)); return; }
     if (!r.d.reloaded) { gitNote(`<span class="ok">Already up to date with ${host}.</span>`); return; }
     // the server closed the document (its files changed): from now on nothing is sent to it -- what
     // is typed meanwhile is saved against the version it was typed on, so a change the pull made
@@ -927,8 +954,101 @@ async function gitPull() {
     const n = r.d.pulled || 0, what = n ? `${n} new commit${n === 1 ? '' : 's'}` : 'the changes';
     gitNote(`Pulled ${what} from ${host}: updating…`);
     await refreshProject(doc);
+    pvLoadHead();
     if (S.repo === repo) gitNote(`<span class="ok">Pulled ${what} from ${host}.</span>`);
   });
+}
+
+// ---------- branches ----------
+// The branch button opens a list of the branches here and on the host; a click checks one out --
+// in place, like a pull --; a name typed below makes a new branch from the current commit.
+async function branchMenu() {
+  const m = $('#gbrmenu'); if (!m) return;
+  if (m.style.display !== 'none') { m.style.display = 'none'; return; }
+  m.style.display = ''; m.innerHTML = '<div class="muted" style="padding:4px 6px">Branches…</div>';
+  const repo = S.repo, r = await api('/api/git/branches?' + new URLSearchParams({repo, fetch: '1'}));
+  if (S.repo !== repo || !$('#gbrmenu') || m.style.display === 'none') return;
+  if (!r.ok) { m.innerHTML = `<div class="err" style="padding:4px 6px">${esc((r.d && r.d.error) || 'could not list the branches')}</div>`; return; }
+  const host = r.d.host || 'the host';
+  m.innerHTML = r.d.branches.map((b) => `<div class="b${b.name === r.d.current ? ' cur' : ''}" data-b="${esc(b.name)}" title="${esc(b.subject)}">
+      <span class="n">${b.name === r.d.current ? '✓ ' : ''}${esc(b.name)}</span>
+      <span class="w">${b.here ? '' : 'on ' + esc(host) + ' · '}${ago(b.time)}</span></div>`).join('')
+    + `<form><input id="gnewbr" placeholder="New branch name" spellcheck="false" autocomplete="off"><button class="btn small">Make</button></form>`;
+  for (const d of m.querySelectorAll('.b:not(.cur)')) d.onclick = () => { m.style.display = 'none'; gitSwitch(d.dataset.b, false); };
+  m.querySelector('form').onsubmit = (e) => {
+    e.preventDefault();
+    const n = $('#gnewbr').value.trim(); if (!n) return;
+    m.style.display = 'none'; gitSwitch(n, true);
+  };
+}
+async function gitSwitch(branch, create) {
+  const repo = S.repo;
+  gitNote(create ? `Making branch ${esc(branch)}…` : `Switching to ${esc(branch)}…`);
+  await gitBusy('gbranch', async () => {
+    await gitFlush();
+    const r = await api('/api/git/switch', {repo, branch, create});
+    if (S.repo !== repo) return;
+    if (!r.ok) { gitFail((r.d && r.d.error) || 'switching failed', r.status === 400 ? '' : create ? `Making branch ${branch} failed` : `Switching to branch ${branch} failed`); return; }
+    drawGit(r.d);
+    const done = create ? `<span class="ok">On the new branch ${esc(branch)}.</span>` : `<span class="ok">On branch ${esc(branch)}.</span>`;
+    if (!r.d.reloaded) { gitNote(done); return; }
+    const doc = S.doc; S.doc = null; LT.stop();   // (as after a pull: the files changed under it)
+    gitNote(`On branch ${esc(branch)}: updating…`);
+    await refreshProject(doc);
+    pvLoadHead();
+    if (S.repo === repo) gitNote(done);
+  });
+}
+// what was typed here saved first (a pull or a branch switch keeps it)
+async function gitFlush() {
+  if (S.saveT) { clearTimeout(S.saveT); S.saveT = null; if (S.view && S.file) await saveFile(); }
+  if (LT.unsaved) { clearTimeout(LT.saveT); LT.save(); }
+  for (let i = 0; i < 40 && (S.sending || S.pending || LT.saving || LT.unsaved); i++) await new Promise(r => setTimeout(r, 150));
+}
+// a merge or rebase left half done (by Claude, or git on the server): what, the files in conflict,
+// Ask Claude, Abort
+function drawOp(g) {
+  const el = $('#gop'); if (!el) return;
+  if (!g.op) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const cf = g.changes.filter((c) => /U|AA|DD/.test(c.code)).map((c) => c.path);
+  const what = g.op === 'merge' ? (g.merging ? esc(g.merging.replace(/^Merge /, 'Merging ')) : 'A merge') : 'A rebase';
+  el.style.display = '';
+  el.innerHTML = `<b>${what}</b> is in progress${cf.length ? `: ${cf.length} file${cf.length === 1 ? '' : 's'} with conflicts (${cf.slice(0, 4).map(esc).join(', ')}${cf.length > 4 ? ', …' : ''}). Choose what to keep between the <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> and <code>&gt;&gt;&gt;&gt;&gt;&gt;&gt;</code> lines, then commit${g.op === 'rebase' ? ' (that goes on with the rebase)' : ''}.` : g.op === 'rebase' ? ': commit to go on with it, or abort it.' : ': commit to finish it.'}
+    <div class="btns">${askClaudeLink(`${g.op === 'merge' ? (g.merging || 'A merge') : 'A rebase'} is in progress${cf.length ? ' with conflicts in ' + cf.join(', ') : ''}. Help me resolve it`)}
+    <button class="btn small" id="gabort" title="Back to before the ${g.op}">Abort ${g.op}</button></div>`;
+  $('#gabort').onclick = gitAbort;
+  if (S.gitBusy) $('#gabort').disabled = true;   // (an abort under way: not a second one from a redraw)
+}
+async function gitAbort() {
+  if (!confirm('Abort it? The files go back to how they were before it.')) return;
+  const repo = S.repo;
+  await gitBusy('gabort', async () => {
+    await gitFlush();
+    const r = await api('/api/git/abort', {repo});
+    if (S.repo !== repo) return;
+    if (!r.ok) { gitFail((r.d && r.d.error) || 'abort failed', ''); return; }
+    drawGit(r.d);
+    const doc = S.doc; S.doc = null; LT.stop();
+    await refreshProject(doc);
+    pvLoadHead();
+    if (S.repo === repo) gitNote('<span class="ok">Aborted.</span>');
+  });
+}
+
+// ---------- Ask Claude ----------
+// Git trouble -- a pull that conflicts, a branch that cannot be switched to, a merge to finish --
+// goes to Claude: a link to claude.ai with the question written out, which Claude answers with
+// the GOATeX connector (the user's own plan; nothing of it passes through this server).
+function askClaudeLink(problem) {
+  const q = `In my GOATeX project ${S.repo}${S.branch ? ` (branch ${S.branch})` : ''}: ${problem}.\n\n`
+    + 'Please use the GOATeX connector to look into it (git status, the files, the differences) and sort it out with me. '
+    + 'Ask me what to keep where it is not clear, and before you commit, push or throw changes away.';
+  return `<a class="btn small primary askc" href="https://claude.ai/new?q=${encodeURIComponent(q)}" target="_blank" rel="noopener"
+    title="Opens Claude with this question; it works on the project through the GOATeX connector">Ask Claude</a>
+    <a class="muted" href="#claude" style="font-size:12px" title="How to connect Claude to GOATeX (once)">connect Claude</a>`;
+}
+function gitFail(msg, what) {
+  gitNote(`<span class="err">${esc(msg)}</span>${what ? `<div>${askClaudeLink(`${what}: "${msg}". Help me sort it out`)}</div>` : ''}`);
 }
 // after a pull: the file list, the open file (when nothing typed here is unsaved: else its save
 // merges) and the document doc as the pull left them; the pages where they were, the caret too
@@ -944,7 +1064,7 @@ async function refreshProject(doc) {
     if (S.repo === repo && S.file === file && S.view) {
       const here = S.view.state.doc.toString();
       const clean = here === LT.baseText[k] && !LT.saving && !(LT.unsaved && LT.unsaved.repo === repo && LT.unsaved.path === file);
-      if (!f.ok && f.status === 404) { same = false; $('#estat').innerHTML = '<span class="err">the pull deleted this file: typing here makes it again</span>'; }
+      if (!f.ok && f.status === 404) { same = false; $('#estat').innerHTML = '<span class="err">this file is not in this version (pulled or switched to): typing here makes it again</span>'; }
       else if (f.ok && f.d && f.d.content != null && f.d.content !== here) {
         same = false;
         if (clean) {

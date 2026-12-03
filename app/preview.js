@@ -1653,6 +1653,11 @@ async function placeOf(o, near) {
 async function arrowTarget(dir) {
   const o = PV.caret.offset, cd = PV.cd, pt = 65536;
   if (!cd) return o + dir;
+  const text = docText(), m0 = inMath(text, o);
+  // (out of a formula: just past its edge -- \) or $ --, not on at the next stop beyond it, which
+  // may be the next paragraph's first word)
+  const sp = m0 ? mathSpan(text, o) : null;
+  const out = (t) => sp && dir > 0 && t > sp.b ? sp.b : sp && dir < 0 && t < sp.a ? sp.a : t;
   const at = (s, q) => Math.abs(s.x - q.x) <= 0.3 * pt && Math.abs(s.v - q.v) <= 0.3 * pt;
   const next = async (p) => {   // page p's next stop (dir) shown elsewhere than the caret
     if (p < 1 || p > PV.pages) return null;
@@ -1668,11 +1673,15 @@ async function arrowTarget(dir) {
       }
       L.push(b); i = j;
     }
-    const elsewhere = (s) => p !== cd.p || !at(s, cd);
+    // (a stop where the caret is drawn counts when it is the other side of a formula's edge: the
+    // end of $..x$ and just after it look the same, but only after it is typing text again)
+    const elsewhere = (s) => p !== cd.p || !at(s, cd) || inMath(text, s.o) !== m0;
     if (dir > 0) { for (const s of L) if (s.o > o && elsewhere(s)) return s; return null; }
     for (let i = L.length - 1; i >= 0; i--) {
       if (!(L[i].o < o && elsewhere(L[i]))) continue;
-      while (i > 0 && at(L[i - 1], L[i])) i--;   // (\emph{word}, : "word|" inside the \emph, as Right)
+      // (\emph{word}, : "word|" inside the \emph, as Right -- but not back over a formula's edge:
+      // from "$x$, y" Left stops after the formula, as Right does)
+      while (i > 0 && at(L[i - 1], L[i]) && inMath(text, L[i - 1].o) === inMath(text, L[i].o)) i--;
       return L[i];
     }
     return null;
@@ -1684,11 +1693,11 @@ async function arrowTarget(dir) {
     const s = await next(p);
     if (s && (!best || (dir > 0 ? s.o < best.o : s.o > best.o))) best = s;
   }
-  if (best) return best.o;
+  if (best) return out(best.o);
   // the pages after those may show another file's text (\input{authors}); none further on any
   // page: this file shows nothing more that way -- to its end (start) at once
-  for (let p = cd.p + 2 * dir; p >= 1 && p <= PV.pages; p += dir) { const s = await next(p); if (s) return s.o; }
-  return dir > 0 ? S.view.state.doc.length : 0;
+  for (let p = cd.p + 2 * dir; p >= 1 && p <= PV.pages; p += dir) { const s = await next(p); if (s) return out(s.o); }
+  return out(dir > 0 ? S.view.state.doc.length : 0);
 }
 
 // ---------- what changed since the last commit ----------
@@ -2139,6 +2148,13 @@ async function offsetAt(e, allowRemote) {
   }
   const r = at(k);
   if (r.loc) return r;
+  // (a glyph of a formula that is no word of the source -- a displayed equation's, mgv of
+  // \frac{m g v}{\eta} --: the caret into the formula, at the stop clicked, so its box shows)
+  // (only when that stop is on the clicked word itself: a word of another file, a section number
+  // or a footnote mark next to a formula is not in it)
+  const f = formulaAt(h), w = ws[k];
+  if (f && f.st.o >= f.s && f.st.o <= f.e && f.st.x >= w.x0 - SP_PER_BP && f.st.x <= w.x1 + SP_PER_BP
+      && f.st.y1 >= w.y0 && f.st.y0 <= w.y1) return {offset: f.st.o, p: h.p, near: {p: h.p, x: f.st.x, v: f.st.v}};
   if (!allowRemote) return nearest();
   // a word not of the open file: another file of the document (the server finds it), else text
   // LaTeX made (a citation number, a reference): the caret by it, in the open file's text
