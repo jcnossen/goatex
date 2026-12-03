@@ -829,7 +829,14 @@ function pgEl(p) {
   if (q && PV.pgEls) PV.pgEls[p] = q;
   return q;
 }
-function pvWidth() { const c = $('#pages'); return c ? Math.max(200, c.clientWidth - 44) : 600; }
+// (a page's width: the pages' box less its padding, and on a wide screen room for the page numbers
+// beside the pages; on a phone they are on the pages)
+function pvWidth() {
+  const c = $('#pages'); if (!c) return 600;
+  const cs = getComputedStyle(c), pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+  return Math.max(200, Math.floor(c.clientWidth - pad - (NARROW.matches ? 0 : 4)));
+}
+const NARROW = window.matchMedia('(max-width: 700px)');
 function pageSize(p) { const pg = pageNow(PV.hashes[p]); return pg ? [pg.w, pg.h] : PV.size; }
 
 async function pvAttach(hashes) {
@@ -845,16 +852,20 @@ async function pvAttach(hashes) {
 
 function pvBuild() {
   const box = $('#pages'); if (!box) return;
-  const W = pvWidth();
-  let html = '<textarea id="pkb" class="kb" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Edit the document"></textarea>';
+  const W = pvWidth(); PV.builtW = W;
+  let html = '';
   for (let p = 1; p <= PV.pages; p++) {
     const [w, h] = pageSize(p);
     html += `<div class="pg" data-p="${p}" style="width:${W}px;height:${Math.round(W * h / w)}px"><canvas></canvas><div class="sel"></div><div class="caret"></div><span class="pnum">${p}</span></div>`;
   }
-  box.innerHTML = html;
+  // (the keyboard's field stays: rebuilt while it has the focus -- a phone's keyboard opening resizes
+  // the window -- the keyboard would close)
+  const kb = $('#pkb');
+  if (kb && kb.parentNode === box) { for (const c of [...box.children]) if (c !== kb) c.remove(); box.insertAdjacentHTML('beforeend', html); }
+  else { PV.composing = false; box.innerHTML = '<textarea id="pkb" class="kb" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Edit the document"></textarea>' + html; }   // (a new field: no composition in it)
   PV.drawn = []; PV.drawnPg = {}; PV.pgEls = []; PV.caretEl = null; PV.hasSel = false;
   if (PV.obs) PV.obs.disconnect();
-  PV.obs = new IntersectionObserver((es) => { for (const e of es) if (e.isIntersecting) drawPage(+e.target.dataset.p); },
+  PV.obs = new IntersectionObserver((es) => { for (const e of es) if (e.isIntersecting) drawPage(+e.target.dataset.p); else dropZoomed(+e.target.dataset.p); },
                                     {root: box, rootMargin: '800px 0px'});
   for (const pg of box.querySelectorAll('.pg')) { PV.pgEls[+pg.dataset.p] = pg; PV.obs.observe(pg); }
   bindPages();
@@ -905,14 +916,14 @@ function visible(p) {
 // band {y0, y1, x0?, x1?} (sp): only that part changed (a predicted paragraph), redraw just it
 async function drawPage(p, force, band) {
   const el = pgEl(p), h = PV.hashes[p]; if (!el || !h) return;
-  if (!force && PV.drawn[p] === h) return;
+  if (!force && PV.drawn[p] === h && el.querySelector('canvas').width === Math.round(el.clientWidth * pageDpr(el))) return;
   // (a page at hand is drawn now, before the caller goes on -- placing the caret on a predicted
   // page takes longer than drawing it; one still to be parsed after the wait)
   const pg = pageNow(h) || await getPage(h); if (!pg || PV.hashes[p] !== h || pgEl(p) !== el) return;
   const t0 = performance.now();
   const cssW = el.clientWidth, cssH = Math.round(cssW * pg.h / pg.w);
   if (el.clientHeight !== cssH) el.style.height = cssH + 'px';
-  const dpr = window.devicePixelRatio || 1, cv = el.querySelector('canvas');
+  const dpr = pageDpr(el), cv = el.querySelector('canvas');
   const W = Math.round(cssW * dpr), H = Math.round(cssH * dpr);
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; band = null; }
   if (band && !PV.drawn[p]) band = null;
@@ -987,6 +998,33 @@ async function drawPage(p, force, band) {
   PV.drawn[p] = h; (PV.drawnPg = PV.drawnPg || {})[p] = pg;
   drawMarks(p, pg);
   if (window.GTX) GTX.mark('draw', {p, h, ms: Math.round(performance.now() - t0)});
+}
+
+// pixels per CSS pixel for page el's canvas: the screen's; under a pinch zoom (a phone, a
+// touchpad), for a page in view, the zoomed one (in steps) -- up to a canvas of CANVAS_MAX pixels
+// (iOS draws no canvas over 16.7M, and has a budget for all of them)
+const CANVAS_MAX = 12e6;
+function pageDpr(el) {
+  const d = window.devicePixelRatio || 1, vv = window.visualViewport;
+  if (!vv || !(vv.scale > 1.05)) return d;
+  const r = el.getBoundingClientRect();
+  if (r.bottom < vv.offsetTop || r.top > vv.offsetTop + vv.height || r.right < vv.offsetLeft || r.left > vv.offsetLeft + vv.width) return d;
+  const z = Math.pow(2, Math.ceil(Math.log2(vv.scale) * 2) / 2);   // (steps of the square root of 2)
+  return Math.max(d, Math.min(d * z, Math.sqrt(CANVAS_MAX / Math.max(1, r.width * r.height))));
+}
+// a page drawn zoomed and no longer near the view: its canvas freed (drawn again when it comes back)
+function dropZoomed(p) {
+  const el = pgEl(p), cv = el && el.querySelector('canvas');
+  if (!cv || cv.width <= Math.round(el.clientWidth * (window.devicePixelRatio || 1))) return;
+  cv.width = 0; cv.height = 0; PV.drawn[p] = null;
+  if (PV.obs) { PV.obs.unobserve(el); PV.obs.observe(el); }   // (drawn again if it is near the view after all)
+}
+// the zoom or the view changed: the pages near the view at the resolution they want now
+function rezoom() {
+  clearTimeout(PV.zoomT);
+  PV.zoomT = setTimeout(() => {
+    for (let p = 1; p <= PV.pages; p++) if (visible(p)) drawPage(p); else dropZoomed(p);
+  }, 150);
 }
 
 // what changed since the last commit: a blue line under it, in a layer over the page's canvas (so
@@ -1869,6 +1907,7 @@ function paintCaret() {
 function dropEcho() { PV.caretStale = false; }
 
 function setCaret(offset, p, keepAnchor) {
+  endComp();
   PV.caret = {offset, p, file: S.file};
   if (!keepAnchor) PV.anchor = null;
   dropEcho();
@@ -2105,7 +2144,7 @@ async function mouseDown(e) {
   if (!at) {
     // text LaTeX generates (citation numbers, references, cross-references, ...): no caret, so
     // typing never goes on at some earlier place unseen
-    if (!e.shiftKey) { PV.caret = null; PV.anchor = null; PV.cd = null; paintCaret(); drawSelection(); }
+    if (!e.shiftKey) { endComp(); PV.caret = null; PV.anchor = null; PV.cd = null; paintCaret(); drawSelection(); }
     return;
   }
   if (at.remote) {   // a word in another file of the document: open it there
@@ -2807,6 +2846,7 @@ function wordRight(o) {
 function plainSpan(a, b) { return !/[\\{}$%&#^_~]/.test(S.view.state.sliceDoc(a, b)); }
 
 async function keyDown(e) {
+  if (e.isComposing || e.keyCode === 229) return;   // (a key of a composition: the keyboard's own)
   if (!PV.caret || !S.view || PV.caret.file !== S.file) return;
   const o = PV.caret.offset, mod = e.ctrlKey || e.metaKey, n = S.view.state.doc.length;
   // a new formula: Alt+= (as in Word), or Ctrl+4 / Ctrl+$ (as $ in LaTeX)
@@ -2863,9 +2903,57 @@ async function keyDown(e) {
   }
 }
 
+// A composition (a phone's keyboard composes every word; dead keys, IMEs) is shown in the document
+// as it is composed: the field's text, each change to it an edit of the part that changed
+// (PV.comp: where it is in the document, at, and its text there, t; pre: the field's text before
+// it that is in the document elsewhere -- the document changed under the composition). The field
+// is emptied a moment after the composition ends (Safari inserts the committed text after
+// compositionend), or when the caret moves (endComp).
+const commonLen = (a, b) => { let k = 0; while (k < a.length && k < b.length && a[k] === b[k]) k++; return k; };
+function compShow(t) {
+  if (!PV.caret || PV.caret.file !== S.file) return;
+  const c = PV.comp, o = PV.caret.offset;
+  if (c && t.startsWith(c.pre) && S.view.state.sliceDoc(c.at, c.at + c.t.length) === c.t && o === c.at + c.t.length) {
+    const u = t.slice(c.pre.length), k = commonLen(u, c.t);
+    if (k < u.length || k < c.t.length) edit(c.at + k, c.at + c.t.length, u.slice(k));
+    c.t = u;
+    return;
+  }
+  // a new composition -- or one the document changed under: only what it adds from now on, at the caret
+  const k = c ? commonLen(t, c.pre + c.t) : 0, u = t.slice(k);
+  if (u && selRange()) replaceSel('');
+  const at = PV.caret.offset;
+  PV.comp = {at, t: u, pre: t.slice(0, k)};
+  if (u) edit(at, at, u);
+}
+function compDone(kb) {
+  clearTimeout(PV.compT); PV.compT = null;
+  if (PV.comp) compShow(kb.value);
+  kb.value = ''; PV.comp = null;
+}
+function endComp() {
+  const kb = $('#pkb');
+  clearTimeout(PV.compT); PV.compT = null; PV.comp = null;
+  // (the keyboard's composition ends with it -- some browsers commit it then, in a compositionend
+  // that is not to be inserted again)
+  PV.compEnding = true;
+  try { if (kb && kb.value) kb.value = ''; } finally { PV.compEnding = false; }
+  PV.composing = false;
+}
 function onInput(e) {
-  if (e.isComposing) return;   // wait for the composition to finish
-  const kb = e.target, t = kb.value; kb.value = '';
+  const kb = e.target;
+  if (PV.compEnding) return;
+  if (e.type === 'compositionend') {
+    PV.composing = false;
+    compShow(kb.value);
+    clearTimeout(PV.compT); PV.compT = setTimeout(() => { if (!PV.composing) compDone(kb); }, 0);
+    return;
+  }
+  if (e.isComposing || PV.composing) { compShow(kb.value); return; }
+  // (after compositionend: the committed text, a key typed. Safari takes the composition out before
+  // it puts the committed text in: one diff, at the second)
+  if (PV.comp) { if (e.inputType !== 'deleteCompositionText') compDone(kb); return; }
+  const t = kb.value; kb.value = '';
   if (!t || !PV.caret) return;
   // LaTeX collapses spaces: a space next to a space would change nothing on the page. As in a word
   // processor it is shown: typed as ~ (a space TeX keeps; one character, one Backspace)
@@ -2927,9 +3015,16 @@ function wrapSel(pre, post) {
 function bindPages() {
   const box = $('#pages'); if (!box) return;
   const kb = $('#pkb');
+  if (!kb.dataset.bound) {
+  kb.dataset.bound = '1';
   kb.addEventListener('keydown', keyDown);
   kb.addEventListener('input', onInput);
+  kb.addEventListener('compositionstart', () => { PV.composing = true; clearTimeout(PV.compT); PV.compT = null; });
   kb.addEventListener('compositionend', onInput);
+  // (a phone's keyboard: Backspace with nothing in the field may come as an input event alone)
+  kb.addEventListener('beforeinput', (e) => {
+    if (e.inputType === 'deleteContentBackward' && !kb.value && !e.isComposing) { e.preventDefault(); keyDown({key: 'Backspace', preventDefault() {}}); }
+  });
   kb.addEventListener('copy', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); e.clipboardData.setData('text/plain', S.view.state.sliceDoc(r[0], r[1])); });
   kb.addEventListener('cut', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); e.clipboardData.setData('text/plain', S.view.state.sliceDoc(r[0], r[1])); replaceSel(''); });
   kb.addEventListener('paste', (e) => {
@@ -2937,6 +3032,7 @@ function bindPages() {
     const d = e.clipboardData, h = d.getData('text/plain') ? '' : d.getData('text/html');   // (a copy with HTML only: its text)
     pasteText(h ? new DOMParser().parseFromString(h, 'text/html').body.textContent : d.getData('text/plain'));
   });
+  }
   if (box.dataset.bound) return;
   box.dataset.bound = '1';
   box.addEventListener('mousedown', mouseDown);
@@ -2945,10 +3041,12 @@ function bindPages() {
   box.addEventListener('dblclick', dblClick);
   box.addEventListener('contextmenu', contextMenu);
   box.addEventListener('mouseleave', () => { clearTimeout(PV.tipT); tip(null); });
-  box.addEventListener('scroll', () => tip(null));
+  box.addEventListener('scroll', () => { tip(null); if (window.visualViewport && visualViewport.scale > 1.05) rezoom(); });
+  if (window.visualViewport) { visualViewport.addEventListener('resize', rezoom); visualViewport.addEventListener('scroll', rezoom); }
   // (the user's scrolling ends a glide, and closes the menu: a right-click near the edge may scroll)
   box.addEventListener('wheel', () => { PV.glide = null; closeMenu(); }, {passive: true});
   document.addEventListener('mousedown', (e) => { if (!e.target.closest('#pvmenu')) closeMenu(); });
   window.addEventListener('blur', () => closeMenu());
-  window.addEventListener('resize', () => { clearTimeout(PV.rsT); PV.rsT = setTimeout(pvBuild, 200); });
+  // (laid out again only when the pages' width changed: a phone's keyboard makes the window shorter)
+  window.addEventListener('resize', () => { clearTimeout(PV.rsT); PV.rsT = setTimeout(() => { if (pvWidth() !== PV.builtW) pvBuild(); else rezoom(); }, 200); });
 }

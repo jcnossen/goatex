@@ -125,6 +125,31 @@
   .gitmsg { font-size:12.5px; margin-top:4px; }
   .ws.nogit .git { display:none; }
   /* a project kept in this browser (localproj.js): its name renames on click; the file list takes drops */
+  /* a phone (narrow screen): the page the screen's width; the file list (and the commits) a drawer
+     over it, behind the Files (Git) button; Split: the source above the pages */
+  .narrowonly { display:none !important; }
+  @media (max-width: 700px) {
+    header { padding:6px 10px; gap:8px; }
+    header .crumb { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .ribbon { padding:4px 6px; gap:4px; overflow-x:auto; }
+    .ribbon > * { flex:none; }
+    .vbtn { min-width:0; padding:3px 8px; font-size:11px; }
+    .vbtn svg { width:22px; height:22px; }
+    .ribbon .sep { margin:4px 2px; }
+    .ribbon .stat, .ribbon .btn { white-space:nowrap; }
+    .ribbon .stat { font-size:12px; }
+    .narrowonly { display:flex !important; }
+    .ws { position:relative; }
+    .ws .side, .ws .git { display:none; }
+    .ws.showside .side, .ws.showgit .git { display:block; position:absolute; top:0; bottom:0; z-index:30; background:var(--bg);
+      width:min(82vw, 300px); box-shadow:0 4px 18px rgba(0,0,0,.25); }
+    .ws.showside .side { left:0; }
+    .ws.showgit .git { right:0; }
+    .ed { border-right:0; border-bottom:1px solid var(--line); }
+    .gutter { display:none; }
+    #pages { padding:8px; gap:10px; }
+    .pg .pnum { right:4px; bottom:2px; }
+  }
   .lpname { cursor:text; border-radius:6px; padding:1px 4px; color:var(--fg); }
   .lpname:hover, .lpname:focus { background:var(--hover); outline:none; }
   .lptools { display:flex; flex-wrap:wrap; gap:4px; margin:0 8px 6px; }
@@ -329,6 +354,8 @@ const S = {repo: null, info: null, file: null, view: null, doc: null, sending: f
            poll: null, saveT: null, sendT: null, curT: null, lastPara: null, lastSeen: -1, afterLoad: null};
 const BIN = /\.(png|jpe?g|gif|pdf|eps|svg|zip|gz|tar|ico|webp|tiff?|ps|mp4|mov)$/i;
 const ICON_DOC = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="3" width="18" height="26" rx="2"/><path d="M11 9h10M11 13h10M11 17h10M11 21h6"/></svg>`;
+const ICON_FILES = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 8a2 2 0 0 1 2-2h7l3 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
+const narrow = () => window.matchMedia('(max-width: 700px)').matches;
 const ICON_SPLIT = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="5" width="13" height="22" rx="2"/><rect x="17" y="5" width="13" height="22" rx="2"/><path d="M5 10l3 2-3 2M9 15h3M20 10h7M20 14h7M20 18h7M20 22h4"/></svg>`;
 
 function mode() { return localStorage.getItem('gtxMode') === 'split' ? 'split' : 'doc'; }
@@ -370,6 +397,7 @@ function layout(file) {
     : `/ <a href="#repo=${encodeURIComponent(S.repo)}" class="muted">${esc(S.info.title || S.repo)}</a> <span class="tag">${esc(S.info.branch)}</span>`;
   $('#main').innerHTML = `
   <div class="ribbon">
+    <button class="vbtn narrowonly" id="vfiles" title="The project's files">${ICON_FILES}Files</button>
     ${withDoc ? `<button class="vbtn ${m === 'doc' ? 'on' : ''}" id="vdoc" title="The document only: edit directly on the pages">${ICON_DOC}Document</button>
     <button class="vbtn ${m === 'split' ? 'on' : ''}" id="vsplit" title="LaTeX source next to the document">${ICON_SPLIT}Split</button>
     <span class="sep"></span>` : textOnly ? `<button class="vbtn" disabled title="Only for a LaTeX document: ${esc(file)} is shown as text">${ICON_DOC}Document</button>
@@ -421,13 +449,18 @@ function layout(file) {
   }
   if (!local) {
     $('#gtog').onclick = () => {
-      const ws = $('.ws'); ws.classList.toggle('nogit');
+      const ws = $('.ws');
+      if (narrow()) { ws.classList.remove('showside'); ws.classList.toggle('showgit'); return; }
+      ws.classList.toggle('nogit');
       localStorage.setItem('gtxGit', ws.classList.contains('nogit') ? '0' : '1');
       applyCols(); if ($('#pages')) pvRelayout();
     };
     $('#gcommit').onclick = gitCommit; $('#gpush').onclick = gitPush; $('#gpull').onclick = gitPull;
     gitRefresh(true);
   }
+  $('#vfiles').onclick = () => { const ws = $('.ws'); ws.classList.remove('showgit'); ws.classList.toggle('showside'); };
+  // (a drawer closes on a tap beside it)
+  $('.ws').addEventListener('pointerdown', (e) => { if (narrow() && !e.target.closest('.side, .git')) $('.ws').classList.remove('showside', 'showgit'); });
   applyCols();
   for (const el of document.querySelectorAll('.side .f:not(.bin)'))
     el.addEventListener('click', () => go(S.repo, el.dataset.f));
@@ -452,12 +485,23 @@ function applyCols(r) {
   const ws = $('.ws'); if (!ws) return;
   r = r ?? split();
   const pv = !!$('.pv'), docview = ws.classList.contains('docview') && pv;
+  if (narrow()) {   // (one column; Split: the source above the pages)
+    ws.style.gridTemplateColumns = 'minmax(0,1fr)';
+    ws.style.gridTemplateRows = pv && !docview ? 'minmax(0,2fr) minmax(0,3fr)' : 'minmax(0,1fr)';
+    return;
+  }
+  ws.style.gridTemplateRows = '';
   const cols = ['230px'];
   if (!docview) cols.push(pv ? `minmax(0,${r}fr)` : 'minmax(0,1fr)');
   if (pv) cols.push(docview ? 'minmax(0,1fr)' : `minmax(0,${1 - r}fr)`);
   if (!ws.classList.contains('nogit')) cols.push('270px');
   ws.style.gridTemplateColumns = cols.join(' ');
 }
+{ const mq = window.matchMedia('(max-width: 700px)'), f = () => {
+    const ws = $('.ws'); if (!ws) return;
+    ws.classList.remove('showside', 'showgit'); applyCols(); if ($('#pages')) pvRelayout();
+  };
+  mq.addEventListener ? mq.addEventListener('change', f) : mq.addListener(f); }
 function bindGutter() {
   const g = $('#gutter'); if (!g) return;
   g.addEventListener('dblclick', () => { localStorage.removeItem('gtxSplit'); applyCols(); pvRelayout(); });
