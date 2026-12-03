@@ -1603,11 +1603,45 @@ function blockStops(text, ws, al, sp, list) {
   if (item) {
     const re = /\\item(?:\[[^\]\n]*\])?([ \t]*)(?=\n[ \t]*(?:\\item|\\end|\n))/g;
     re.lastIndex = Math.max(0, minSo - 200);
-    for (let m; (m = re.exec(text)) && m.index <= maxSo;) {
-      if (escaped(text, m.index)) continue;
+    const used = new Set();
+    // (a line of the page with only generated words on it: a bullet with no text after it)
+    const lone = (k) => {
+      let j = k; while (j > 0 && ws[j - 1].line === ws[k].line) j--;
+      for (; j < ws.length && ws[j].line === ws[k].line; j++) if (al[j] >= 0) return false;
+      return true;
+    };
+    // (a bullet TeX does not say comes from the \item -- beamer's --: the first lone bullet below the
+    // text before the item, above the text after it, at that text's left edge)
+    const bulletOf = (m) => {
+      const i0 = from(m.index), gP = i0 > 0 ? G[i0 - 1] : null; if (!gP) return null;
+      const i1 = from(m.index + m[0].length), gN = i1 < G.length ? G[i1] : null;
+      if (!gN && text.slice(gP.so, m.index).replace(/\\item(?:\[[^\]\n]*\])?|\s/g, '').length > 4) return null;
+      // (the item text's left edge: on the line before -- after, when the list starts here)
+      // (the list starts here: the next item's when that is in this list; else indented from the line before)
+      const starts = /\\begin\{/.test(text.slice(gP.so, m.index));
+      const ref = starts && gN && !/\\(?:begin|end)\{/.test(text.slice(m.index, gN.so)) ? gN : gP;
+      const h = gP.y1 - gP.y0, ln = ws[ref.k].line, ind = starts && ref === gP ? 4 * h : 0;
+      let j = ref.k; while (j > 0 && ws[j - 1].line === ln) j--;
+      while (j < ws.length && ws[j].line === ln && al[j] < 0) j++;
+      const tx = j < ws.length && ws[j].line === ln ? ws[j].x0 : ws[ref.k].x0;
+      let best = -1;
+      for (let k = 0; k < ws.length; k++) {
+        const u = ws[k];
+        if (al[k] >= 0 || used.has(k) || u.v <= gP.v + 0.5 * h || (gN ? u.v >= gN.v - 0.5 * h : u.v > gP.v + 8 * h)) continue;
+        if (u.x1 > tx + ind + 0.5 * h || u.x0 < tx - 6 * h || !lone(k)) continue;
+        if (best < 0 || u.v < ws[best].v) best = k;
+      }
+      if (best < 0) return null;
+      used.add(best);
+      const u = ws[best];
+      return {x1: u.x1, v: u.v, y0: u.y0, y1: u.y1, k: best};
+    };
+    for (let m; (m = re.exec(text)) && m.index <= maxSo + 500;) {
+      if (escaped(text, m.index) || inComment(text, m.index)) continue;
       const lab = within(m.index, m.index + m[0].length).filter((g) => al[g.k] < 0);   // (its bullet: made by \item)
-      if (!lab.length) continue;
-      let b = lab[0]; for (const g of lab) if (g.x1 > b.x1) b = g;
+      let b = lab.length ? lab[0] : bulletOf(m);
+      if (!b) continue;
+      for (const g of lab) if (g.x1 > b.x1) b = g;
       // (its text would start where another item's does: as far from its own label)
       let gap = (b.y1 - b.y0) * 0.5;
       for (let k = 0; k + 1 < ws.length; k++) if (al[k] < 0 && al[k + 1] >= 0 && ws[k].t === ws[b.k].t && ws[k + 1].line === ws[k].line && k !== b.k) { gap = ws[k + 1].x0 - ws[k].x1; break; }
@@ -2011,31 +2045,45 @@ async function drawCaret(scroll) {
     formulaPeek();
     return;
   }
-  const want = PV.caret.offset, near = PV.caret.p || (PV.cd && PV.cd.p);
+  const want = PV.caret.offset, near = PV.caret.p || (PV.cd && PV.cd.p), text = docText();
+  // (on a line of the source with nothing on it -- a new paragraph Enter made, not typed in yet --:
+  // a line of its own on the page, below what comes before it)
+  const item = emptyItem(text, want);
+  if (!item && blankLine(text, want)) { const vp = virtualAt(want, near || 1); if (vp) { showVirtual(vp, scroll); return; } }
+  // (spaces typed at a line's end -- before a line end, markup, the paragraph's end --: the page has
+  // no glyph for them, TeX drops them there; the caret goes on by a space for each, as a word
+  // processor shows it: drawn at the text before them, moved on)
+  let at = want, sp = 0;
+  if (!item && !/^[^\s\\{}$%]/.test(text.slice(want, want + 1))) {
+    let a = want;
+    while (a > 0 && (text[a - 1] === ' ' || text[a - 1] === '\t' || (text[a - 1] === '~' && !escaped(text, a - 1)))) a--;
+    // (not where TeX sets them otherwise or not at all: a line's indent, after a command's name, in a
+    // formula, verbatim, a URL; not where the page has a stop of their own: a space before a citation)
+    const ls = text.lastIndexOf('\n', a - 1) + 1;
+    const plain = a < want && text.slice(ls, a).trim() && !(/\\[A-Za-z@]+$/.test(text.slice(Math.max(ls, a - 40), a)) && text[a] !== '~')
+      && !/\\(?:url|path|href|nolinkurl)\{[^}\n]*$/.test(text.slice(ls, a)) && !inMath(text, want) && !VERB_ENV.test(envAt(text, want));
+    const g0 = plain ? gapStopAt(want, near || 1) : null;
+    if (plain && !(g0 && g0.s.o === want)) { at = a; sp = (text.slice(a, want).match(/~|[ \t]+/g) || []).length; }
+  }
   // synchronous fast path when the caret's page is already parsed (zero microtask delay on keystrokes)
   // between words (after a ";", after a citation): its stop there (pageStops)
   // (also in a word the page shows elsewhere than its alignment: a formula's letter)
-  // (on a line of the source with nothing on it -- a new paragraph Enter made, not typed in yet --:
-  // a line of its own on the page, below what comes before it)
-  const vp = blankLine(docText(), want) ? virtualAt(want, near || 1) : null;
-  if (vp) {
-    PV.nearHint = null; PV.caret.p = vp.p; PV.cd = vp;
-    paintCaret();
-    if (scroll) scrollToPage(vp.p, vp.y0 * pageScale(vp.p));
-    return;
-  }
-  const toks = srcTokens(), ti = tokIndexAt(toks, want), tk = toks[ti];
-  const gs = gapStopAt(want, near || 1, tk && tk.s <= want && want <= tk.e ? ti : -1);
+  const toks = srcTokens(), ti = tokIndexAt(toks, at), tk = toks[ti];
+  let gs = gapStopAt(at, near || 1, tk && tk.s <= at && at <= tk.e ? ti : -1);
+  if (gs && item && gs.s.o !== want) gs = null;   // (an empty item: its own stop, after its bullet -- not the text before it)
   if (gs) {
     const w = pageWords(gs.pg)[gs.s.k];
     PV.nearHint = null; PV.caret.p = gs.p;
-    PV.cd = {p: gs.p, x: gs.s.x, y0: gs.s.y0, y1: gs.s.y1, v: gs.s.v, f: w.f, h: PV.hashes[gs.p], nx: w.nx, m: w.m};
+    PV.cd = {p: gs.p, x: gs.s.x + sp * spaceWidth(gs.pg, gs.s.k, gs.s), y0: gs.s.y0, y1: gs.s.y1, v: gs.s.v, f: w.f, h: PV.hashes[gs.p], nx: w.nx, m: w.m};
     schedulePrep();
     paintCaret();
     if (scroll) scrollToPage(gs.p, gs.s.y0 * pageScale(gs.p));
     return;
   }
-  const pos = posOfSync(want, near) || await posOf(want, near);
+  // (an empty item the page has no stop for yet -- its bullet not typeset yet, or one TeX does not
+  // say comes from \item --: where its text would start, on the line below the item before it)
+  if (item) { const vp = virtualAt(want, near || 1, true); if (vp) { showVirtual(vp, scroll); return; } }
+  const pos = posOfSync(at, near) || await posOf(at, near);
   if (!PV.caret || PV.caret.offset !== want) return;   // moved meanwhile
   PV.nearHint = null;
   if (!pos) {   // not visible on the pages (math, a macro, ...): keep the last one if it is near
@@ -2044,10 +2092,45 @@ async function drawCaret(scroll) {
   }
   PV.caret.p = pos.p;
   const g = xyOf(pos.pg, pos.k, pos.c);
-  PV.cd = {p: pos.p, x: g.x, y0: g.y0, y1: g.y1, v: g.v, f: g.f, h: PV.hashes[pos.p], nx: g.w.nx, m: g.w.m};
+  PV.cd = {p: pos.p, x: g.x + (sp ? sp * spaceWidth(pos.pg, pos.k, g) : 0), y0: g.y0, y1: g.y1, v: g.v, f: g.f, h: PV.hashes[pos.p], nx: g.w.nx, m: g.w.m};
   schedulePrep();
   paintCaret();
   if (scroll) scrollToPage(pos.p, g.y0 * pageScale(pos.p));
+}
+function showVirtual(vp, scroll) {
+  PV.nearHint = null; PV.caret.p = vp.p; PV.cd = vp;
+  paintCaret();
+  if (scroll) scrollToPage(vp.p, vp.y0 * pageScale(vp.p));
+}
+// a space's width on the page at word k's line: the gap between its words (their median), or a third
+// of the type's height
+function spaceWidth(pg, k, s) {
+  const ws = pageWords(pg), w = ws[k], h = (s.y1 - s.y0) || (w ? w.y1 - w.y0 : 0);
+  if (!w) return 0.33 * h;
+  const gaps = [];
+  for (let j = Math.max(1, k - 30); j < Math.min(ws.length, k + 30); j++) {
+    if (ws[j].line === w.line && ws[j - 1].line === w.line) { const d = ws[j].x0 - ws[j - 1].x1; if (d > 0.15 * h && d < h) gaps.push(d); }
+  }
+  gaps.sort((u, v) => u - v);
+  return gaps.length ? gaps[gaps.length >> 1] : 0.33 * h;
+}
+// an item with nothing in it: "\item" (or "\item[..]") alone on its source line, the next line another
+// item, the list's end or a blank line (not an item whose text starts on the next line) -- matched from
+// the line end before it, its trailing blanks too
+const emptyItemRe = (f = 'g') => new RegExp(String.raw`\n[ \t]*\\item(?:\[[^\]\n]*\])?[ \t]*(?=\n[ \t]*(?:\\item|\\end|\n|$)|$)`, f);
+// is offset o in an item with nothing in it?
+function emptyItem(text, o) {
+  const ls = text.lastIndexOf('\n', o - 1); if (ls < 0) return false;
+  const re = emptyItemRe('y'); re.lastIndex = ls;
+  const m = re.exec(text);
+  return !!m && o >= ls + m[0].replace(/[ \t]+$/, '').length && o <= ls + m[0].length;
+}
+// the empty items in text whose line starts at or after lo and that end before hi: [{s, e}] (e: after
+// "\item " -- where the caret goes); only text a little past hi is scanned
+function emptyItemsIn(text, lo, hi) {
+  const re = emptyItemRe(), sl = text.slice(lo, Math.min(text.length, hi + 200)), out = [];
+  for (let m; (m = re.exec(sl)) && lo + m.index + m[0].length < hi;) out.push({s: lo + m.index, e: lo + m.index + m[0].length});
+  return out;
 }
 
 // is offset o on a line of text with nothing but spaces?
@@ -2057,7 +2140,9 @@ function blankLine(text, o) {
 }
 // where a caret at o shows when the page has nothing there yet (an empty paragraph): a line below the
 // last stop before o, at the left edge of the lines around it -- {p, x, y0, y1, v, ...} as PV.cd, or null
-function virtualAt(o, near) {
+// (item: o in an item with nothing in it -- at the left edge of the item text before it, a line below
+// it for each empty item before o too)
+function virtualAt(o, near, item) {
   let best = null;
   for (const p of [near, near - 1, near + 1]) {
     if (!p || p < 1 || p > PV.pages) continue;
@@ -2074,12 +2159,35 @@ function virtualAt(o, near) {
   const wb = ws[b.k]; if (!wb) return null;
   const h = b.y1 - b.y0;
   let x = lineStart(b.k);
-  if (a && ws[a.k] && a.v > b.v && a.v - b.v < 8 * h) x = Math.min(x, lineStart(a.k));
+  const text = docText();
+  if (item) {
+    // (the item text's edge: the first word of the source on the line of the item before -- of the
+    // item after when the list starts here; past an empty item's bullet when that line has none)
+    const al = alignPage(pg);
+    const textStart = (k) => {
+      const ln = ws[k].line; let j = k; while (j > 0 && ws[j - 1].line === ln) j--;
+      while (j < ws.length && ws[j].line === ln && al[j] < 0) j++;
+      return j < ws.length && ws[j].line === ln ? ws[j].x0 : null;
+    };
+    // (\item[Foo] whose label is the source's: on the label's line, after it)
+    const ls = text.lastIndexOf('\n', o - 1);
+    if (b.o > ls && /\\item\[/.test(text.slice(ls, o)))
+      return {p, x: b.x + spaceWidth(pg, b.k, b), y0: b.y0, y1: b.y1, v: b.v, f: wb.f, h: PV.hashes[p], nx: null, m: wb.m, virt: true};
+    if (/\\begin\{/.test(text.slice(b.o, o))) {
+      // (the list starts here: the next item's text if it is in this list, else indented from the text before)
+      const xa = a && ws[a.k] && a.v > b.v && !/\\(?:begin|end)\{/.test(text.slice(o, a.o)) ? textStart(a.k) : null, xb = textStart(b.k);
+      x = xa !== null ? xa : (xb !== null ? xb : x) + 2.5 * h;
+    } else { const xb = textStart(b.k); x = xb !== null ? xb : b.x; }
+  } else if (a && ws[a.k] && a.v > b.v && a.v - b.v < 8 * h) x = Math.min(x, lineStart(a.k));
   // (the line after: the page's own distance between lines)
   const vs = [...new Set(ws.map((w) => Math.round(w.v)))].sort((u, w) => u - w), ds = [];
   for (let i = 1; i < vs.length; i++) { const d = vs[i] - vs[i - 1]; if (d > 0.8 * h && d < 2.5 * h) ds.push(d); }
   ds.sort((u, w) => u - w);
-  const skip = ds.length ? ds[ds.length >> 1] : 1.2 * h, v = b.v + skip;
+  const skip = ds.length ? ds[ds.length >> 1] : 1.2 * h;
+  // (other empty items between: a line each)
+  let n = 0;
+  if (item) n = emptyItemsIn(text, b.o, text.lastIndexOf('\n', o - 1) + 1).length;
+  const v = b.v + skip * (1 + n);
   return {p, x, y0: v - (b.v - b.y0), y1: v + (b.y1 - b.v), v, f: wb.f, h: PV.hashes[p], nx: null, m: wb.m, virt: true};
 }
 
@@ -2305,6 +2413,34 @@ function citeStop(pg, w, x, dir) {
 }
 
 // source offset at a mouse event, in the open file; {remote} for another file
+// a click on a line with no text of the source, by text that has: an empty item there (Enter's, not
+// typed in yet -- the caret drawn there by virtualAt) -- as offsetAt, or null
+function emptyLineAt(h) {
+  const ws = pageWords(h.pg), al = alignPage(h.pg);
+  const k = wordNearest(h.pg, h.x, h.y, (j) => al[j] >= 0); if (k < 0) return null;
+  const w = ws[k], lh = w.y1 - w.y0;
+  if (h.y >= w.y0 - 0.3 * lh && h.y <= w.y1 + 0.3 * lh) return null;
+  // (the source between the text above the click and the text below it)
+  const L = pageStops(h.pg); let lo = -1, hi = Infinity;
+  if (w.v < h.y) { for (const s of L) if (ws[s.k] && ws[s.k].line === w.line) lo = Math.max(lo, s.o); for (const s of L) if (s.o > lo) hi = Math.min(hi, s.o); }
+  else { for (const s of L) if (ws[s.k] && ws[s.k].line === w.line) hi = Math.min(hi, s.o); for (const s of L) if (s.o < hi) lo = Math.max(lo, s.o); }
+  const text = docText();
+  if (lo < 0) return null;
+  if (hi === Infinity) hi = Math.min(text.length, lo + 2000);
+  // (only items: an empty paragraph -- blank lines -- TeX sets as nothing, a click under a paragraph is
+  // at its end; and only the empty items right after the text above, nothing else between)
+  const cands = [];
+  for (const {e: o} of emptyItemsIn(text, lo, hi)) {
+    if (text.slice(lo, o).replace(/\\item(?:\[[^\]\n]*\])?|\s|[.,;:!?)\]}'"]/g, '').length > 2) break;
+    cands.push(o);
+  }
+  for (const o of cands) {
+    const vp = virtualAt(o, h.p, true);
+    if (vp && vp.p === h.p && h.y >= vp.y0 - 0.4 * lh && h.y <= vp.y1 + 0.4 * lh && h.x >= vp.x - 4 * lh)
+      return {offset: o, p: h.p, near: {p: h.p, x: vp.x, v: vp.v}};
+  }
+  return null;
+}
 async function offsetAt(e, allowRemote) {
   const h = await hit(e); if (!h) return null;
   const ws = pageWords(h.pg);
@@ -2327,6 +2463,8 @@ async function offsetAt(e, allowRemote) {
   for (const s of pageStops(h.pg)) {
     if (s.disp && h.y >= s.disp.y0 && h.y <= s.disp.y1 && h.x > s.disp.xc + SP_PER_BP && h.x <= s.disp.xr + 4 * SP_PER_BP) return {offset: s.o, p: h.p, near: {p: h.p, x: s.x, v: s.v}};
   }
+  const el = emptyLineAt(h);
+  if (el) return el;
   const k = wordNear(h.pg, h.x, h.y);
   if (k < 0) return nearest();
   if (alignPage(h.pg)[k] === GEN) {   // (text a command made, a citation's: the caret before or after the command)
@@ -3551,7 +3689,14 @@ async function lineTarget(dir, edge) {
     if (edge) return null;
     const pg = pageNow(PV.hashes[PV.cd.p]), L = pg ? pageStops(pg) : [], o = PV.caret.offset;
     const s = dir < 0 ? L.filter((x) => x.o < o).pop() : L.find((x) => x.o > o);
-    return s ? s.o : null;
+    if (!s) return null;
+    // (on that line: the stop nearest the caret's x -- not the next item's bullet)
+    const ws = pageWords(pg), ln = ws[s.k] ? ws[s.k].line : -1;
+    let best = s;
+    for (const t of L) if (ws[t.k] && ws[t.k].line === ln && (dir < 0 ? t.o < o : t.o > o) && Math.abs(t.x - PV.cd.x) < Math.abs(best.x - PV.cd.x)) best = t;
+    // (another empty item between: to it first)
+    const ei = emptyItemIn(docText(), Math.min(o, best.o), Math.max(o, best.o), dir);
+    return ei >= 0 ? ei : best.o;
   }
   if (edge) {
     const pos = await posOf(PV.caret.offset, PV.cd && PV.cd.p); if (!pos) return null;
@@ -3594,8 +3739,12 @@ async function lineTarget(dir, edge) {
   }
   if (!r) return null;
   // (an empty paragraph between here and there -- Enter's, not typed in yet --: to it first)
-  const ep = emptyPara(text, Math.min(PV.caret.offset, r.o), Math.max(PV.caret.offset, r.o));
+  const lo = Math.min(PV.caret.offset, r.o), hi = Math.max(PV.caret.offset, r.o);
+  const ep = emptyPara(text, lo, hi);
   if (ep >= 0) return ep;
+  // (an item with nothing in it: to it, after its \item)
+  const ei = emptyItemIn(text, lo, hi, dir);
+  if (ei >= 0) return ei;
   PV.caret.p = p2; PV.vgoal = {o: r.o, x: gx, text};
   return r.o;
 }
@@ -3616,6 +3765,12 @@ function emptyPara(text, lo, hi) {
   if (!m) return -1;
   const runs = m[1].split('\n').length - 1, first = lo + m.index + 1;
   return runs >= 3 ? text.indexOf('\n', first) + 1 : first;
+}
+// an item with nothing in it on a line of its own in text between lo and hi (not the line lo is on):
+// the offset after its "\item " (the one nearest the caret: going down, the first), or -1
+function emptyItemIn(text, lo, hi, dir) {
+  const L = emptyItemsIn(text, lo, hi);
+  return L.length ? (dir > 0 ? L[0] : L[L.length - 1]).e : -1;
 }
 
 // word boundaries for Ctrl+arrows: starts of the words that show on the page
