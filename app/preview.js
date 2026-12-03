@@ -2584,40 +2584,73 @@ function formulaBox(p, sp, st) {
   hl.className = 'fhl'; box.className = 'fbox';
   const f = {p, a: sp.a, s: sp.s, len: sp.e - sp.s, tail: sp.b - sp.e, box, hl, el, editing: false};
   // where it is on the page: its stops near st (again once the page shows it changed)
+  // (a rectangle per line: inline math TeX broke across lines is two pieces, as a selection is, not
+  // one box around both lines and the words beside it)
+  f.more = [];
   f.place = (first) => {
     const pg2 = pageNow(PV.hashes[p]) || pg, k = pageScale(p), a = f.a, b = f.s + f.len + f.tail;
-    let x0 = st.x, x1 = st.x, y0 = st.y0, y1 = st.y1, n = 0;
+    const ws = pageWords(pg2), rows = new Map();   // line -> {x0, x1, y0, y1, v}
+    const add = (line, gx0, gx1, gy0, gy1, v) => {
+      const R = rows.get(line);
+      if (!R) rows.set(line, {x0: gx0, x1: gx1, y0: gy0, y1: gy1, v});
+      else { R.x0 = Math.min(R.x0, gx0); R.x1 = Math.max(R.x1, gx1); R.y0 = Math.min(R.y0, gy0); R.y1 = Math.max(R.y1, gy1); }
+    };
+    // (only inline math -- $...$, \(...\) -- is split by line: in a display, a fraction's numerator
+    // and denominator are lines of their own to pageWords, not TeX's lines)
+    const open = docText().slice(f.a, f.s), inline = open === '$' || open === '\\(';
+    const lineOf = (w) => (inline && w && w.line !== undefined ? w.line : 'x');
     for (const t of pageStops(pg2)) {
       if (t.o < a || t.o > b || Math.abs(t.v - st.v) > 120 * SP_PER_BP) continue;
-      if (!n++) { x0 = x1 = t.x; y0 = t.y0; y1 = t.y1; }
-      x0 = Math.min(x0, t.x); x1 = Math.max(x1, t.x); y0 = Math.min(y0, t.y0); y1 = Math.max(y1, t.y1);
+      const w = ws[t.k]; add(lineOf(w), t.x, t.x, t.y0, t.y1, w ? w.lv : t.v);
     }
     // (and the ink of every glyph and rule TeX says comes from the formula: the stops are where a
     // caret goes -- a fraction's numerator, a superscript, a radical or a fraction bar reach past them)
     // (only what its LaTeX makes: an equation's number comes from its \end{equation})
     const sp = srcPg(pg2), near = (v) => Math.abs(v - st.v) <= 120 * SP_PER_BP, ia = f.s, ib = f.s + f.len;
     if (sp) {
-      const add = (gx0, gx1, gy0, gy1) => {
-        if (!n++) { x0 = gx0; x1 = gx1; y0 = gy0; y1 = gy1; }
-        x0 = Math.min(x0, gx0); x1 = Math.max(x1, gx1); y0 = Math.min(y0, gy0); y1 = Math.max(y1, gy1);
-      };
-      for (const w of pageWords(pg2)) {
+      for (const w of ws) {
         if (!w.ops || !near(w.v)) continue;
         const nx = w.nx && w.nx.length === w.ops.length + 1 ? w.nx : null;
         for (let i = 0; i < w.ops.length; i++) {
           const o = srcOff(sp, w.ops[i]);
-          if (o >= ia && o < ib) add(nx ? nx[i] : w.x0, nx ? nx[i + 1] : w.x1, w.y0, w.y1);
+          if (o >= ia && o < ib) add(lineOf(w), nx ? nx[i] : w.x0, nx ? nx[i + 1] : w.x1, w.y0, w.y1, w.lv);
         }
       }
       for (const op of pg2.ops) {
         if (op.t !== 'r' || !near(op.v)) continue;
         const o = srcOff(sp, op);
-        if (o >= ia && o < ib) add(op.h, op.h + op.w, op.v - op.ht, op.v);
+        if (o < ia || o >= ib) continue;
+        // (a rule -- a fraction bar, a radical's -- on the line whose baseline is nearest)
+        let line = 'x', dv = Infinity;
+        for (const [l, R] of rows) if (R.v !== undefined && Math.abs(R.v - op.v) < dv) { dv = Math.abs(R.v - op.v); line = l; }
+        add(line, op.h, op.h + op.w, op.v - op.ht, op.v, op.v);
       }
     }
-    if (!n && !first) return;
-    Object.assign(hl.style, {left: (x0 * k - 3) + 'px', top: (y0 * k - 3) + 'px', width: ((x1 - x0) * k + 6) + 'px', height: ((y1 - y0) * k + 6) + 'px'});
-    if (first) Object.assign(box.style, {left: Math.max(4, Math.min(el.clientWidth - 260, x0 * k - 6)) + 'px', top: (y1 * k + 8) + 'px'});
+    if (!rows.size) {
+      if (!first) return;
+      rows.set('x', {x0: st.x, x1: st.x, y0: st.y0, y1: st.y1});
+    }
+    // (pieces that overlap in height are one: an inline \displaystyle fraction's parts)
+    const list = [];
+    for (const R of [...rows.values()].sort((u, w) => u.y0 - w.y0)) {
+      const L = list[list.length - 1];
+      if (L && R.y0 < L.y1) { L.x0 = Math.min(L.x0, R.x0); L.x1 = Math.max(L.x1, R.x1); L.y1 = Math.max(L.y1, R.y1); }
+      else list.push(R);
+    }
+    while (f.more.length < list.length - 1) { const m = document.createElement('div'); m.className = 'fhl'; el.append(m); f.more.push(m); }
+    while (f.more.length > list.length - 1) f.more.pop().remove();
+    list.forEach((R, i) => Object.assign((i ? f.more[i - 1] : hl).style,
+      {left: (R.x0 * k - 3) + 'px', top: (R.y0 * k - 3) + 'px', width: ((R.x1 - R.x0) * k + 6) + 'px', height: ((R.y1 - R.y0) * k + 6) + 'px'}));
+    const last = list[list.length - 1];
+    // (the box under the formula's last line, from where that starts; kept on the page: f.keepIn)
+    // (at least 260 px of room: the view's width is its text's, wrapped at the page's edge)
+    if (first) { Object.assign(box.style, {left: Math.max(4, Math.min(el.clientWidth - 260, last.x0 * k - 6)) + 'px', top: (last.y1 * k + 8) + 'px'}); f.keepIn(); }
+  };
+  // (its right edge on the page as it grows -- the LaTeX box widens with the formula --: else the
+  // pages scroll sideways and its end is cut off)
+  f.keepIn = () => {
+    const w = box.offsetWidth || 260, l = parseFloat(box.style.left) || 0;
+    if (l + w > el.clientWidth - 4) box.style.left = Math.max(4, el.clientWidth - 4 - w) + 'px';
   };
   f.replace = () => { clearTimeout(f.again); f.again = setTimeout(() => { if (PV.fb === f) f.place(false); }, 700); };
   el.append(hl, box);
@@ -2643,6 +2676,7 @@ function formulaView(f, text, c) {
   const src = text.slice(f.s, f.s + f.len);
   f.c = Math.max(0, Math.min(src.length, c));
   f.view.innerHTML = esc(src.slice(0, f.c)) + '<span class="fcar"></span>' + esc(src.slice(f.c));
+  if (f.keepIn) f.keepIn();
 }
 // the character offset in v's text at a mouse event (null: not known)
 function viewOffset(v, e) {
@@ -2671,6 +2705,7 @@ function formulaEdit(f, c) {
   const fit = () => {
     ta.style.height = 'auto'; ta.style.height = Math.min(220, ta.scrollHeight + 2) + 'px';
     ta.style.width = Math.max(240, Math.min(f.el.clientWidth - 16, (Math.max(...ta.value.split('\n').map(l => l.length)) + 3) * 7.6)) + 'px';
+    f.keepIn();
   };
   f.put = (v) => {   // (the formula's LaTeX in the source: edit() needs a caret in this file)
     if (!PV.caret || PV.caret.file !== S.file) PV.caret = {offset: f.s, p: f.p, file: S.file};
@@ -2703,7 +2738,7 @@ function openFormula(p, sp) {
 function formulaHide() {
   const f = PV.fb; if (!f) return;
   PV.fb = null; clearTimeout(f.again);
-  f.box.remove(); f.hl.remove();
+  f.box.remove(); f.hl.remove(); for (const m of f.more || []) m.remove();
 }
 
 // out of the box: 'after' the formula (done), or back on the 'page' where the caret was in the box
