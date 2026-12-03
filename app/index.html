@@ -1,0 +1,785 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GOATeX</title>
+<link rel="icon" href="/static/goat.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/goat-180.png">
+<link rel="manifest" href="/static/site.webmanifest">
+<meta name="theme-color" content="#d9c7a3">
+<style>
+  :root { --fg:#1d1d1f; --muted:#6e6e73; --line:#e3e3e8; --bg:#fafafa; --card:#fff; --hover:#f0f0f4; --sel:#e6eeff; --accent:#2f6feb; --err:#c0392b; --ok:#1f8a4c; --desk:#e9e9ee; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#ececf1; --muted:#9a9aa3; --line:#2c2c33; --bg:#141417; --card:#1c1c21; --hover:#25252b; --sel:#26324d; --accent:#5b8cff; --err:#ff6b5b; --ok:#4cc27e; --desk:#0f0f12; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height:100%; overflow:hidden; }
+  body { margin:0; font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:12px; padding:9px 18px; border-bottom:1px solid var(--line); flex:none; }
+  header h1 { font-size:16px; margin:0; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; }
+  header h1 .logo { width:22px; height:22px; }
+  #privlink { position:fixed; left:8px; bottom:4px; z-index:20; font:11px system-ui,sans-serif; color:var(--muted,#888); opacity:.7; text-decoration:none; }
+  #privlink:hover { opacity:1; text-decoration:underline; }
+  header .crumb { color:var(--muted); }
+  header .sp { flex:1; }
+  header img { width:26px; height:26px; border-radius:50%; vertical-align:middle; }
+  main { flex:1; min-height:0; display:flex; flex-direction:column; }
+  .page { max-width:780px; margin:36px auto; padding:0 20px; width:100%; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:26px; }
+  .btn { display:inline-flex; align-items:center; gap:6px; padding:7px 14px; border-radius:8px; border:1px solid var(--line);
+         background:var(--card); color:var(--fg); text-decoration:none; font: inherit; font-weight:500; cursor:pointer; }
+  .btn.primary { background:var(--fg); color:var(--bg); border-color:var(--fg); }
+  .btn.small { padding:3px 10px; font-size:13px; }
+  .btn:disabled { opacity:.45; cursor:default; }
+  .muted { color:var(--muted); } .err { color:var(--err); } .ok { color:var(--ok); }
+  .row { display:flex; gap:8px; margin:14px 0; }
+  .row input { flex:1; padding:9px 12px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--fg); font:inherit; }
+  ul { list-style:none; margin:0; padding:0; }
+  li.item { display:flex; align-items:baseline; gap:10px; padding:9px 8px; border-bottom:1px solid var(--line); cursor:pointer; border-radius:6px; }
+  li.item:hover, li.item:focus { background:var(--hover); outline:none; }
+  li .name { font-weight:500; }
+  li .meta { margin-left:auto; font-size:12.5px; white-space:nowrap; }
+  .tag { font-size:12px; border:1px solid var(--line); border-radius:6px; padding:0 6px; color:var(--muted); }
+
+  /* ribbon */
+  .ribbon { display:flex; align-items:center; gap:6px; padding:6px 14px; border-bottom:1px solid var(--line); background:var(--card); flex:none; }
+  .vbtn { display:flex; flex-direction:column; align-items:center; gap:2px; padding:5px 12px 4px; border-radius:8px; border:1px solid transparent;
+          background:none; color:var(--fg); font: 12px/1.2 inherit; cursor:pointer; min-width:74px; }
+  .vbtn svg { width:30px; height:30px; }
+  .vbtn:hover { background:var(--hover); }
+  .vbtn:disabled { opacity:.35; cursor:default; }
+  .vbtn:disabled:hover { background:none; }
+  .vbtn.on { background:var(--sel); border-color:var(--accent); color:var(--accent); }
+  .ribbon .sep { width:1px; align-self:stretch; background:var(--line); margin:4px 8px; }
+  .ribbon .sp { flex:1; }
+  .ribbon .stat { font-size:13px; }
+
+  /* workspace */
+  .ws { display:grid; flex:1; min-height:0; grid-template-rows:minmax(0,1fr); overflow:hidden; }
+  .ws > * { min-height:0; }
+  .side { border-right:1px solid var(--line); overflow:auto; padding:12px 8px; }
+  .side h3, .git h3 { font-size:11.5px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:14px 8px 6px; }
+  .side h3:first-child, .git h3:first-child { margin-top:2px; }
+  .f { padding:4px 8px; border-radius:6px; cursor:pointer; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .f:hover { background:var(--hover); }
+  .f.cur { background:var(--sel); }
+  .f.doc { font-weight:600; }
+  .f.bin { color:var(--muted); cursor:default; }
+  .f.bin:hover { background:none; }
+  .ed { display:flex; flex-direction:column; min-width:0; border-right:1px solid var(--line); }
+  .ws.docview .ed { display:none; }
+  .bar { display:flex; align-items:center; gap:10px; padding:6px 12px; border-bottom:1px solid var(--line); font-size:13px; flex:none; min-height:36px; }
+  .bar .sp { flex:1; }
+  #cm { flex:1; min-height:0; }
+  #cm .cm-editor { height:100%; }
+  #cm .cm-scroller { font: 13.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .pv { display:flex; flex-direction:column; min-width:0; background:var(--desk); position:relative; }
+  #pages { flex:1; overflow:auto; padding:20px; display:flex; flex-direction:column; align-items:center; gap:18px; outline:none; position:relative; }
+  .pg { position:relative; background:#fff; box-shadow: 0 1px 6px rgba(0,0,0,.2); flex:none; cursor:text; user-select:none; }
+  .pg .fhl { position:absolute; border:1px dashed #3b7ddd; border-radius:3px; background:rgba(59,125,221,.06); pointer-events:none; z-index:4; }
+  .pg .fbox { position:absolute; z-index:5; background:#fff; border:1px solid #3b7ddd; border-radius:6px; padding:4px; box-shadow:0 3px 12px rgba(0,0,0,.18); cursor:auto; user-select:text; }
+  .pg .fbox textarea { display:block; box-sizing:border-box; border:none; outline:none; resize:none; font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; color:#1d1d1f; background:transparent; padding:2px 4px; }
+  .pg .fbox .fhint { font:11px system-ui,sans-serif; color:#888; padding:2px 4px 0; }
+  .pg canvas { width:100%; height:100%; display:block; }
+  .pg .pnum { position:absolute; right:-34px; bottom:0; font-size:11px; color:var(--muted); }
+  .pg .sel > div { position:absolute; background:rgba(47,111,235,.28); pointer-events:none; }
+  .pg .echo { position:absolute; white-space:pre; pointer-events:none; color:#000; background:rgba(255,236,140,.55);
+              font-family:"Latin Modern Roman","CMU Serif","Times New Roman",Times,serif; }
+  .pg .echo:empty { display:none; }
+  .kb { position:absolute; width:2px; height:1.2em; padding:0; border:0; margin:0; opacity:0; resize:none; overflow:hidden;
+        font-size:16px; z-index:-1; pointer-events:none; caret-color:transparent; }
+  .caret { position:absolute; width:2px; background:#111; display:none; pointer-events:none; animation: blink 1.05s steps(1) infinite; }
+  #pages:not(:focus-within) .caret { background:#888; animation:none; }
+  #pvtip { position:fixed; z-index:50; max-width:420px; background:var(--card); color:var(--fg); border:1px solid var(--line);
+           border-radius:8px; padding:7px 10px; font-size:13px; box-shadow:0 4px 14px rgba(0,0,0,.18); pointer-events:none; display:none; }
+  #pvtip .old, #pvmenu .old { font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; background:var(--hover); border-radius:4px; padding:0 3px; }
+  #pvtip .hint { color:var(--muted); font-size:12px; margin-top:4px; }
+  #pvnote { position:fixed; z-index:61; max-width:420px; background:var(--card); color:var(--fg); border:1px solid var(--line);
+            border-radius:8px; padding:7px 10px; font-size:13px; box-shadow:0 4px 14px rgba(0,0,0,.18); pointer-events:none; display:none; }
+  #pvmenu { position:fixed; z-index:60; min-width:220px; max-width:380px; background:var(--card); color:var(--fg); border:1px solid var(--line);
+            border-radius:8px; padding:4px; box-shadow:0 6px 20px rgba(0,0,0,.22); font-size:13.5px; outline:none; user-select:none; }
+  #pvmenu .it { display:flex; padding:6px 10px; border-radius:6px; cursor:pointer; font-weight:500; outline:none; }
+  #pvmenu .it:not(.off):hover, #pvmenu .it:focus { background:var(--sel); }
+  #pvmenu .it.off { color:var(--muted); opacity:.6; cursor:default; }
+  #pvmenu .it .k { margin-left:auto; padding-left:28px; color:var(--muted); font-weight:400; }
+  #pvmenu .sep { height:1px; background:var(--line); margin:4px 6px; }
+  #pvmenu .sub { padding:4px 10px 6px; color:var(--muted); font-size:12.5px; }
+  @keyframes blink { 50% { opacity:0; } }
+  .gutter { position:absolute; left:-4px; top:0; bottom:0; width:8px; cursor:col-resize; z-index:10; }
+  .gutter:hover, .gutter.drag { background:linear-gradient(to right, transparent 3px, var(--accent) 3px, var(--accent) 5px, transparent 5px); }
+  .ws.docview .gutter { display:none; }
+  body.resizing, body.resizing * { cursor:col-resize !important; user-select:none !important; }
+  .empty { padding:40px; color:var(--muted); }
+  /* git panel */
+  .git { border-left:1px solid var(--line); overflow:auto; padding:12px; font-size:13px; }
+  .git h3 { margin-left:0; }
+  .git textarea { width:100%; min-height:64px; resize:vertical; padding:7px 9px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--fg); font:inherit; }
+  .git .btns { display:flex; gap:6px; margin:8px 0; flex-wrap:wrap; }
+  .git .chg { font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .git .chg b { display:inline-block; width:22px; color:var(--muted); font-weight:600; }
+  .commit { padding:6px 0; border-bottom:1px solid var(--line); }
+  .commit .s { font-weight:500; }
+  .commit .m { color:var(--muted); font-size:12px; }
+  .dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--accent); margin-right:5px; vertical-align:1px; }
+  .gitmsg { font-size:12.5px; margin-top:4px; }
+  .ws.nogit .git { display:none; }
+  /* a project kept in this browser (localproj.js): its name renames on click; the file list takes drops */
+  .lpname { cursor:text; border-radius:6px; padding:1px 4px; color:var(--fg); }
+  .lpname:hover, .lpname:focus { background:var(--hover); outline:none; }
+  .lptools { display:flex; flex-wrap:wrap; gap:4px; margin:0 8px 6px; }
+  .lptools .btn.small { padding:2px 8px; font-size:12px; }
+  .lphint { margin:14px 8px 4px; padding:10px 8px; border:1px dashed var(--line); border-radius:8px; text-align:center; font-size:12px; }
+  .side.lpover { outline:2px dashed var(--accent); outline-offset:-4px; background:var(--sel); }
+  .side.lpover .lphint { border-color:var(--accent); color:var(--accent); }
+  /* the link to GOATeX's source, next to the name */
+  #ghlink { display:inline-flex; color:var(--muted); opacity:.75; margin-left:-4px; }
+  #ghlink:hover, #ghlink:focus-visible { color:var(--fg); opacity:1; }
+  #ghlink svg { width:16px; height:16px; fill:currentColor; }
+</style>
+</head>
+<body>
+<a id="privlink" href="/privacy" target="_blank" rel="noopener">Privacy</a>
+<header>
+  <h1 onclick="location.hash=''"><img src="/static/goat.svg" alt="" class="logo">GOATeX</h1>
+  <a id="ghlink" href="https://github.com/jcnossen/goatex" target="_blank" rel="noopener" title="GOATeX on GitHub" aria-label="GOATeX on GitHub"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>
+  <span id="crumb" class="crumb"></span>
+  <span class="sp"></span>
+  <span id="who" class="muted"></span>
+</header>
+<main id="main"><div class="page"><p class="muted">Loading…</p></div></main>
+<script src="/static/cm.js"></script>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const api = async (url, body) => {
+  if (typeof LP !== 'undefined' && LP.handles(url, body)) return LP.api(url, body);   // (a project kept in this browser: localproj.js)
+  let r;
+  try { r = await fetch(url, body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}); }
+  catch (e) { return {ok: false, status: 0, d: null, offline: true}; }   // the server cannot be reached
+  let d = null; try { d = await r.json(); } catch (e) {}
+  return {ok: r.ok, status: r.status, d};
+};
+let me = null, repos = null, glRepos = null, importHost = 'github';
+
+async function start() {
+  // (who is signed in: from the server, else as last seen here: the editor works without it)
+  try { me = await (await fetch('/api/me')).json(); if (me.logged_in) localStorage.setItem('gtxMe', JSON.stringify(me)); }
+  catch (e) { me = JSON.parse(localStorage.getItem('gtxMe') || '{"logged_in": false}'); }
+  // TeX in the browser: the app keeps working without the server (sw.js keeps what it loads)
+  if ('serviceWorker' in navigator) {
+    if (LT.enabled()) navigator.serviceWorker.register('/sw.js').catch((e) => console.warn('sw', e));
+    else navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister())).catch(() => {});
+  }
+  // (without signing in: projects kept in this browser, localproj.js; signing in adds the server's repositories)
+  $('#who').innerHTML = !me.logged_in ? (me.oauth_configured ? '<a class="btn small" href="/auth/github">Sign in with GitHub</a>' : '') : `<a class="btn small" href="#claude" title="Let Claude (claude.ai, Claude Desktop, Claude Code) work on your projects">Connect to Claude</a>
+     ${me.avatar ? `<img src="${esc(me.avatar)}" alt="">` : ''}
+     ${esc(me.login)} · <a href="/auth/logout" class="muted">sign out</a>`;
+  window.addEventListener('hashchange', route);
+  route();
+}
+
+function params() { return Object.fromEntries(new URLSearchParams(location.hash.slice(1))); }
+function route() {
+  const p = params();
+  if (p.repo) openRepo(p.repo, p.file);
+  else if (location.hash === '#import') showImport();
+  else if (location.hash === '#claude') showClaude();
+  else if (location.hash === '#import-gitlab') { importHost = 'gitlab'; showImport(); }
+  else showRepos();
+}
+function go(repo, file) {
+  const q = new URLSearchParams({repo}); if (file) q.set('file', file);
+  location.hash = q.toString();
+}
+function ago(t) {
+  const s = Date.now() / 1000 - t;
+  if (s < 90) return 'just now'; if (s < 5400) return Math.round(s / 60) + ' min ago';
+  if (s < 129600) return Math.round(s / 3600) + ' h ago'; return Math.round(s / 86400) + ' days ago';
+}
+function rowsClickable(sel, fn) {
+  for (const li of document.querySelectorAll(sel)) {
+    li.addEventListener('click', () => fn(li.dataset.v));
+    li.addEventListener('keydown', (e) => { if (e.key === 'Enter') fn(li.dataset.v); });
+  }
+}
+
+// ---------- repositories on this server ----------
+async function showRepos() {
+  leaveEditor(); $('#crumb').textContent = '';
+  // (new paper, import, a drop area and the projects in this browser: localproj.js)
+  $('#main').innerHTML = `<div class="page">${LP.homeHtml()}${me.logged_in ? `<div class="card" style="margin-top:18px">
+     <h2 style="margin:0">Repositories</h2>
+     <p class="muted">Repositories cloned on this server.</p>
+     <ul id="plist"><li class="muted">Loading…</li></ul></div>` : ''}</div>`;
+  LP.bindHome();
+  if (!me.logged_in) return;
+  const r = await api('/api/projects');
+  const ps = r.ok ? r.d : [];
+  $('#plist').innerHTML = ps.length ? ps.map(p => `<li class="item" tabindex="0" data-v="${esc(p.full_name)}">
+      <span class="name">${esc(p.full_name.replace(/^gl:/, ''))}</span>${p.host === 'GitLab' ? '<span class="tag">GitLab</span>' : ''}
+      <span class="tag">${esc(p.branch)}</span>
+      ${p.changes ? `<span class="tag">${p.changes} uncommitted</span>` : ''}
+      <span class="meta muted">${esc(p.mains.length ? p.mains[0] : 'no main .tex')} · ${ago(p.opened)}</span></li>`).join('')
+    : '<li class="muted" style="padding:10px 8px">No repositories yet. Use “Import repository” to clone one from GitHub or GitLab.</li>';
+  rowsClickable('#plist li.item', (v) => go(v));
+}
+
+// ---------- import from GitHub or GitLab ----------
+// (GitLab: connected to the signed-in account; its projects are named gl:group/project)
+const glHost = () => (me.gitlab && me.gitlab.url || 'https://gitlab.com').replace(/^https?:\/\//, '');
+async function showImport() {
+  leaveEditor(); $('#crumb').textContent = '/ import';
+  if (!me.logged_in) {   // (importing clones on the server: signed in only)
+    $('#main').innerHTML = `<div class="page"><div class="card"><h2 style="margin-top:0">Import repository</h2>
+      <p class="muted">Importing a GitHub or GitLab repository keeps it on this server, with git: sign in first.
+        (Without signing in, drop a .zip or files on the start page: they stay in this browser.)</p>
+      ${me.oauth_configured ? '<a class="btn primary" href="/auth/github?next=%2F%23import">Sign in with GitHub</a>' : '<p>GitHub sign-in is not set up yet.</p>'}
+      <a class="btn" href="#">Back</a></div></div>`;
+    return;
+  }
+  const gl = me.gitlab || {}, onGL = importHost === 'gitlab';
+  const tab = (h, label) => `<button class="btn${importHost === h ? ' primary' : ''}" type="button" data-h="${h}">${label}</button>`;
+  $('#main').innerHTML = `<div class="page"><div class="card"><h2 style="margin-top:0">Import repository</h2>
+     <div class="row" style="gap:6px;margin-bottom:8px">${tab('github', 'GitHub')}${tab('gitlab', 'GitLab')}
+       ${onGL && gl.connected ? `<span class="muted" style="align-self:center">as ${esc(gl.login || '')} on ${esc(glHost())} ·
+         <a class="muted" href="/auth/gitlab/disconnect">disconnect</a></span>` : ''}</div>
+     ${onGL && !gl.connected ? (gl.configured
+        ? `<p class="muted">Connect your GitLab account (${esc(glHost())}) to import its projects.</p>
+           <p><a class="btn primary" href="/auth/gitlab">Connect GitLab</a></p>`
+        : '<p class="muted">GitLab is not set up on this server yet.</p>')
+      : `<p class="muted">Click a repository, or paste ${onGL ? 'a GitLab project URL' : 'a GitHub URL (or owner/repo)'} and press Enter.</p>
+     <form class="row" id="f"><input id="q" placeholder="${onGL ? `Filter, or https://${esc(glHost())}/group/project` : 'Filter, owner/repo, or https://github.com/…'}" autofocus autocomplete="off">
+       <button class="btn primary" type="submit">Import</button></form>
+     <ul id="list"><li class="muted">Loading…</li></ul>`}
+     <p><a class="btn" href="#">Back to repositories</a></p></div></div>`;
+  for (const b of document.querySelectorAll('[data-h]')) b.addEventListener('click', () => { importHost = b.dataset.h; showImport(); });
+  if (!$('#f')) return;
+  $('#f').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const q = $('#q').value.trim(); if (!q) return;
+    const list = (onGL ? glRepos : repos) || [];
+    const hits = list.filter(x => x.full_name.toLowerCase().includes(q.toLowerCase()));
+    // (a path typed with "/" is that project, unless it names a listed one; a GitLab path: gl:group/project)
+    const exact = list.find(x => x.full_name.replace(/^gl:/, '').toLowerCase() === q.replace(/^gl:/, '').toLowerCase());
+    go(exact ? exact.full_name : hits.length === 1 && !q.includes('/') ? hits[0].full_name
+      : onGL && !/^(gl:|https?:|git@|ssh:)/.test(q) ? 'gl:' + q : q);
+  });
+  $('#q').addEventListener('input', drawImport);
+  if (onGL ? !glRepos : !repos) {
+    const r = await api('/api/repos' + (onGL ? '?host=gitlab' : ''));
+    if (onGL) glRepos = r.ok ? r.d : null; else repos = r.ok ? r.d : null;
+    if (r.d && r.d.connect) { (me.gitlab = me.gitlab || {}).connected = false; showImport(); return; }
+    if (!r.ok) { $('#list').innerHTML = `<li class="err">Could not load repositories from ${onGL ? 'GitLab' : 'GitHub'}.</li>`; return; }
+  }
+  drawImport();
+}
+function drawImport() {
+  const onGL = importHost === 'gitlab', list = onGL ? glRepos : repos;
+  if (!list || !$('#list')) return;
+  const q = ($('#q').value || '').toLowerCase().replace(/^https?:\/\/(www\.)?github\.com\//, '')
+    .replace(new RegExp('^https?://' + glHost().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/', 'i'), '').replace(/\.git$/, '');
+  const rows = list.filter(x => x.full_name.toLowerCase().includes(q));
+  $('#list').innerHTML = rows.length ? rows.map(x => `<li class="item" tabindex="0" data-v="${esc(x.full_name)}">
+      <span class="name">${esc(x.full_name.replace(/^gl:/, ''))}</span>
+      ${x.private ? '<span class="tag">private</span>' : ''}${x.can_push ? '' : '<span class="tag">read-only</span>'}
+      <span class="meta muted">${esc((x.pushed_at || '').slice(0, 10))}</span></li>`).join('')
+    : `<li class="muted" style="padding:10px 8px">No repository in your list matches. Press Enter to import “${esc($('#q').value)}” anyway.</li>`;
+  rowsClickable('#list li.item', (v) => go(v));
+}
+
+// ---------- agents: Claude works on the projects through /mcp ----------
+async function showClaude() {
+  leaveEditor(); $('#crumb').textContent = '/ connect to Claude';
+  const r = await api('/api/agents');
+  const url = r.ok ? r.d.url : location.origin + '/mcp', agents = r.ok ? r.d.agents : [];
+  const cmd = `claude mcp add --transport http goatex ${url}`;
+  const copy = (id, v) => `<div class="row" style="margin:8px 0"><input id="${id}" value="${esc(v)}" readonly
+      style="font:13px ui-monospace,SFMono-Regular,Menlo,monospace"><button class="btn" type="button" data-copy="${id}">Copy</button></div>`;
+  $('#main').innerHTML = `<div class="page"><div class="card"><h2 style="margin-top:0">Connect to Claude</h2>
+     <p class="muted">Claude can then list your projects here, read and edit files, compile and read the errors, and
+       commit, push and pull when you ask it to. You sign in and allow it once.</p>
+     <h3 style="margin-bottom:4px">claude.ai and the Claude app</h3>
+     <ol style="margin-top:4px;padding-left:20px">
+       <li>Open <b>Settings → Connectors</b> and choose <b>Add custom connector</b>.</li>
+       <li>Name it <b>GOATeX</b> and paste this URL:</li></ol>
+     ${copy('mcpurl', url)}
+     <ol start="3" style="padding-left:20px"><li>Click <b>Connect</b>, then <b>Allow</b> on the GOATeX page that opens.</li></ol>
+     <h3 style="margin-bottom:4px">Claude Code</h3>
+     <p class="muted" style="margin:4px 0">Run this in a terminal, then run <code>/mcp</code> in Claude Code and choose <b>Authenticate</b>:</p>
+     ${copy('mcpcmd', cmd)}
+     <h3 style="margin-bottom:4px">Connected</h3>
+     <ul id="agents">${agents.length ? agents.map(a => `<li class="item" style="cursor:default">
+         <span class="name">${esc(a.name)}</span><span class="meta muted">connected ${ago(a.created)} · used ${ago(a.used)}</span>
+         <button class="btn small" type="button" data-off="${esc(a.id)}">Disconnect</button></li>`).join('')
+       : '<li class="muted" style="padding:6px 0">Nothing connected yet.</li>'}</ul>
+     <p><a class="btn" href="#">Back to repositories</a></p></div></div>`;
+  for (const b of document.querySelectorAll('[data-copy]')) b.addEventListener('click', async () => {
+    const inp = $('#' + b.dataset.copy); inp.select();
+    try { await navigator.clipboard.writeText(inp.value); } catch (e) { document.execCommand('copy'); }
+    b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1500);
+  });
+  for (const b of document.querySelectorAll('[data-off]')) b.addEventListener('click', async () => {
+    b.disabled = true; await api('/api/agents/disconnect', {id: b.dataset.off}); showClaude();
+  });
+}
+
+// ---------- repository view ----------
+const S = {repo: null, info: null, file: null, view: null, doc: null, sending: false, pending: false,
+           poll: null, saveT: null, sendT: null, curT: null, lastPara: null, lastSeen: -1, afterLoad: null};
+const BIN = /\.(png|jpe?g|gif|pdf|eps|svg|zip|gz|tar|ico|webp|tiff?|ps|mp4|mov)$/i;
+const ICON_DOC = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="3" width="18" height="26" rx="2"/><path d="M11 9h10M11 13h10M11 17h10M11 21h6"/></svg>`;
+const ICON_SPLIT = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="5" width="13" height="22" rx="2"/><rect x="17" y="5" width="13" height="22" rx="2"/><path d="M5 10l3 2-3 2M9 15h3M20 10h7M20 14h7M20 18h7M20 22h4"/></svg>`;
+
+function mode() { return localStorage.getItem('gtxMode') === 'split' ? 'split' : 'doc'; }
+function leaveEditor() { if (S.poll) clearInterval(S.poll); S.poll = null; S.repo = null; S.view = null; LT.stop(); }
+function docs() { return S.info ? S.info.mains : []; }
+
+async function openRepo(repo, file) {
+  if (S.repo !== repo || !S.info) {
+    leaveEditor();
+    $('#crumb').textContent = '/ ' + repo;
+    $('#main').innerHTML = `<div class="page"><div class="card"><h2 style="margin-top:0">${esc(repo)}</h2><p class="muted">Cloning / fetching…</p></div></div>`;
+    const r = await api('/api/open', {repo});
+    if (!r.ok) {
+      $('#main').innerHTML = `<div class="page"><div class="card"><h2 style="margin-top:0">${esc(repo)}</h2>
+        <p class="err">${esc((r.d && r.d.error) || (r.offline ? 'The server cannot be reached, and this repository has not been opened in this browser before, so it is not available offline.' : 'Could not open the repository.'))}</p>
+        <a class="btn" href="#">Back to repositories</a></div></div>`;
+      return;
+    }
+    S.repo = repo; S.info = r.d; S.file = null; S.doc = null;
+    if (r.d.full_name !== repo) { go(r.d.full_name, file); return; }
+  }
+  if (!file) { file = S.info.mains[0] || null; if (file) history.replaceState(null, '', '#' + new URLSearchParams({repo, file})); }
+  layout(file);
+}
+
+function layout(file) {
+  const isMain = file && docs().includes(file);
+  // the document stays visible while another .tex file of it is edited (its text is on the pages);
+  // any other file (.bib, .cls, .sty, ...) is shown as text alone -- Document and Split greyed out
+  const withDoc = isMain || (file && S.doc && /\.(tex|ltx)$/i.test(file));
+  const textOnly = !!(file && !withDoc && !BIN.test(file));
+  const others = S.info.files.filter(f => !docs().includes(f));
+  // (a project kept in this browser, localproj.js: no git -- no right panel; .zip and PDF in the
+  // ribbon, its files' tools and drops in the file list, its name renamed in the header)
+  const local = LP.is(S.repo);
+  const gitOn = !local && localStorage.getItem('gtxGit') !== '0';
+  const m = withDoc ? mode() : 'split';
+  $('#crumb').innerHTML = local ? LP.crumbHtml()
+    : `/ <a href="#repo=${encodeURIComponent(S.repo)}" class="muted">${esc(S.info.title || S.repo)}</a> <span class="tag">${esc(S.info.branch)}</span>`;
+  $('#main').innerHTML = `
+  <div class="ribbon">
+    ${withDoc ? `<button class="vbtn ${m === 'doc' ? 'on' : ''}" id="vdoc" title="The document only: edit directly on the pages">${ICON_DOC}Document</button>
+    <button class="vbtn ${m === 'split' ? 'on' : ''}" id="vsplit" title="LaTeX source next to the document">${ICON_SPLIT}Split</button>
+    <span class="sep"></span>` : textOnly ? `<button class="vbtn" disabled title="Only for a LaTeX document: ${esc(file)} is shown as text">${ICON_DOC}Document</button>
+    <button class="vbtn" disabled title="Only for a LaTeX document: ${esc(file)} is shown as text">${ICON_SPLIT}Split</button>
+    <span class="sep"></span>` : ''}
+    <span class="stat muted" id="pstat"></span>
+    <span class="sp"></span>
+    <span class="stat muted" id="estat"></span>
+    ${local ? `<button class="btn small" id="lpzip" type="button" title="Download the project's files as a .zip">Download .zip</button>
+    ${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser)">Download PDF</a>'
+              : `<button class="btn small" type="button" disabled title="Open the document (its .tex file) to make its PDF">Download PDF</button>`}`
+    : `${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser; Shift-click: the server\'s PDF)">PDF</a>' : ''}
+    <button class="btn small" id="gtog" title="Show or hide the commits panel">Git</button>`}
+  </div>
+  <div class="ws ${withDoc ? '' : 'nopv'} ${m === 'doc' ? 'docview' : ''} ${gitOn ? '' : 'nogit'}">
+    <nav class="side">
+      <h3>Documents</h3>
+      ${docs().length ? docs().map(f => `<div class="f doc ${f === file ? 'cur' : ''}" data-f="${esc(f)}" title="${esc(f)}">${esc(f)}</div>`).join('')
+                      : '<div class="muted" style="padding:4px 8px">No .tex file with \\documentclass</div>'}
+      <h3>Files</h3>
+      ${local ? LP.sideHtml(file) : ''}
+      ${others.map(f => `<div class="f ${BIN.test(f) ? 'bin' : ''} ${f === file ? 'cur' : ''}" data-f="${esc(f)}" title="${esc(f)}">${esc(f)}</div>`).join('')}
+      ${local ? LP.dropHint : ''}
+    </nav>
+    <section class="ed">
+      <div class="bar"><b>${esc(file || '')}</b></div>
+      <div id="cm">${file ? '' : '<div class="empty">Pick a document or file on the left.</div>'}</div>
+    </section>
+    ${withDoc ? `<section class="pv"><div class="gutter" id="gutter" title="Drag to resize; double-click to reset"></div>
+      <div id="pages" tabindex="0"></div></section>` : ''}
+    ${local ? '' : `<aside class="git">
+      <h3>Changes <span id="gchg" class="muted"></span></h3>
+      <div id="gfiles" class="muted">…</div>
+      <textarea id="gmsg" placeholder="Commit message"></textarea>
+      <div class="btns">
+        <button class="btn small primary" id="gcommit">Commit</button>
+        <button class="btn small" id="gpush">Push</button>
+        <button class="btn small" id="gpull">Pull</button>
+      </div>
+      <div id="gnote" class="gitmsg muted"></div>
+      <h3>Commits <span class="muted" id="gbranch"></span></h3>
+      <div id="glog" class="muted">…</div>
+    </aside>`}
+  </div>`;
+  if (withDoc) {
+    $('#vdoc').onclick = () => setMode('doc');
+    $('#vsplit').onclick = () => setMode('split');
+    bindGutter();
+  }
+  if (!local) {
+    $('#gtog').onclick = () => {
+      const ws = $('.ws'); ws.classList.toggle('nogit');
+      localStorage.setItem('gtxGit', ws.classList.contains('nogit') ? '0' : '1');
+      applyCols(); if ($('#pages')) pvRelayout();
+    };
+    $('#gcommit').onclick = gitCommit; $('#gpush').onclick = gitPush; $('#gpull').onclick = gitPull;
+    gitRefresh(true);
+  }
+  applyCols();
+  for (const el of document.querySelectorAll('.side .f:not(.bin)'))
+    el.addEventListener('click', () => go(S.repo, el.dataset.f));
+  if (local) LP.bindSide();
+  if (file) loadFile(file, withDoc);
+}
+
+function setMode(m) {
+  localStorage.setItem('gtxMode', m);
+  const ws = $('.ws'); if (!ws) return;
+  ws.classList.toggle('docview', m === 'doc');
+  $('#vdoc').classList.toggle('on', m === 'doc'); $('#vsplit').classList.toggle('on', m === 'split');
+  applyCols(); pvRelayout();
+  if (S.view && S.lang) S.view.dispatch({effects: [S.lang.reconfigure(m === 'split' && S.texLang ? S.texLang : []),
+                                                   ...(S.viewExt ? [S.viewExt.reconfigure(m === 'split' ? CM.viewSetup() : [])] : [])]});
+  if (m === 'split' && S.view) S.view.requestMeasure();
+}
+
+// ---------- columns and the draggable divider ----------
+function split() { const v = parseFloat(localStorage.getItem('gtxSplit')); return v > 0.1 && v < 0.9 ? v : 0.5; }
+function applyCols(r) {
+  const ws = $('.ws'); if (!ws) return;
+  r = r ?? split();
+  const pv = !!$('.pv'), docview = ws.classList.contains('docview') && pv;
+  const cols = ['230px'];
+  if (!docview) cols.push(pv ? `minmax(0,${r}fr)` : 'minmax(0,1fr)');
+  if (pv) cols.push(docview ? 'minmax(0,1fr)' : `minmax(0,${1 - r}fr)`);
+  if (!ws.classList.contains('nogit')) cols.push('270px');
+  ws.style.gridTemplateColumns = cols.join(' ');
+}
+function bindGutter() {
+  const g = $('#gutter'); if (!g) return;
+  g.addEventListener('dblclick', () => { localStorage.removeItem('gtxSplit'); applyCols(); pvRelayout(); });
+  g.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    g.setPointerCapture(e.pointerId); g.classList.add('drag'); document.body.classList.add('resizing');
+    const ed = $('.ed').getBoundingClientRect(), pv = $('.pv').getBoundingClientRect();
+    const left = ed.left, total = ed.width + pv.width;
+    let r = split();
+    const move = (ev) => { r = Math.min(0.85, Math.max(0.15, (ev.clientX - left) / total)); applyCols(r); };
+    const up = () => {
+      g.removeEventListener('pointermove', move); g.removeEventListener('pointerup', up);
+      g.classList.remove('drag'); document.body.classList.remove('resizing');
+      localStorage.setItem('gtxSplit', r.toFixed(3)); pvRelayout();
+    };
+    g.addEventListener('pointermove', move); g.addEventListener('pointerup', up);
+  });
+}
+
+// ---------- editor ----------
+async function loadFile(file, withDoc) {
+  S.file = file;
+  const r = await api('/api/file?' + new URLSearchParams({repo: S.repo, path: file}));
+  if (!r.ok) { $('#cm').innerHTML = `<div class="empty err">${esc((r.d && r.d.error) || 'Cannot open this file.')}</div>`; return; }
+  const tex = /\.(tex|sty|cls|bbl|ltx|def|clo|bib)$/i.test(file);
+  // (CodeMirror's basicSetup: its undo history and key bindings always, its view parts -- gutters,
+  // highlighting, bracket matching, completion -- only while the source pane shows: S.viewExt)
+  // (an older cm.js -- a cached one -- has basicSetup only)
+  S.viewExt = CM.coreSetup ? new CM.Compartment() : null;
+  const exts = [...(S.viewExt ? [CM.coreSetup(), S.viewExt.of(mode() === 'split' ? CM.viewSetup() : [])] : [CM.basicSetup]),
+                CM.keymap.of([CM.indentWithTab]), CM.EditorView.lineWrapping,
+                CM.EditorView.updateListener.of(u => {
+                  if (u.docChanged) changed(u);
+                  else if (u.selectionSet) cursorMoved();
+                })];
+  // the LaTeX highlighting only while the source pane shows (in the page view it would be
+  // worked on for every keystroke for nothing)
+  S.texLang = tex ? CM.StreamLanguage.define(CM.stex) : null;
+  S.lang = new CM.Compartment();
+  exts.push(S.lang.of(S.texLang && mode() === 'split' ? S.texLang : []));
+  // text edited in this browser and not saved yet (the server was unreachable): that is the newer text
+  let content = r.d.content;
+  const bkey = 'gtxUnsaved:' + S.repo + ':' + file, bbkey = 'gtxUnsavedBase:' + S.repo + ':' + file;
+  LT.base[S.repo + ':' + file] = r.d.hash; LT.baseText[S.repo + ':' + file] = r.d.content;
+  let backup = localStorage.getItem(bkey);
+  if (backup !== null) {
+    try { backup = JSON.parse(backup); } catch (e) { backup = {t: backup, base: null}; }
+    if (backup && backup.baseText === undefined) { const bt = localStorage.getItem(bbkey); if (bt !== null) backup.baseText = bt; }
+  }
+  const merged = backup && backup.t !== content && backup.base !== r.d.hash && backup.baseText != null
+    ? merge3(backup.baseText, backup.t, content) : null;
+  if (merged !== null) {   // changed here and elsewhere, not in the same places: both
+    content = merged; LT.queueSave(S.repo, file, merged);
+    setTimeout(() => { $('#estat').textContent = 'merged with changes made elsewhere'; }, 0);
+  } else if (backup && backup.t !== content) {
+    // the same places changed here and elsewhere: the person chooses (the other version kept)
+    const mine = backup.base === r.d.hash || await chooseVersion(file, backup.t, content);
+    if (backup.base !== r.d.hash) keepAside(S.repo, file, mine ? content : backup.t);
+    if (mine) { content = backup.t; LT.base[S.repo + ':' + file] = r.d.hash; LT.queueSave(S.repo, file, backup.t); }
+    else { localStorage.removeItem(bkey); localStorage.removeItem(bbkey); }
+  } else if (backup) { localStorage.removeItem(bkey); localStorage.removeItem(bbkey); }
+  S.view = new CM.EditorView({state: CM.EditorState.create({doc: content, extensions: exts}), parent: $('#cm')});
+  if (content !== r.d.content) S.lastSent = undefined;
+  pvLoadHead();   // to underline what changed since the last commit
+  if (!withDoc || mode() === 'split') S.view.focus();
+  if (withDoc && docs().includes(file) && file !== S.doc) startDoc(file);
+  else if (withDoc && S.doc) attachDoc();
+  else $('#estat').textContent = 'saved';
+  if (S.afterLoad) { const f = S.afterLoad; S.afterLoad = null; f(); }
+}
+
+function changed(u) {
+  S.editSeq = (S.editSeq || 0) + 1;   // (which text a prediction or a TeX page shows: TeX's of text at least as new replaces a prediction)
+  if (window.GTX) GTX.mark('changed');
+  $('#estat').textContent = 'editing…';
+  if (S.doc) sendEdit(u);   // at once (before any drawing); edits made meanwhile are coalesced
+  else { clearTimeout(S.saveT); S.saveT = setTimeout(saveFile, 700); }
+  // keep preview.js's token index incremental for Split-view typing and undo/redo
+  if (!S.editHint && u && u.changes && typeof tokensEdit === 'function' && typeof PV !== 'undefined' &&
+      PV.tokText && PV.tokText.length === u.startState.doc.length) {
+    let n = 0, d = null;
+    u.changes.iterChanges((fA, tA, fB, tB, ins) => { if (++n === 1) d = {from: fA, to: tA, insert: ins.toString()}; else d = null; });
+    if (d) {
+      const curText = S.lastSent && S.lastSent.length === u.state.doc.length ? S.lastSent : u.state.doc.toString();
+      if (PV.tokText.slice(0, d.from) + d.insert + PV.tokText.slice(d.to) === curText) tokensEdit(PV.tokText, d.from, d.to, d.insert, curText);
+    }
+  }
+}
+
+async function saveFile() {
+  // (with the version it was based on: a change made elsewhere meanwhile -- by an agent -- is merged, not lost)
+  LT.queueSave(S.repo, S.file, S.view.state.doc.toString()); LT.save();
+}
+
+// the open file changed on the server (an agent, another tab): shown here when nothing here is unsaved
+// (unsaved text here: its save merges both)
+let watchBusy = false;
+async function watchFile() {
+  if (watchBusy || document.hidden || !S.repo || !S.file || !S.view || BIN.test(S.file)) return;
+  const repo = S.repo, file = S.file, k = repo + ':' + file;
+  const clean = () => S.repo === repo && S.file === file && S.view && !LT.saving && !(LT.unsaved && LT.unsaved.repo === repo && LT.unsaved.path === file)
+    && LT.baseText[k] != null && S.view.state.doc.toString() === LT.baseText[k];
+  if (!clean() || !LT.base[k]) return;
+  watchBusy = true;
+  try {   // (/api/file/version: never from the service worker's cache)
+    const v = await api('/api/file/version?' + new URLSearchParams({repo, path: file}));
+    if (!v.ok || !v.d || v.d.hash === LT.base[k] || !clean()) return;
+    const r = await api('/api/file/version?' + new URLSearchParams({repo, path: file, content: '1'}));
+    if (!r.ok || !r.d || r.d.content == null || !clean()) return;
+    LT.base[k] = r.d.hash; LT.baseText[k] = r.d.content;
+    setEditorText(r.d.content);
+    $('#estat').textContent = 'updated: changed elsewhere';
+  } finally { watchBusy = false; }
+}
+setInterval(watchFile, 3000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) watchFile(); });
+
+// timing trace (window.GTX): key, send, reply (server says the preview exists), img (pixels on screen)
+window.GTX = {trace: [], mark(kind, extra) { this.trace.push(Object.assign({kind, t: performance.now()}, extra || {})); if (this.trace.length > 2000) this.trace.shift(); }};
+
+async function sendEdit(u) {
+  if (LT.kick()) return;   // (TeX in the browser was stopped on a text that did not finish)
+  if (LT.ready && LT.w && LT.edit(u)) return;   // typeset in the browser (localtex.js)
+  if (LP.is(S.repo)) { LT.queueSave(S.repo, S.file, S.view.state.doc.toString()); return; }   // (kept here; TeX takes the text when ready)
+  if (S.sending || S.conflict) { S.pending = true; return; }
+  S.sending = true; S.pending = false;
+  const t0 = performance.now();
+  GTX.mark('send');
+  const prev = S.lastSent, prevFile = S.sentFile;
+  const sent = S.lastSent = S.view.state.doc.toString();
+  S.sentFile = S.file;
+  // as a change of the text sent last (the server has it, by version), else whole
+  let body = {repo: S.repo, path: S.file, content: sent, ...pvHave()};
+  if (S.sentVer && prev !== undefined && prevFile === S.file && !/[\uD800-\uDFFF]/.test(sent)) {
+    let a = 0; const n = Math.min(prev.length, sent.length);
+    while (a < n && prev.charCodeAt(a) === sent.charCodeAt(a)) a++;
+    let z = 0; while (z < n - a && prev.charCodeAt(prev.length - 1 - z) === sent.charCodeAt(sent.length - 1 - z)) z++;
+    body = {repo: S.repo, path: S.file, delta: {base: S.sentVer, from: a, to: prev.length - z, insert: sent.slice(a, sent.length - z)}, ...pvHave()};
+  }
+  let r = await api('/api/doc/edit', body);
+  if (r.status === 409 && r.d && r.d.resync) {   // the server lost track: the whole text
+    r = await api('/api/doc/edit', {repo: S.repo, path: S.file, content: sent, ...pvHave()});
+  }
+  if (r.ok && r.d.ver) S.sentVer = r.d.ver; else if (!r.ok) S.sentVer = 0;
+  if (r.ok) { const k = S.repo + ':' + S.file; LT.baseText[k] = sent; sha1hex(sent).then((h) => { LT.base[k] = h; }); }   // (the server wrote it)
+  GTX.mark('reply', {server_ms: r.d && r.d.ms, kind: r.d && r.d.kind, view: r.d && r.d.view, pages: r.d && r.d.pages, frm: r.d && r.d.from_pages});
+  S.sending = false;
+  if (r.ok) {
+    $('#estat').textContent = 'saved';
+    $('#pstat').textContent = `${r.d.kind === 'preview' ? 'page ' + r.d.pages : 'complete'} · ${Math.round(performance.now() - t0)} ms`;
+    S.lastSeen = Math.max(S.lastSeen, r.d.view);
+    S.runText = S.runText || {};
+    S.runText[r.d.run] = sent;   // the text each run typeset (views of it come later too)
+    S.lastRun = Math.max(S.lastRun || 0, r.d.run);
+    for (const k of Object.keys(S.runText)) if (+k < r.d.run - 20) delete S.runText[k];
+    pvOnView({view: r.d.view, kind: r.d.kind, pages: r.d.pages, frm: r.d.from_pages, hashes: r.d.hashes, dl: r.d.dl,
+              text: sent, stale: S.view.state.doc.toString() !== sent});
+    if (r.d.kind === 'preview' && r.d.pages && !PV.caret) scrollToPage(r.d.pages);
+  } else if (r.status === 409 && r.d && r.d.conflict) {   // changed on the server meanwhile (an agent): both kept
+    S.sentVer = 0; S.conflict = true;   // (nothing sent until it is settled: then the merged text)
+    try { await LT.conflict({repo: S.repo, path: S.file, text: sent}, r.d); } finally { S.conflict = false; }
+    S.pending = true;
+  } else if (r.status === 409 && !r.d) {   // the server restarted: open the document again
+    const main = S.doc;
+    S.pending = true; S.doc = null;
+    await startDoc(main);
+  } else if (r.offline) {   // the server is unreachable: keep the text (saved when it is back)
+    LT.queueSave(S.repo, S.file, sent);
+    $('#pstat').textContent = LT.w ? 'offline · TeX in the browser is starting' : 'offline';
+  } else {
+    $('#estat').innerHTML = `<span class="err">${esc((r.d && r.d.error) || 'preview failed')}</span>`;
+    if (PV.caret) { PV.caretStale = false; drawCaret(false); }
+  }
+  if (S.pending) sendEdit();
+}
+
+function cursorMoved() {
+  if (!S.doc) return;
+  clearTimeout(S.curT);
+  S.curT = setTimeout(() => {
+    const pos = S.view.state.selection.main.head, text = S.view.state.doc.toString();
+    const para = text.lastIndexOf('\n\n', pos);
+    if (para === S.lastPara) return;
+    S.lastPara = para;
+    if (LT.ready) LT.prepare(pos, text);   // TeX in the browser gets ready for an edit there
+    else api('/api/doc/cursor', {repo: S.repo, path: S.file, offset: pos});
+  }, LT.ready ? 30 : 250);   // (in the browser it costs no request: at once, so a two-column page is ready before the first key)
+}
+
+function select(start, end) {
+  if (mode() === 'doc' && $('#vsplit')) setMode('split');   // jumping to the source shows it
+  S.view.dispatch({selection: {anchor: start, head: end}, scrollIntoView: true});
+  S.view.focus();
+}
+
+// open `path` in the editor (if needed), then run fn
+function withFile(path, fn) {
+  if (path === S.file && S.view) { fn(); return; }
+  S.afterLoad = fn;
+  go(S.repo, path);
+}
+
+async function startDoc(file) {
+  $('#pstat').textContent = 'compiling…';
+  // TeX in the browser starts at once, alongside the server's opening of the document
+  if (!(LT.w && LT.docFor === file)) LT.start(file);
+  const r = await api('/api/doc/open', {repo: S.repo, main: file});
+  if (!r.ok) { $('#pstat').innerHTML = `<span class="err">${esc((r.d && r.d.error) || 'compile failed')}</span>`; return; }
+  S.doc = file; S.lastSeen = r.d.view; S.sentVer = 0;
+  await pvAttach(r.d.hashes || []);
+  $('#pstat').textContent = r.d.fresh ? `compiled in ${r.d.cold_ms} ms` : `${r.d.pages} pages`;
+  attachDoc(true);
+  if (LT.w && LT.docFor === file) LT.attached(); else LT.start();   // (TeX in the browser: from when it is ready, edits need no server)
+}
+
+function attachDoc(fresh) {
+  if (!$('#pages')) return;
+  if (!fresh) pvBuild();
+  $('#pdfl').href = '/api/doc/pdf?' + new URLSearchParams({repo: S.repo});
+  $('#pdfl').onclick = pdfClick;
+  if (mode() === 'doc' && $('#pkb')) $('#pkb').focus({preventScroll: true});
+  pollViews();   // the pages after the edited one, complete runs and refreshes arrive later
+}
+
+// "PDF": made in the browser (localtex.js LT.pdf) when TeX runs here, else (and on Shift-click) the
+// server's PDF, as the link has it
+function pdfClick(ev) {
+  if (LP.is(S.repo) && !LT.ready) { ev.preventDefault(); $('#pstat').textContent = 'TeX in the browser is still starting: the PDF can be made once it is ready'; return; }
+  if ((!LP.is(S.repo) && (ev.shiftKey || ev.ctrlKey || ev.metaKey)) || !LT.w || !LT.ready) return;   // (the link: the server's PDF)
+  ev.preventDefault();
+  const a = ev.currentTarget, st = $('#pstat'), href = a.href;
+  if (a.dataset.busy) return;
+  a.dataset.busy = '1'; a.style.opacity = '0.6';
+  st.textContent = 'PDF…'; st.title = '';
+  LT.pdf((t) => { st.textContent = t; }).then((r) => {
+    st.textContent = `PDF: ${r.pages} pages, ${Math.round(r.bytes / 1024)} KB, made in the browser in ${(r.ms / 1000).toFixed(1)} s`;
+    st.title = r.warn ? 'TeX reported' + r.warn : '';
+  }).catch((e) => {
+    st.innerHTML = `<span class="err">PDF not made in the browser: ${esc(e.message)}</span>${LP.is(S.repo) ? '' : ` · <a href="${esc(href)}" target="_blank">the server's PDF</a>`}`;
+    st.title = e.log ? e.log.slice(-3000) : '';
+  }).finally(() => { delete a.dataset.busy; a.style.opacity = ''; });
+}
+
+// new views, by long polling (the server answers as soon as there is one)
+async function pollViews() {
+  if (S.polling) return;
+  S.polling = true;
+  try {
+    while (S.doc && $('#pages')) {
+      const repo = S.repo;
+      const r = await api('/api/doc/views?' + new URLSearchParams({repo, since: S.lastSeen, wait: 1}));
+      if (repo !== S.repo) continue;
+      if (!r.ok) { await new Promise(res => setTimeout(res, 1000)); continue; }
+      for (const v of r.d.views) {
+        if (v.view <= S.lastSeen) continue;
+        S.lastSeen = Math.max(S.lastSeen, v.view);
+        // a view of a run whose text is not known here (a refresh, a restart): of the text sent last
+        const text = (S.runText && S.runText[v.run]) ?? (v.run > (S.lastRun || 0) ? S.lastSent : undefined);
+        if (v.hashes) pvOnView(Object.assign(v, {text, stale: !S.view || text === undefined || S.view.state.doc.toString() !== text}), r.d.pages);
+      }
+    }
+  } finally { S.polling = false; }
+}
+
+// ---------- git panel ----------
+function drawGit(g) {
+  if (!$('#glog')) return;
+  $('#gchg').textContent = g.changes.length ? `(${g.changes.length})` : '';
+  $('#gfiles').innerHTML = g.changes.length
+    ? g.changes.map(c => `<div class="chg" title="${esc(c.path)}"><b>${esc(c.code.trim() || '·')}</b>${esc(c.path)}</div>`).join('')
+    : '<span class="muted">No uncommitted changes.</span>';
+  $('#gbranch').textContent = g.branch;
+  $('#gpush').textContent = g.ahead ? `Push ↑${g.ahead}` : 'Push';
+  $('#gpull').textContent = g.behind ? `Pull ↓${g.behind}` : 'Pull';
+  $('#gcommit').disabled = !g.changes.length;
+  $('#glog').innerHTML = g.commits.length ? g.commits.map(c => `<div class="commit">
+      <div class="s">${c.pushed ? '' : '<span class="dot" title="not pushed yet"></span>'}${esc(c.subject)}</div>
+      <div class="m">${esc(c.hash)} · ${esc(c.author)} · ${ago(c.time)}</div></div>`).join('')
+    : '<span class="muted">No commits yet.</span>';
+}
+async function gitRefresh(fetchRemote) {
+  if (!S.repo) return;
+  const r = await api('/api/git/status?' + new URLSearchParams({repo: S.repo, fetch: fetchRemote ? '1' : '0'}));
+  if (r.ok) drawGit(r.d);
+}
+function gitNote(html) { if ($('#gnote')) $('#gnote').innerHTML = html; }
+async function gitCommit() {
+  const msg = $('#gmsg').value.trim();
+  if (!msg) { gitNote('<span class="err">Write a commit message first.</span>'); $('#gmsg').focus(); return; }
+  if (S.sending || S.pending) await new Promise(r => setTimeout(r, 400));
+  gitNote('Committing…');
+  const r = await api('/api/git/commit', {repo: S.repo, message: msg});
+  if (r.ok) { $('#gmsg').value = ''; drawGit(r.d); gitNote('<span class="ok">Committed.</span>'); pvLoadHead(); }
+  else gitNote(`<span class="err">${esc((r.d && r.d.error) || 'commit failed')}</span>`);
+}
+async function gitPush() {
+  gitNote('Pushing…');
+  const r = await api('/api/git/push', {repo: S.repo});
+  if (r.ok) { drawGit(r.d); gitNote(`<span class="ok">Pushed to ${(S.info && S.info.host) || 'GitHub'}.</span>`); }
+  else gitNote(`<span class="err">${esc((r.d && r.d.error) || 'push failed')}</span>`);
+}
+async function gitPull() {
+  gitNote('Pulling…');
+  const r = await api('/api/git/pull', {repo: S.repo});
+  if (!r.ok) { gitNote(`<span class="err">${esc((r.d && r.d.error) || 'pull failed')}</span>`); return; }
+  gitNote(`<span class="ok">Up to date with ${(S.info && S.info.host) || 'GitHub'}.</span>`);
+  const f = S.file; S.info = null; S.repo = null; S.doc = null; openRepo(params().repo, f);
+}
+setInterval(() => {
+  if (!S.repo || !$('#glog') || document.hidden || $('.ws.nogit')) return;
+  if (typeof PV !== 'undefined' && PV.lastKey && performance.now() - PV.lastKey < 2000) return;
+  gitRefresh(false);
+}, 4000);
+setInterval(() => { if (S.repo && $('#glog')) gitRefresh(true); }, 60000);
+
+window.addEventListener('load', start);
+</script>
+<script src="/static/texlayout.js"></script>
+<script src="/static/preview.js"></script>
+<script src="/static/merge.js"></script>
+<script src="/static/localproj.js"></script>
+<script src="/static/localtex.js"></script>
+<script src="/static/agentview.js"></script>
+</body>
+</html>

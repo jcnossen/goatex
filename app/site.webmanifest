@@ -1,0 +1,14 @@
+{
+  "name": "GOATeX",
+  "short_name": "GOATeX",
+  "description": "LaTeX editor with live pages",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f7f7",
+  "theme_color": "#d9c7a3",
+  "icons": [
+    {"src": "/static/goat.svg", "sizes": "any", "type": "image/svg+xml"},
+    {"src": "/static/goat-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "/static/goat-512.png", "sizes": "512x512", "type": "image/png"}
+  ]
+}

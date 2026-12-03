@@ -1,0 +1,2575 @@
+// GOATeX: the document drawn in the browser from pdfTeX's display lists, and edited
+// in place like a word processor.
+//
+// Every page is a display list (jit/gtxdl.c): glyphs (font, code, position in sp), rules,
+// literals (colors) and images. Pages are content-addressed (hash), so after an edit only the
+// pages whose hash changed are fetched (they come inline with the edit reply) and redrawn.
+// Glyphs are drawn from the fonts' own outlines (/api/doc/font: Type 1 outlines as SVG paths,
+// cached as Path2D). The same data gives exact word and character positions for the caret,
+// the selection and the instant echo of typing (drawn in the real font at the caret, the rest
+// of the line shifted, until the typeset page arrives).
+//
+// Editing: a hidden textarea follows the caret and takes the keyboard (IME, dead keys) and the
+// clipboard. Every change goes into the source through the CodeMirror editor (undo, saving,
+// live preview). Selection: drag, Shift+click, Shift+arrows, double-click (word), Ctrl+A.
+// Copy/cut/paste work on the LaTeX source of the selection. Right-click: the editor's menu (contextMenu).
+// Uses globals from index.html: S, api, esc, go, withFile, mode, GTX.
+
+const PV = {tokLog: [], tokVer: 0, pages: 0, hashes: [], drawn: [], obs: null, caret: null, anchor: null, cd: null, pred: {}, predN: 0,
+            echo: null, dragging: false, size: [612 * 65781, 792 * 65781]};
+const DL = {};      // hash -> parsed page (or a Promise of it)
+const RAW = {};     // hash -> display list text, parsed when the page is needed
+const FONTS = {};   // "pfb|enc" -> {m, g: {code: [adv, path, text]}, p2: {}} (or a Promise)
+const IMGS = {};    // url -> HTMLImageElement
+
+// ---------- text normalization and source tokens ----------
+const normW = (w) => w.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+const isWordCh = (ch) => /[\p{L}\p{N}]/u.test(ch);
+
+// arguments that never appear as text on the page (keys, labels, file names, environments)
+// (the argument may hold braces, two deep: \hypersetup{pdftitle={...},...})
+const HIDDEN_CMDS = 'cite[a-zA-Z]*|[cC]ref|[a-z]*ref|label|url|includegraphics|input|include|begin|end|usepackage|documentclass|bibliography|bibliographystyle|hypersetup|pdfinfo|graphicspath|newcommand|renewcommand|def|setlength|color|textcolor';
+const HIDDEN_ARGS = new RegExp(String.raw`\\(?:author|affil)\*?\[[^\]]*\]|\\(?:` + HIDDEN_CMDS + String.raw`)\*?(?:\[[^\]]*\])*(?:\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\})?`, 'g');
+// the same arguments, when they go on over lines (\hypersetup{ on a line of its own): their
+// opening brace (lineTokens hides them on one line only)
+const HIDDEN_OPEN = new RegExp(String.raw`\\(?:` + HIDDEN_CMDS + String.raw`)\*?(?:\[[^\]\n]*\])*\{`, 'g');
+
+// tokens toks[a..b) inside such an argument over several lines (text[from, to) holding the
+// commands looked at): marked hidden
+function hideSpans(text, toks, a, b, from, to) {
+  if (a >= b) return;
+  HIDDEN_OPEN.lastIndex = from;
+  let m, i = a;
+  while ((m = HIDDEN_OPEN.exec(text)) && m.index < to) {
+    if (inComment(text, m.index)) continue;
+    // the argument's end: its braces balanced (\x escapes, % comments to the line end)
+    let p = m.index + m[0].length, d = 1, nl = false;
+    const lim = Math.min(text.length, p + 8000);
+    for (; p < lim && d > 0; p++) {
+      const c = text.charCodeAt(p);
+      if (c === 92) p++;
+      else if (c === 37) { while (p < lim && text.charCodeAt(p) !== 10) p++; nl = true; }
+      else if (c === 10) nl = true;
+      else if (c === 123) d++;
+      else if (c === 125) d--;
+    }
+    if (d > 0 || !nl) continue;   // (unbalanced; or on one line: lineTokens' own)
+    const s0 = m.index, e0 = p;
+    while (i < b && toks[i].s < s0) i++;
+    for (let k = i; k < b && toks[k].s < e0; k++) toks[k].hid = true;
+  }
+}
+// is offset o after a % (not \%) on its line
+function inComment(text, o) {
+  const ls = text.lastIndexOf('\n', o - 1) + 1;
+  for (let i = text.indexOf('%', ls); i >= 0 && i < o; i = text.indexOf('%', i + 1)) {
+    let bs = 0; for (let k = i - 1; k >= ls && text[k] === '\\'; k--) bs++;
+    if (bs % 2 === 0) return true;
+  }
+  return false;
+}
+// every token's hidden mark again (its line's own, then the arguments over lines): after an edit
+// that may open or close such an argument elsewhere (a brace typed, an opener's name fixed)
+// ([x0, x1): the text an edit may have changed that in -- an argument is looked at up to 8000 on
+// from its opener, so only the tokens within 8000 of the edit, by openers within 16000 before)
+function rehide(text, toks, x0 = 0, x1 = text.length) {
+  const r0 = Math.max(0, x0 - 8000), r1 = x1 + 8000;
+  let a = 0, hi = toks.length;
+  while (a < hi) { const m = (a + hi) >> 1; if (toks[m].s < r0) a = m + 1; else hi = m; }
+  let b = a; while (b < toks.length && toks[b].s < r1) b++;
+  for (let k = a; k < b; k++) toks[k].hid = toks[k].lh;
+  hideSpans(text, toks, a, b, Math.max(0, r0 - 8000), r1);
+}
+const countOpen = (s) => { HIDDEN_OPEN.lastIndex = 0; let n = 0; while (HIDDEN_OPEN.exec(s)) n++; return n; };
+
+// the editor's text, made once per document version (the document is immutable; its toString
+// costs 2-13 ms on a 100 kB document, and a keystroke asked for it many times). One string per
+// version also makes the comparisons with PV.tokText and a view's text identity checks.
+const DOCMEMO = {doc: null, text: ''};
+function docText() {
+  const d = S.view.state.doc;
+  if (DOCMEMO.doc !== d) {
+    // (while a keystroke's edit is dispatched, edit() knows the new text: S.editHint)
+    const h = S.editHint;
+    DOCMEMO.text = h && h.file === S.file && h.text.length === d.length &&
+      d.sliceString(h.from, h.from + h.insert.length) === h.insert ? h.text : d.toString();
+    DOCMEMO.doc = d;
+  }
+  return DOCMEMO.text;
+}
+
+// the words of the source (runs of letters/digits outside comments and command names), the
+// same unit as a word on the page: {n: normalized, s, e: offsets, hid: never shown}
+function srcTokens() {
+  const text = docText();
+  if (PV.tokText === text) return PV.toks;
+  const toks = [];
+  let pos = 0;
+  for (const line of text.split('\n')) { lineTokens(line, pos, toks); pos += line.length + 1; }
+  hideSpans(text, toks, 0, toks.length, 0, text.length);
+  PV.tokText = text; PV.toks = toks;
+  PV.tokSet = new Set(toks.map(t => t.n));
+  PV.chg = null;
+  PV.tokVer = (PV.tokVer || 0) + 1; PV.tokLog = [];   // no way to move older alignments along
+  return toks;
+}
+
+// after replacing [from, to) of the tokenized text by ins: tokenize only the lines it touched,
+// shift the tokens after them (and the words marked as changed since the last commit)
+function tokensEdit(old, from, to, ins, preText) {
+  if (PV.tokText !== old || !PV.toks) return;
+  const text = preText !== undefined ? preText : old.slice(0, from) + ins + old.slice(to), delta = ins.length - (to - from);
+  const ls = old.lastIndexOf('\n', from - 1) + 1;
+  let le = old.indexOf('\n', to); if (le < 0) le = old.length;
+  const toks = PV.toks;
+  // binary search for first token with s >= ls
+  let lo = 0, hi = toks.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (toks[m].s < ls) lo = m + 1; else hi = m; }
+  const a = lo;
+  let b = a; while (b < toks.length && toks[b].s <= le) b++;
+  const mid = [];
+  let pos = ls;
+  for (const line of text.slice(ls, le + delta).split('\n')) { lineTokens(line, pos, mid); pos += line.length + 1; }
+  // (inside an argument over lines that starts before the edit: looked for up to 8000 back)
+  hideSpans(text, mid, 0, mid.length, Math.max(0, ls - 8000), le + delta + 1);
+  // an edit that may open or close such an argument (a brace, a %, a backslash typed or deleted;
+  // an opener's name made or unmade): the marks of all tokens again, after the splice below
+  const reh = /[{}%\\]/.test(ins) || /[{}%\\]/.test(old.slice(from, to)) ||
+    countOpen(old.slice(ls, le)) !== countOpen(text.slice(ls, le + delta));
+  const dt = mid.length - (b - a);
+  if (delta) for (let i = b; i < toks.length; i++) { toks[i].s += delta; toks[i].e += delta; }
+  if (dt === 0) {
+    for (let i = 0; i < mid.length; i++) toks[a + i] = mid[i];
+  } else {
+    toks.splice(a, b - a, ...mid);
+  }
+  if (reh) rehide(text, toks, ls, le + delta);
+  PV.tokText = text;
+  PV.tokVer = (PV.tokVer || 0) + 1;
+  PV.tokLog = (PV.tokLog || []).concat([{ver: PV.tokVer, a, b, dt}]).slice(-200);
+  for (const t of mid) PV.tokSet.add(t.n);
+  // the change marks follow (recomputed exactly once typing pauses)
+  if (PV.chg && PV.chg.for === old) {
+    const map = new Map();
+    for (const [i, h] of PV.chg.map) if (i < a) map.set(i, h); else if (i >= b) map.set(i + dt, h);
+    for (let i = a; i < a + mid.length; i++) if (mid[i - a].s <= from + ins.length && mid[i - a].e >= from) map.set(i, -1);
+    PV.chg = {for: text, hv: PV.chg.hv, map, rough: true};
+  } else PV.chg = null;
+  if (PV.chg) PV.chg.stale = true;   // recomputed exactly when typing pauses
+  scheduleChanges();
+}
+
+function lineTokens(line, pos, toks) {
+  {
+    let cut = line.length;
+    for (let i = line.indexOf('%'); i >= 0; i = line.indexOf('%', i + 1)) {
+      let bs = 0; for (let k = i - 1; k >= 0 && line[k] === '\\'; k--) bs++;
+      if (bs % 2 === 0) { cut = i; break; }
+    }
+    const part = line.slice(0, cut), hidden = [];
+    for (const m of part.matchAll(HIDDEN_ARGS)) hidden.push([m.index, m.index + m[0].length]);
+    const re = /\\[A-Za-z@]+\*?|[\p{L}\p{N}]+/gu;
+    let m;
+    while ((m = re.exec(part))) {
+      if (m[0][0] === '\\') continue;
+      const hid = hidden.some(([a, b]) => m.index >= a && m.index < b);
+      toks.push({n: normW(m[0]), s: pos + m.index, e: pos + m.index + m[0].length, hid, lh: hid});
+    }
+  }
+}
+
+// ---------- display lists (parseDL: texlayout.js) ----------
+async function getFont(fd) {
+  const k = fd.key;
+  if (!FONTS[k]) {
+    FONTS[k] = (async () => {
+      let j = {m: 0.001, g: {}}, missing = false;
+      if (fd.pfb !== '-') {
+        try {
+          const r = await fetch('/api/doc/font?' + new URLSearchParams({pfb: fd.pfb, enc: fd.enc}));
+          if (r.ok) j = await r.json(); else missing = true;
+        } catch (e) { missing = true; }   // (the server unreachable and the font not kept)
+      }
+      j.p2 = {};
+      j.bb = {};
+      FONTS[k] = missing ? undefined : j;   // (missing: asked again next time)
+      return j;
+    })();
+  }
+  return FONTS[k];
+}
+
+// TeX font metrics, for laying out predicted text (texlayout.js)
+const TFMQ = {};
+function getTfm(name) {
+  if (TFM[name] || TFMQ[name]) return TFMQ[name];
+  // (v: the JSON's version -- 3: with heights and depths --; the service worker keeps each URL forever)
+  return TFMQ[name] = fetch('/api/doc/tfm?' + new URLSearchParams({name, v: 3}))
+    .then(r => r.ok ? r.json() : null).then(j => { if (j) TFM[name] = j; }).catch(() => {});
+}
+// a virtual font's glyph map (which real glyphs make each character)
+const VFQ = {};
+function getVf(name) {
+  if (VF[name] !== undefined || VFQ[name]) return VFQ[name];
+  return VFQ[name] = fetch('/api/doc/vf?' + new URLSearchParams({name}))
+    .then(r => r.ok ? r.json() : null).then(j => { VF[name] = j; }).catch(() => { VF[name] = null; });
+}
+function loadHyph() {
+  if (HYPH || PV.hyphQ) return;
+  PV.hyphQ = fetch('/api/doc/hyph?' + new URLSearchParams({repo: S.repo || ''})).then(r => r.ok ? r.json() : null).then(j => { if (j) HYPH = j; }).catch(() => {});
+}
+
+// the parsed page with this hash, its fonts loaded (text: the display list, if at hand)
+async function getPage(h, text) {
+  if (!h) return null;
+  if (DL[h] && !(DL[h] instanceof Promise)) return DL[h];
+  if (!DL[h]) {
+    DL[h] = (async () => {
+      let t = text !== undefined ? text : RAW[h];
+      delete RAW[h];
+      if (t === undefined) {
+        let r = null;
+        try { r = await fetch('/api/doc/dl?' + new URLSearchParams({repo: S.repo, h})); } catch (e) { r = null; }
+        if (!r || !r.ok) { delete DL[h]; return null; }
+        t = await r.text();
+      }
+      const pg = parseDL(t, PV.size);
+      await Promise.all(Object.values(pg.fonts).map(async fd => { fd.font = await getFont(fd); })
+        .concat(tfmNames(pg).map(getTfm))
+        .concat([...new Set(Object.values(pg.fonts).filter(fd => fd.pfb === '-').map(fd => fd.base))].map(getVf)));
+      try { learnPage(pg); } catch (e) { console.warn('learnPage', e); }
+      DL[h] = pg;
+      return pg;
+    })();
+  }
+  return DL[h];
+}
+function pageNow(h) { const pg = DL[h]; return pg && !(pg instanceof Promise) ? pg : null; }
+
+function glyph(fd, c) { return fd.font && fd.font.g[c]; }
+function path2d(fd, c) {
+  const p2 = fd.font.p2;
+  if (p2[c] === undefined) { const g = fd.font.g[c]; p2[c] = g ? new Path2D(g[1]) : null; }
+  return p2[c];
+}
+
+// ---------- glyph bitmap sprite atlas ----------
+// Rasterizing thousands of Type 1 Path2D cubic Beziers on every keystroke/redraw dominates drawPage.
+// Each (font, size, expansion, slant, color, subpixel phase, glyph) is rasterized once onto a
+// shelf-packed canvas atlas and blitted 1:1 with ctx.drawImage.
+const SVG_TOK_RE = /[MmLlHhVvCcSsQqTtZzAa]|-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g;
+const EMPTY_BB = [];
+function svgPathBounds(d) {
+  if (!d) return EMPTY_BB;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  let cx = 0, cy = 0, sx = 0, sy = 0, px = 0, py = 0, cmd = '', prev = '';
+  const add = (x, y) => { if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; };
+  const toks = d.match(SVG_TOK_RE);
+  if (!toks) return EMPTY_BB;
+  let i = 0;
+  const num = () => +toks[i++];
+  while (i < toks.length) {
+    const t = toks[i];
+    if ((t >= 'A' && t <= 'Z') || (t >= 'a' && t <= 'z')) { cmd = t; i++; }
+    if (cmd === 'Z' || cmd === 'z') { cx = sx; cy = sy; prev = cmd; continue; }
+    if (cmd === 'A' || cmd === 'a') return null;   // arcs: fall back to vector Path2D
+    if (cmd === 'M') { cx = sx = num(); cy = sy = num(); add(cx, cy); prev = cmd; cmd = 'L'; }
+    else if (cmd === 'm') { cx += num(); cy += num(); sx = cx; sy = cy; add(cx, cy); prev = cmd; cmd = 'l'; }
+    else if (cmd === 'L') { cx = num(); cy = num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'l') { cx += num(); cy += num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'H') { cx = num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'h') { cx += num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'V') { cy = num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'v') { cy += num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'C') { add(num(), num()); px = num(); py = num(); add(px, py); cx = num(); cy = num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'c') { add(cx + num(), cy + num()); px = cx + num(); py = cy + num(); add(px, py); cx += num(); cy += num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'S') {
+      if (prev === 'C' || prev === 'c' || prev === 'S' || prev === 's') add(2 * cx - px, 2 * cy - py);
+      px = num(); py = num(); add(px, py); cx = num(); cy = num(); add(cx, cy); prev = cmd;
+    } else if (cmd === 's') {
+      if (prev === 'C' || prev === 'c' || prev === 'S' || prev === 's') add(2 * cx - px, 2 * cy - py);
+      px = cx + num(); py = cy + num(); add(px, py); cx += num(); cy += num(); add(cx, cy); prev = cmd;
+    } else if (cmd === 'Q') { px = num(); py = num(); add(px, py); cx = num(); cy = num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'q') { px = cx + num(); py = cy + num(); add(px, py); cx += num(); cy += num(); add(cx, cy); prev = cmd; }
+    else if (cmd === 'T') {
+      if (prev === 'Q' || prev === 'q' || prev === 'T' || prev === 't') { px = 2 * cx - px; py = 2 * cy - py; } else { px = cx; py = cy; }
+      add(px, py); cx = num(); cy = num(); add(cx, cy); prev = cmd;
+    } else if (cmd === 't') {
+      if (prev === 'Q' || prev === 'q' || prev === 'T' || prev === 't') { px = 2 * cx - px; py = 2 * cy - py; } else { px = cx; py = cy; }
+      add(px, py); cx += num(); cy += num(); add(cx, cy); prev = cmd;
+    } else return null;
+  }
+  return minX <= maxX ? [minX, minY, maxX, maxY] : EMPTY_BB;
+}
+function glyphBounds(fd, c) {
+  const bb = fd.font.bb || (fd.font.bb = {});
+  let b = bb[c];
+  if (b === undefined) { const g = fd.font.g[c]; b = bb[c] = g ? svgPathBounds(g[1]) : EMPTY_BB; }
+  return b;
+}
+
+const ATLAS_SZ = 1024, ATLAS_MAX = 8;
+const GLYPH_ATLAS = {pages: [], buckets: new Map(), cur: null, x: 0, y: 0, rowH: 0, gen: 0};
+function atlasReset() {
+  GLYPH_ATLAS.pages.length = 0; GLYPH_ATLAS.buckets.clear();
+  GLYPH_ATLAS.cur = null; GLYPH_ATLAS.x = 0; GLYPH_ATLAS.y = 0; GLYPH_ATLAS.rowH = 0;
+  GLYPH_ATLAS.gen++;
+}
+function atlasNewPage() {
+  if (GLYPH_ATLAS.pages.length >= ATLAS_MAX) atlasReset();
+  const cv = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(ATLAS_SZ, ATLAS_SZ) : document.createElement('canvas');
+  cv.width = ATLAS_SZ; cv.height = ATLAS_SZ;
+  const ctx = cv.getContext('2d');
+  const pg = {cv, ctx};
+  GLYPH_ATLAS.pages.push(pg);
+  GLYPH_ATLAS.cur = pg; GLYPH_ATLAS.x = 0; GLYPH_ATLAS.y = 0; GLYPH_ATLAS.rowH = 0;
+  return pg;
+}
+function atlasBucket(fd, sk, col, subN) {
+  const key = `${fd.key}|${Math.round(sk * 10000)}|${Math.round(fd.xs * 10000)}|${Math.round(fd.slant * 10000)}|${col}|${subN}`;
+  let b = GLYPH_ATLAS.buckets.get(key);
+  if (!b) { b = new Array(512); GLYPH_ATLAS.buckets.set(key, b); }
+  return b;
+}
+function glyphSprite(bucket, fd, c, sk, col, phase, subN) {
+  const idx = subN === 2 ? ((c << 1) | phase) : c;
+  let sp = bucket[idx];
+  if (sp !== undefined) return sp;
+  const b = glyphBounds(fd, c);
+  if (b === EMPTY_BB) { bucket[idx] = false; return false; }   // empty glyph (space)
+  if (!b) return null;   // unknown bounds: vector fallback
+  const skx = sk * fd.xs, sks = sk * fd.slant, fx = phase / subN;
+  const cs1 = sks * b[1], cs2 = sks * b[3];
+  const ox = Math.floor(skx * b[0] + (cs1 < cs2 ? cs1 : cs2) + fx) - 1;
+  const rx1 = Math.ceil(skx * b[2] + (cs1 > cs2 ? cs1 : cs2) + fx) + 1;
+  const oy = Math.floor(-sk * b[3]) - 1;
+  const ry1 = Math.ceil(-sk * b[1]) + 1;
+  const sw = rx1 - ox, sh = ry1 - oy;
+  if (sw <= 0 || sh <= 0) { bucket[idx] = false; return false; }
+  if (sw > 256 || sh > 256) return null;   // giant glyph: vector fallback
+  const path = path2d(fd, c);
+  if (!path) { bucket[idx] = false; return false; }
+  const gen = GLYPH_ATLAS.gen;
+  let ap = GLYPH_ATLAS.cur || atlasNewPage();
+  if (GLYPH_ATLAS.x + sw > ATLAS_SZ) { GLYPH_ATLAS.x = 0; GLYPH_ATLAS.y += GLYPH_ATLAS.rowH; GLYPH_ATLAS.rowH = 0; }
+  if (GLYPH_ATLAS.y + sh > ATLAS_SZ) ap = atlasNewPage();
+  if (GLYPH_ATLAS.gen !== gen) bucket = atlasBucket(fd, sk, col, subN);
+  const sx = GLYPH_ATLAS.x, sy = GLYPH_ATLAS.y;
+  GLYPH_ATLAS.x += sw + 1; if (sh + 1 > GLYPH_ATLAS.rowH) GLYPH_ATLAS.rowH = sh + 1;
+  const actx = ap.ctx;
+  actx.setTransform(skx, 0, sks, -sk, sx - ox + fx, sy - oy);
+  actx.fillStyle = col;
+  actx.fill(path);
+  sp = {cv: ap.cv, sx, sy, sw, sh, ox, oy};
+  bucket[idx] = sp;
+  return sp;
+}
+
+// per font and code: the glyph's text, its characters (NFKC), which are word characters, advance
+function glyphInfo(fd, c) {
+  const cache = fd._gi || (fd._gi = {});
+  let gi = cache[c];
+  if (gi === undefined) {
+    const g = glyph(fd, c), text = g ? g[2] : '';
+    const chars = [...text.normalize('NFKC')];
+    // l, r: the ink's left and right (from the glyph's origin; r < l: no ink)
+    const bb = g && svgPathBounds(g[1]), k = fd && fd.font ? fd.font.m * fd.size * fd.xs : 0;
+    const ink = bb && bb.length && Number.isFinite(bb[0]);
+    gi = cache[c] = {text, chars, word: chars.map(isWordCh), space: /\s/.test(text), a: fd ? adv(fd, c) : 0,
+      l: ink ? bb[0] * k : 0, r: ink ? bb[2] * k : -1};
+  }
+  return gi;
+}
+function adv(fd, c) { const g = glyph(fd, c); return g ? g[0] * fd.font.m * fd.size * fd.xs : 0; }
+
+// ---------- words of a page (positions in sp) ----------
+// A word is a run of letters/digits, exactly as in srcTokens (punctuation separates words on
+// both sides, so "focu;;p[pkop" is three words on the page and in the source).
+// word: {t: text, n: normalized, x0, x1, y0, y1, v (baseline), f (font), nx: x of every
+//        character boundary (n.length + 1 entries), eol (last on its line), trail (the
+//        character right after it, e.g. "-"), hy (hyphenated at the line end: joined with the
+//        next word), n1 (characters before the hyphen), cont (the second half), m (transformed)}
+function pageWords(pg) {
+  if (pg.words) return pg.words;   // a page's words do not change (only how they align does)
+  if (S.view) srcTokens();
+  if (pg.wbase) {   // a predicted page: its base's words, the paragraph's own words new
+    const ws = derivedWords(pg);
+    pg.wbase = null;
+    return pg.words = ws;
+  }
+  pg.words = wordsOf(pg, (glyphAt) => {
+    // the glyphs in reading order: by the page's characters, else as listed
+    if (pg.chars && pg.chars.length) { for (const ch of pg.chars) for (let k = ch.o0; k < ch.o1; k++) glyphAt(pg.ops[k]); }
+    else for (const op of pg.ops) glyphAt(op);
+  });
+  return pg.words;
+}
+
+// the words of a predicted page: those of the page it was predicted from, but the paragraph's
+// (rebuilt from its new glyphs), and what follows it in its column moved by its change in lines
+function derivedWords(pg) {
+  const b = pg.wbase, pt = 65536;
+  const bw = pageWords(b.base);
+  const inCol = (w) => w.x0 >= b.L - 6 * pt && w.x1 <= b.R + 6 * pt;
+  const inPara = (w) => inCol(w) && w.lv >= b.y0 - pt && w.lv <= b.y1 + pt;
+  const pw = wordsOf(pg, (glyphAt) => { for (const ch of b.chars) for (let k = ch.o0; k < ch.o1; k++) glyphAt(pg.ops[k]); });
+  if (!b.dv) {   // the same lines: the base's words, the paragraph's (one run of them) replaced
+    let i0 = -1, i1 = -1;
+    bw.forEach((w, k) => { if (inPara(w)) { if (i0 < 0) i0 = k; i1 = k; } });
+    if (i0 >= 0) {
+      let ok = true;
+      for (let k = i0; k <= i1; k++) if (!inPara(bw[k])) { ok = false; break; }
+      if (ok) {
+        const base = bw[i0].line;
+        for (const w of pw) w.line += base;   // its lines are the paragraph's lines
+        pg.alignSeed = {base: b.base, i0, n: pw.length, skip: i1 - i0 + 1};   // and its alignment, mostly
+        return bw.slice(0, i0).concat(pw, bw.slice(i1 + 1));
+      }
+    }
+  }
+  const out = [];
+  let placed = false;
+  for (const w of bw) {
+    if (inPara(w)) { if (!placed) { out.push(...pw); placed = true; } continue; }
+    if (b.dv && inCol(w) && w.lv > b.y1 + pt && w.lv <= b.bottom + pt) {
+      if (w.lv + b.dv > b.bottom + pt) continue;   // pushed off the page
+      const mv = (gs) => gs && gs.map(g => Object.assign({}, g, {v: g.v + b.dv, y0: g.y0 + b.dv, y1: g.y1 + b.dv}));
+      out.push(Object.assign({}, w, {v: w.v + b.dv, lv: w.lv + b.dv, y0: w.y0 + b.dv, y1: w.y1 + b.dv, after: mv(w.after), lead: mv(w.lead)}));
+    } else out.push(w);
+  }
+  if (!placed) out.push(...pw);
+  // lines numbered again, in order; the last word of each ends its line
+  let line = -1, lv = null;
+  const mine = new Set(pw);
+  for (let k = 0; k < out.length; k++) {
+    const w = out[k] = mine.has(out[k]) ? out[k] : Object.assign({}, out[k]);
+    if (lv === null || Math.abs(w.lv - lv) > 0.5 * pt) { line++; lv = w.lv; }
+    w.line = line;
+  }
+  for (let k = 0; k < out.length; k++) out[k].eol = k === out.length - 1 || out[k + 1].line !== out[k].line;
+  return out;
+}
+
+// the words of the glyphs feed(glyphAt) goes through, in reading order
+function wordsOf(pg, feed) {
+  const ws = [], lines = [];
+  let cur = null, line = null, lastH = 0, lastV = 0, lastA = 0, any = false, lead = [];
+  const flush = () => {
+    if (!cur) return;
+    // (the end: past the last letter's ink too -- an f's hook)
+    if (cur.ink !== null && cur.ink > cur.x1) cur.nx[cur.nx.length - 1] = cur.ink;
+    delete cur.ink;
+    cur.line = lines.length - 1; ws.push(cur); cur = null;
+  };
+  const glyphAt = (op) => {
+    if (op.t !== 'g') return;
+    const fd = pg.fonts[op.f], gi = fd && glyphInfo(fd, op.c);
+    const a = (gi ? gi.a : 0) * op.sc, size = (fd ? fd.size : 655360) * op.sc;
+    const X = op.X, Y = op.Y;
+    // a new line: well below/above the line's baseline (sub- and superscripts are within
+    // ~0.5em of it, the next line ~1.2em away)
+    if (!line || Math.abs(Y - line.v) > 0.8 * Math.max(size, line.size)) {
+      flush(); if (ws.length) ws[ws.length - 1].eol = true;
+      line = {v: Y, size}; lines.push(line); lead = [];
+    } else {
+      if (size > line.size * 1.05) { line.v = Y; line.size = size; }   // the line's main text
+      const gap = any ? X - (lastH + lastA) : 0;
+      if (gap > size * 0.12 || gap < -size * 0.5 || Math.abs(Y - lastV) > size * 0.05) flush();
+    }
+    lastH = X; lastV = Y; lastA = a; any = true;
+    if (!gi || !gi.text || gi.space) { flush(); return; }
+    // the characters of this glyph (a ligature has several) share its advance
+    const chars = gi.chars, nc = chars.length;
+    const inkL = X + gi.l * op.sc, inkR = gi.r >= gi.l ? X + gi.r * op.sc : null;
+    for (let k = 0; k < nc; k++) {
+      const ch = chars[k];
+      if (!gi.word[k]) {
+        if (cur) { cur.trail = ch; flush(); }
+        // (the glyphs after a word on its line, up to the next word: punctuation, a citation's
+        // "[12]" -- caret stops between words, see pageStops)
+        const lw = ws[ws.length - 1], g = {t: ch, x0: X + a * k / nc, x1: X + a * (k + 1) / nc, v: Y, y0: Y - size * 0.75, y1: Y + size * 0.25};
+        if (lw && lw.line === lines.length - 1) (lw.after || (lw.after = [])).push(g);
+        else lead.push(g);   // (before the line's first word: "(" or a quote that starts a line)
+        continue;
+      }
+      const xa = X + a * k / nc, xb = X + a * (k + 1) / nc;
+      // between two glyphs: halfway between their ink (else between the one's advance and the
+      // next one's start -- a kern)
+      if (cur && k === 0) {
+        const e = cur.nx.length - 1;
+        cur.nx[e] = cur.ink !== null && inkR !== null ? (cur.ink + inkL) / 2 : (cur.nx[e] + xa) / 2;
+      }
+      if (!cur) {
+        cur = {t: '', n: '', x0: xa, x1: xa, y0: Y - size * 0.75, y1: Y + size * 0.25, v: Y, nx: [k === 0 && inkR !== null ? Math.min(xa, inkL) : xa], f: op.f, m: !!op.m, ink: null};   // (an italic f's tail)
+        if (lead.length) { cur.lead = lead; lead = []; }
+      }
+      cur.t += ch; cur.nx.push(xb); cur.x1 = xb;
+      cur.ink = k === nc - 1 ? inkR : null;
+      if (Y - size * 0.75 < cur.y0) cur.y0 = Y - size * 0.75;
+      if (Y + size * 0.25 > cur.y1) cur.y1 = Y + size * 0.25;
+    }
+  };
+  feed(glyphAt);
+  flush();
+  if (ws.length) ws[ws.length - 1].eol = true;
+  for (const w of ws) {
+    const n = /^[A-Za-z0-9]*$/.test(w.t) ? w.t.toLowerCase() : normW(w.t);   // (ASCII: no Unicode work)
+    // (the glyphs' own boundaries; spread evenly only where normalizing changed the length)
+    if (w.nx.length !== n.length + 1)
+      w.nx = Array.from({length: n.length + 1}, (_, i) => w.x0 + (w.x1 - w.x0) * i / Math.max(1, n.length));
+    w.n = n;
+  }
+  // "hyphen-" + "ation" across a line break is one word if the source has it as one word
+  const set = PV.tokSet;
+  for (let k = 0; k + 1 < ws.length; k++) {
+    const w = ws[k], nx = ws[k + 1];
+    if (w.eol && w.trail === '-' && !nx.cont && (!set || set.has(w.n + nx.n))) {
+      w.hy = true; w.n1 = w.n.length; w.n = w.n + nx.n; nx.cont = true;
+    }
+  }
+  for (const w of ws) w.lv = lines[w.line].v;   // the baseline of the word's line
+  return ws;
+}
+
+// source token index of every word of page pg (-1: not from the open file / not found):
+// walk the page in order, finding each word a little ahead of the previous match
+// the words of pg.align marked -2 (newly added or in an edited token span) are looked for again;
+// words already known unaligned (-1) outside the edit are skipped
+function realign(pg, ws, toks) {
+  const out = pg.align;
+  let j = -1, miss = 0;
+  for (let k = 0; k < ws.length; k++) {
+    const cur = out[k];
+    if (cur >= 0) { j = cur; miss = 0; continue; }
+    if (cur !== -2) continue;
+    out[k] = -1;
+    const w = ws[k];
+    if (w.cont || !w.n) continue;
+    let f = -1;
+    const reach = w.n.length <= 1 || /^\d+$/.test(w.n) ? 3 : 30;
+    if (j >= 0) for (let i = j + 1; i < Math.min(toks.length, j + reach); i++) if (toks[i].n === w.n && !toks[i].hid) { f = i; break; }
+    if (f < 0 && (j < 0 || miss >= 3)) { const loc = locateLocal(pg, k); if (loc) f = loc.i; }
+    if (f >= 0) { out[k] = f; j = f; miss = 0; if (w.hy && k + 1 < ws.length) out[k + 1] = f; }
+    else miss++;
+  }
+  pg.alignFor = PV.tokText; pg.alignVer = PV.tokVer;
+  return out;
+}
+
+function alignPage(pg) {
+  const toks = srcTokens(), ws = pageWords(pg);
+  if (pg.align && pg.alignFor === PV.tokText) return pg.align;
+  // an alignment made before the last edits: moved along with the tokens (an edit shifts the
+  // tokens after it); only the words that were in (or adjacent to) an edited range are looked for again
+  if (pg.align && pg.alignVer !== undefined && PV.tokLog.length && PV.tokLog[0].ver <= pg.alignVer + 1 &&
+      PV.tokLog[PV.tokLog.length - 1].ver === PV.tokVer) {
+    const out = pg.align.slice();
+    for (const e of PV.tokLog) {
+      if (e.ver <= pg.alignVer) continue;
+      let prevOk = -1;
+      for (let k = 0; k < out.length; k++) {
+        const i = out[k];
+        if (i < 0) continue;
+        if (i >= e.a) {
+          out[k] = i >= e.b ? i + e.dt : -2;
+          if (prevOk < e.b && (i < e.b || prevOk < e.a)) {
+            for (let q = k - 1; q >= 0 && out[q] < 0; q--) out[q] = -2;
+          }
+        }
+        prevOk = i;
+      }
+      if (prevOk < e.b) for (let q = out.length - 1; q >= 0 && out[q] < 0; q--) out[q] = -2;
+    }
+    pg.align = out;
+    return realign(pg, ws, toks);
+  }
+  if (!pg.align && pg.alignSeed) {   // a predicted page: its base page's alignment, the paragraph's words new
+    const sd = pg.alignSeed; pg.alignSeed = null;
+    const ba = alignPage(sd.base);
+    pg.align = ba.slice(0, sd.i0).concat(new Array(sd.n).fill(-2), ba.slice(sd.i0 + sd.skip));
+    if (pg.align.length === ws.length) {
+      pg.alignVer = PV.tokVer - 1;   // brought up to date (the paragraph's -2 words looked for) below
+      return realign(pg, ws, toks);
+    }
+    pg.align = null;
+  }
+  const out = new Array(ws.length).fill(-1);
+  let j = -1, miss = 0;
+  for (let k = 0; k < ws.length; k++) {
+    const w = ws[k];
+    if (w.cont || !w.n) continue;
+    let f = -1;
+    // a lone digit or letter (a citation or footnote mark) only right after the previous word
+    const reach = w.n.length <= 1 || /^\d+$/.test(w.n) ? 3 : 30;
+    if (j >= 0) for (let i = j + 1; i < Math.min(toks.length, j + reach); i++) if (toks[i].n === w.n && !toks[i].hid) { f = i; break; }
+    if (f < 0 && (j < 0 || miss >= 3)) { const loc = locateLocal(pg, k); if (loc) f = loc.i; }
+    if (f >= 0) { out[k] = f; j = f; miss = 0; if (w.hy && k + 1 < ws.length) out[k + 1] = f; }
+    else miss++;
+  }
+  pg.align = out; pg.alignFor = PV.tokText; pg.alignVer = PV.tokVer;
+  return out;
+}
+
+// ---------- pages ----------
+function pgEl(p) {
+  const e = PV.pgEls && PV.pgEls[p];
+  if (e && e.isConnected !== false) return e;
+  const q = document.querySelector(`.pg[data-p="${p}"]`);
+  if (q && PV.pgEls) PV.pgEls[p] = q;
+  return q;
+}
+function pvWidth() { const c = $('#pages'); return c ? Math.max(200, c.clientWidth - 44) : 600; }
+function pageSize(p) { const pg = pageNow(PV.hashes[p]); return pg ? [pg.w, pg.h] : PV.size; }
+
+async function pvAttach(hashes) {
+  if (PV.hyphRepo !== S.repo) { HYPH = null; PV.hyphQ = null; PV.hyphRepo = S.repo; }   // (the document's own exceptions)
+  loadHyph();
+  PV.hashes = [null, ...hashes]; PV.pages = hashes.length; PV.pred = {};
+  PV.of = S.repo + ':' + S.doc;   // (whose pages: agentview.js answers only for these)
+  PV.caret = null; PV.anchor = null; PV.echo = null; PV.cd = null;
+  if (hashes.length) { const pg = await getPage(hashes[0]); if (pg) PV.size = [pg.w, pg.h]; }
+  pvBuild();
+}
+
+function pvBuild() {
+  const box = $('#pages'); if (!box) return;
+  const W = pvWidth();
+  let html = '<textarea id="pkb" class="kb" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Edit the document"></textarea>';
+  for (let p = 1; p <= PV.pages; p++) {
+    const [w, h] = pageSize(p);
+    html += `<div class="pg" data-p="${p}" style="width:${W}px;height:${Math.round(W * h / w)}px"><canvas></canvas><div class="sel"></div><div class="caret"></div><span class="pnum">${p}</span></div>`;
+  }
+  box.innerHTML = html;
+  PV.drawn = []; PV.drawnPg = {}; PV.pgEls = []; PV.caretEl = null; PV.hasSel = false;
+  if (PV.obs) PV.obs.disconnect();
+  PV.obs = new IntersectionObserver((es) => { for (const e of es) if (e.isIntersecting) drawPage(+e.target.dataset.p); },
+                                    {root: box, rootMargin: '800px 0px'});
+  for (const pg of box.querySelectorAll('.pg')) { PV.pgEls[+pg.dataset.p] = pg; PV.obs.observe(pg); }
+  bindPages();
+  paintCaret();
+  drawSelection();
+}
+
+function pvResizePages(prevN, n) {
+  const box = $('#pages');
+  if (!box || !$('#pkb') || !PV.obs) { pvBuild(); return false; }
+  if (!PV.pgEls) PV.pgEls = [];
+  const W = pvWidth();
+  if (n > prevN) {
+    const frag = document.createDocumentFragment();
+    const added = [];
+    for (let p = prevN + 1; p <= n; p++) {
+      const [w, h] = pageSize(p);
+      const d = document.createElement('div');
+      d.className = 'pg'; d.dataset.p = String(p);
+      d.style.width = W + 'px'; d.style.height = Math.round(W * h / w) + 'px';
+      d.innerHTML = `<canvas></canvas><div class="sel"></div><div class="caret"></div><span class="pnum">${p}</span>`;
+      frag.appendChild(d);
+      PV.pgEls[p] = d;
+      added.push(d);
+    }
+    box.appendChild(frag);
+    for (const d of added) PV.obs.observe(d);
+  } else if (n < prevN) {
+    for (let p = n + 1; p <= prevN; p++) {
+      const el = pgEl(p);
+      if (el) { PV.obs.unobserve(el); el.remove(); }
+      delete PV.drawn[p];
+      delete PV.pgEls[p];
+    }
+    PV.drawn.length = n + 1;
+    PV.pgEls.length = n + 1;
+  }
+  return true;
+}
+
+function visible(p) {
+  const box = $('#pages'), el = pgEl(p); if (!box || !el) return false;
+  const a = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+  return a.bottom > b.top - 800 && a.top < b.bottom + 800;
+}
+
+// draw page p from its display list
+// band {y0, y1, x0?, x1?} (sp): only that part changed (a predicted paragraph), redraw just it
+async function drawPage(p, force, band) {
+  const el = pgEl(p), h = PV.hashes[p]; if (!el || !h) return;
+  if (!force && PV.drawn[p] === h) return;
+  // (a page at hand is drawn now, before the caller goes on -- placing the caret on a predicted
+  // page takes longer than drawing it; one still to be parsed after the wait)
+  const pg = pageNow(h) || await getPage(h); if (!pg || PV.hashes[p] !== h || pgEl(p) !== el) return;
+  const t0 = performance.now();
+  const cssW = el.clientWidth, cssH = Math.round(cssW * pg.h / pg.w);
+  if (el.clientHeight !== cssH) el.style.height = cssH + 'px';
+  const dpr = window.devicePixelRatio || 1, cv = el.querySelector('canvas');
+  const W = Math.round(cssW * dpr), H = Math.round(cssH * dpr);
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; band = null; }
+  if (band && !PV.drawn[p]) band = null;
+  // a predicted page: what differs from the page drawn now. Both descend from the same TeX page:
+  // where either differs from it (their diff bands); else all of it.
+  if (band && pg.pred) {
+    const dr = PV.drawnPg && PV.drawnPg[p];
+    const tb = (x) => x.texBase || x;
+    band = dr && PV.drawn[p] && tb(dr) === tb(pg) && pg.diff ? bandUnion(pg.diff, dr.pred ? (dr.diff || {y0: 0, y1: dr.h}) : null) : null;
+  }
+  const ctx = cv.getContext('2d'), s = W / pg.w;
+  const subN = dpr >= 1.5 ? 1 : 2;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.save();
+  const hasX = !!(band && band.x0 !== undefined && band.x1 !== undefined);
+  if (band) {
+    const x0 = hasX ? Math.max(0, Math.floor(band.x0 * s)) : 0;
+    const x1 = hasX ? Math.min(W, Math.ceil(band.x1 * s)) : W;
+    const y0 = Math.max(0, Math.floor(band.y0 * s)), y1 = Math.min(H, Math.ceil(band.y1 * s));
+    ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
+    ctx.fillStyle = '#fff'; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  } else { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); }
+  const lo = band ? band.y0 - 30 * 65536 : -Infinity, hi = band ? band.y1 + 30 * 65536 : Infinity;
+  const xlo = hasX ? band.x0 - 30 * 65536 : -Infinity, xhi = hasX ? band.x1 + 30 * 65536 : Infinity;
+  let col = null, isId = true;
+  let lastF = -1, lastCol = null, lastBucket = null, lastSk = 0, lastGen = -1;
+  const base = (m) => { isId = false; m ? ctx.setTransform(s * m[0], s * m[1], s * m[2], s * m[3], s * m[4], s * m[5]) : ctx.setTransform(s, 0, 0, s, 0, 0); };
+  for (const op of pg.ops) {
+    if (op.t === 'x') continue;   // a glyph a predicted page replaced
+    if (band && !op.m && (op.v < lo || op.v > hi)) continue;
+    if (op.t === 'g') {
+      if (hasX && !op.m && (op.h < xlo || op.h > xhi)) continue;
+      const fd = pg.fonts[op.f]; if (!fd || !fd.font) continue;
+      if (!op.m) {
+        if (op.f !== lastF || op.col !== lastCol || lastGen !== GLYPH_ATLAS.gen) {
+          lastF = op.f; lastCol = op.col; lastGen = GLYPH_ATLAS.gen;
+          lastSk = s * fd.size * fd.font.m;
+          lastBucket = atlasBucket(fd, lastSk, op.col, subN);
+        }
+        const px = op.h * s;
+        let phase = 0, dx0;
+        if (subN === 2) { const q = Math.round(px * 2); phase = q & 1; dx0 = (q - phase) >> 1; }
+        else dx0 = Math.round(px);
+        const sp = glyphSprite(lastBucket, fd, op.c, lastSk, op.col, phase, subN);
+        if (sp) {
+          if (!isId) { ctx.setTransform(1, 0, 0, 1, 0, 0); isId = true; }
+          ctx.drawImage(sp.cv, sp.sx, sp.sy, sp.sw, sp.sh, dx0 + sp.ox, Math.round(op.v * s) + sp.oy, sp.sw, sp.sh);
+          continue;
+        }
+        if (sp === false) continue;
+      }
+      if (op.col !== col) { col = op.col; ctx.fillStyle = col; }
+      const path = path2d(fd, op.c); if (!path) continue;
+      const k = fd.size * fd.font.m;
+      isId = false;
+      if (op.m) { base(op.m); ctx.transform(k * fd.xs, 0, k * fd.slant, -k, op.h, op.v); }
+      else ctx.setTransform(s * k * fd.xs, 0, s * k * fd.slant, -s * k, op.h * s, op.v * s);
+      ctx.fill(path);
+    } else if (op.t === 'r') {
+      if (op.col !== col) { col = op.col; ctx.fillStyle = col; }
+      base(op.m);
+      ctx.fillRect(op.h, op.v - op.ht, Math.max(op.w, 0.6 / s), Math.max(op.ht, 0.6 / s));
+    } else if (op.t === 'i') {
+      base(op.m);
+      const img = image(op);
+      if (img && img.complete && img.naturalWidth) ctx.drawImage(img, op.h, op.v - op.ht, op.w, op.ht);
+      else { ctx.fillStyle = '#f2f2f2'; ctx.fillRect(op.h, op.v - op.ht, op.w, op.ht); col = null; }
+    }
+  }
+  ctx.restore();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  PV.drawn[p] = h; (PV.drawnPg = PV.drawnPg || {})[p] = pg;
+  drawMarks(p, pg);
+  if (window.GTX) GTX.mark('draw', {p, h, ms: Math.round(performance.now() - t0)});
+}
+
+// what changed since the last commit: a blue line under it, in a layer over the page's canvas (so
+// that marking anew -- when typing pauses -- draws no page again). The diff itself is computed when
+// typing pauses, never while drawing.
+function drawMarks(p, pg) {
+  const el = pgEl(p); if (!el) return;
+  pg = pg || pageNow(PV.hashes[p]);
+  const chg = PV.chg && PV.chg.for === PV.tokText ? PV.chg.map : (scheduleChanges(), null);
+  let box = el.querySelector('.marks');
+  if (!pg || !chg || !chg.size) { if (box && box.firstChild) box.textContent = ''; return; }
+  const ws = pageWords(pg), al = alignPage(pg), s = el.clientWidth / pg.w;   // (CSS px per sp)
+  let html = '', prev = null;
+  for (let k = 0; k < ws.length; k++) {
+    const w = ws[k];
+    if (al[k] < 0 || !chg.has(al[k])) { prev = null; continue; }
+    const size = (w.y1 - w.v) / 0.25, y = Math.max(w.v, w.lv) + size * 0.13, th = Math.max(size * 0.065 * s, 1.6);
+    const x0 = prev && prev.line === w.line && w.x0 - prev.x1 < size * 0.7 ? prev.x1 : w.x0;
+    html += `<i style="left:${(x0 * s).toFixed(1)}px;top:${(y * s).toFixed(1)}px;width:${((w.x1 - x0) * s).toFixed(1)}px;height:${th.toFixed(1)}px"></i>`;
+    prev = w;
+  }
+  if (!box) {
+    if (!html) return;
+    box = document.createElement('div');
+    box.className = 'marks';
+    box.style.cssText = 'position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none';
+    if (!document.getElementById('marks-css')) {
+      const st = document.createElement('style'); st.id = 'marks-css';
+      st.textContent = '.pg .marks i { position:absolute; background:#2f6feb; }';
+      document.head.appendChild(st);
+    }
+    el.insertBefore(box, el.querySelector('canvas').nextSibling);
+  }
+  box.innerHTML = html;
+}
+
+function image(op) {
+  const url = LP.is(S.repo) ? LP.imgUrl(op.path, op.page) : '/api/doc/img?' + new URLSearchParams({repo: S.repo, path: op.path, page: op.page});   // (a project kept in the browser: its own bytes)
+  let img = IMGS[url];
+  if (!img) {
+    img = IMGS[url] = new Image();
+    img.onload = () => {
+      for (let q = 1; q <= PV.pages; q++) {
+        const pg = pageNow(PV.hashes[q]);
+        if (pg && pg.imgs.some(o => o.path === op.path)) drawPage(q, true);
+      }
+    };
+    img.src = url;
+  }
+  return img;
+}
+
+// pages the browser has already (the server sends only the others)
+function pvHave() { return {have: Object.keys(DL).filter(h => !h.startsWith('pred')).concat(Object.keys(RAW)).slice(-400)}; }
+
+// a new view: {view, kind, pages, frm, hashes, dl: {hash: text}}
+async function pvOnView(v) {
+  if (!v.hashes) return;
+  for (const h in (v.dl || {})) if (v.dl[h] && !DL[h]) RAW[h] = v.dl[h];   // parsed when needed
+  const hs = v.hashes;
+  // the pages to show now parsed first (never shown or predicted from before they are at hand);
+  // the others when they are scrolled to
+  // (a view of text that has changed since does not replace a predicted page: not even parsed)
+  const outdated = v.text !== undefined && S.view && docText() !== v.text;
+  // (v.at: the edit count of its text; a view of text at least as new as a prediction's replaces it,
+  // also when typing went on: else, keys that are not predicted would leave an older prediction up)
+  const keeps = (p) => PV.pred[p] && !(v.at !== undefined && PV.predAt && PV.predAt[p] !== undefined && v.at >= PV.predAt[p]);
+  const need = (i) => (visible(i + 1) || (PV.cd && PV.cd.p === i + 1)) && !(outdated && keeps(i + 1));
+  await Promise.all(hs.map((h, i) => (PV.hashes[i + 1] !== h && need(i) ? getPage(h) : null)));
+  // is it a view of the text as it is now? (decided after the wait: typing may have gone on)
+  if (v.text !== undefined && S.view) v.stale = docText() !== v.text;
+  const n = v.kind === 'done' ? hs.length : Math.max(PV.pages, hs.length);
+  const prevN = PV.pages, rebuild = n !== prevN;
+  const changed = [], prevPg = {};
+  for (let p = 1; p <= hs.length; p++) prevPg[p] = pageNow(PV.hashes[p]);
+  // a view of older text (edits were made since it was asked for): pages showing a prediction
+  // of the newer text keep it; otherwise TeX's page replaces the prediction
+  for (let p = 1; p <= hs.length; p++) {
+    if (v.stale && keeps(p)) continue;
+    if (v.stale && PV.pred[p]) { if (PV.pred[p] !== hs[p - 1]) delete DL[PV.pred[p]]; delete PV.pred[p]; }
+    if (PV.hashes[p] !== hs[p - 1]) { PV.hashes[p] = hs[p - 1]; changed.push(p); }
+    if (v.srcb) (PV.srcb = PV.srcb || [])[p] = v.srcb[p - 1];   // (the pages' source bases: texlayout.js srcAt)
+  }
+  if (!v.stale) {
+    for (const p in PV.pred) if (PV.hashes[p] !== PV.pred[p]) delete DL[PV.pred[p]];
+    PV.pred = {};
+  }
+  PV.hashes.length = n + 1;
+  PV.pages = n;
+  if (rebuild && !pvResizePages(prevN, n)) { /* pvBuild rebuilt all pages */ }
+  else await Promise.all(changed.filter(visible).map(p => drawPage(p, false, sameOutside(prevPg[p], pageNow(PV.hashes[p])))));
+  // the caret moves with the page it is on: one update per edit (none while more are coming)
+  if (PV.caret && (PV.caretStale || (PV.cd && changed.includes(PV.cd.p))) && !S.pending && !S.sending) {
+    PV.caretStale = false; drawCaret(false);
+  }
+  if (PV.anchor !== null && changed.length) drawSelection();
+}
+
+// TeX's own lines of the edited paragraph, before its page is done (texworker 'para'): drawn
+// in place of the paragraph's lines on the page shown (a prediction of the same text, or TeX's
+// page before the edit); TeX's page replaces it when it comes. Only for the text as it is now.
+function pvTexPara(text, ofText, seq) {
+  if (!S.view || !PV.cd || docText() !== ofText) return;
+  const p = PV.cd.p, cur = pageNow(PV.hashes[p]);
+  if (!cur) return;
+  // (one edit's run may send several paragraphs -- one in a box, then the next of the main text --:
+  // each is put on the page the one before made; else on TeX's page)
+  const base = seq !== undefined && cur.tparaSeq === seq ? cur : (cur.texBase || cur);
+  const nested = /(^|\n)n /.test(text);
+  const t0 = performance.now();
+  // the caret's line on that page (in its column)
+  const near = caretLine(base, PV.cd.v, PV.cd.x);
+  LEARN.why = null;
+  // (and the page after: a paragraph going on there is drawn on both; and those after it, k pages on:
+  // past a page of floats, the paragraph goes on on the one after)
+  const after = (k) => {
+    const c = p + k <= PV.pages ? pageNow(PV.hashes[p + k]) : null;
+    return c ? (seq !== undefined && c.tparaSeq === seq ? c : (c.texBase || c)) : null;
+  };
+  const baseN = after(1);
+  let pg = null;
+  try { pg = texParaPage(base, text, near, baseN, after); } catch (e) { LEARN.why = 'exception ' + e.message; }
+  const ms = performance.now() - t0;
+  PV.tparaMs = PV.tparaMs === undefined ? ms : 0.7 * PV.tparaMs + 0.3 * ms;
+  if (window.GTX) GTX.mark(pg ? 'tpara' : 'notpara', {why: LEARN.why, ms: Math.round(ms)});
+  const w = PV.waitPred;
+  // (TeX's lines came: no prediction; or they do not fit: predicted now -- a paragraph in a box that
+  // does not fit may be a package's trial: the edited one may still come, the wait goes on)
+  // (lines the page shows already: of a paragraph the edit did not change -- nothing to draw, and no
+  // reason to end the wait either)
+  const unchanged = !pg && LEARN.why === 'TeX lines: unchanged';
+  if (w && w.seq === S.editSeq && !(nested && !pg) && !unchanged) { clearTimeout(w.t); PV.waitPred = null; if (!pg) w.run(); }
+  if (unchanged && PV.pred[p] && PV.predAt && PV.predAt[p] !== seq && PV.predOrig && PV.predOrig[p]) {
+    // (TeX's lines are its page's again -- a key undone, a letter typed and deleted --: an earlier key's
+    // prediction there shows text that is gone; TeX's page as it was)
+    delete DL[PV.pred[p]]; delete PV.pred[p];
+    PV.hashes[p] = PV.predOrig[p];
+    drawPage(p, true);
+  }
+  if (!pg) return;
+  const put = (q, g) => {
+    if (!PV.pred[q]) (PV.predOrig = PV.predOrig || {})[q] = PV.hashes[q];   // (the page it stands for)
+    g.tparaSeq = seq;
+    const key = 'pred' + (++PV.predN);
+    DL[key] = g;
+    if (PV.pred[q] && PV.pred[q] !== key) delete DL[PV.pred[q]];
+    PV.pred[q] = key; PV.hashes[q] = key; (PV.predAt = PV.predAt || {})[q] = seq;
+    drawPage(q, false, g.band);
+  };
+  const nx = pg.next;
+  if (nx) delete pg.next;
+  put(p, pg);
+  if (nx) put(p + 1, nx);
+  else if (PV.pred[p + 1] && PV.predAt[p + 1] !== seq && PV.predOrig && PV.predOrig[p + 1]) {
+    // (an earlier key's lines went on there; this one's do not: the page after as it was)
+    delete DL[PV.pred[p + 1]]; delete PV.pred[p + 1];
+    PV.hashes[p + 1] = PV.predOrig[p + 1];
+    drawPage(p + 1, true);
+  }
+  if (PV.caret) { PV.caretStale = false; drawCaret(false); }
+}
+
+function pvRelayout() { pvBuild(); }
+
+// TeX's page b replaces predicted page a: if they hold the same glyphs and rules outside the
+// band the prediction redrew, only that band needs drawing again (returns it), else null
+function sameOutside(a, b) {
+  if (!a || !b || !a.pred || !a.band) return null;
+  const hasX = a.band.x0 !== undefined && a.band.x1 !== undefined;
+  const band = hasX ? {y0: a.band.y0, y1: a.band.y1, x0: a.band.x0, x1: a.band.x1} : {y0: a.band.y0, y1: a.band.y1};
+  const sig = (pg) => {
+    let n = 0, s1 = 0, s2 = 0;
+    for (const op of pg.ops) {
+      if (op.t === 'x' || op.t === 'i') continue;
+      if (!op.m && op.v >= band.y0 - 30 * 65536 && op.v <= band.y1 + 30 * 65536 &&
+          (!hasX || (op.t === 'g' && op.h >= band.x0 && op.h <= band.x1))) continue;
+      const k = (op.t === 'g' ? op.c * 131 + op.f : op.w) + Math.round(op.h / 6554) * 977 + Math.round(op.v / 6554) * 7919;
+      n++; s1 = (s1 + k) % 2147483647; s2 = (s2 + (k % 65521) * (k % 65519)) % 2147483647;
+    }
+    return n + ':' + s1 + ':' + s2;
+  };
+  return sig(a) === sig(b) ? band : null;
+}
+
+// The view follows the caret (y on page p; none: the page's top). A caret just past an edge (arrow
+// keys, a drag, typing at the bottom) moves the view at once, by as little as brings it back in; a
+// caret at another place (Select all, a word in another file, a jump to a page) glides there in a
+// short eased scroll, where it shows a third down the view. In view: no scroll.
+function scrollToPage(p, y) {
+  const el = pgEl(p), box = $('#pages'); if (!el || !box) return;
+  const a = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+  const cur = PV.glide ? PV.glide.to : box.scrollTop;   // (where a glide on its way ends)
+  const top = a.top + (y || 0) - (cur - box.scrollTop), bottom = top + 30, m = 30;
+  if (top >= b.top + m && bottom <= b.bottom - m) return;
+  if (top > b.top - b.height / 4 && bottom < b.bottom + b.height / 4) glideTo(box, cur + (top < b.top + m ? top - b.top - m : bottom - b.bottom + m));
+  else glideTo(box, cur + top - b.top - b.height / 3);
+}
+
+// the pages' scroll position to `to`, as a spring that just does not bounce (critically damped): it
+// speeds up, then slows down into place, in about a quarter second, near or far. A new place while on
+// the way: it goes on there at the speed it has (a key held at the page's edge scrolls steadily, not
+// in jerks). Scrolling by the user (wheel, touchpad, scrollbar) ends it: the browser's own scrolling
+// is never taken over.
+const GLIDE_W = 18;   // (1/s: settled in about 4.7/W s)
+function glideTo(box, to) {
+  to = Math.max(0, Math.min(box.scrollHeight - box.clientHeight, Math.round(to)));
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) { PV.glide = null; box.scrollTop = to; return; }
+  if (PV.glide) { PV.glide.to = to; return; }
+  if (Math.abs(to - box.scrollTop) < 1) return;
+  const g = PV.glide = {to, x: box.scrollTop, v: 0, at: box.scrollTop, t: performance.now()};
+  const step = (t) => {
+    if (PV.glide !== g) return;
+    if (Math.abs(box.scrollTop - g.at) > 2) { PV.glide = null; return; }   // the user scrolled
+    const dt = Math.min(0.05, Math.max(0, (t - g.t) / 1000)); g.t = t;
+    for (let i = 0; i < 4; i++) {   // (small steps: steady at 20 fps too)
+      const h = dt / 4;
+      g.v += (GLIDE_W * GLIDE_W * (g.to - g.x) - 2 * GLIDE_W * g.v) * h;
+      g.x += g.v * h;
+    }
+    if (Math.abs(g.to - g.x) < 0.5 && Math.abs(g.v) < 30) { box.scrollTop = g.to; PV.glide = null; return; }
+    box.scrollTop = g.x; g.at = box.scrollTop;
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+function pageScale(p) { const el = pgEl(p); const [w] = pageSize(p); return el ? el.clientWidth / w : 1; }
+
+// ---------- source <-> page ----------
+// source span of word k of page pg, in the open file (or null)
+function locateLocal(pg, k) {
+  const ws = pageWords(pg);
+  if (ws[k] && ws[k].cont) k--;
+  let loc = ws._loc;
+  if (!loc) {
+    const seq = [], kToPos = new Int32Array(ws.length);
+    kToPos.fill(-1);
+    for (let i = 0; i < ws.length; i++) {
+      const w = ws[i];
+      if (!w.cont && w.n) { kToPos[i] = seq.length; seq.push(w.n); }
+    }
+    loc = ws._loc = {seq, kToPos};
+  }
+  const pos = k >= 0 && k < ws.length ? loc.kToPos[k] : -1;
+  if (pos < 0) return null;
+  const seq = loc.seq, target = seq[pos];
+  const bLen = Math.min(4, pos), aLen = Math.min(4, seq.length - 1 - pos);
+  const toks = srcTokens();
+  if (PV.tokIdxVer !== PV.tokVer) {   // where each word occurs in the source
+    PV.tokIdx = new Map(); PV.tokIdxVer = PV.tokVer; PV.tokNs = toks.map(t => t.n);
+    for (let i = 0; i < toks.length; i++) {
+      const tn = toks[i].n, l = PV.tokIdx.get(tn);
+      if (l) l.push(i); else PV.tokIdx.set(tn, [i]);
+    }
+  }
+  const ns = PV.tokNs, nsLen = ns.length, cands = PV.tokIdx.get(target);
+  if (!cands) return null;
+  let bestScore = -1, bestI = -1, bestExt = -1;
+  // (a tie -- the same words twice, a title and its shorter running head -- goes to the place whose
+  // words go on longer as the page's do: up to 12 words after)
+  const eLen = Math.min(12, seq.length - 1 - pos);
+  const ext = (i) => {
+    let e = 0;
+    for (let d1 = aLen; d1 < eLen; d1++) {
+      const w = seq[pos + 1 + d1];
+      const lo = i + d1 + 1, hi = i + d1 + 4 > nsLen ? nsLen : i + d1 + 4;
+      for (let q = lo; q < hi; q++) if (ns[q] === w) { e++; break; }
+    }
+    return e;
+  };
+  for (let ci = 0; ci < cands.length; ci++) {
+    const i = cands[ci];
+    if (toks[i].hid) continue;
+    let score = 0;
+    for (let d1 = 0; d1 < bLen; d1++) {
+      const w = seq[pos - 1 - d1];
+      const lo = i - d1 - 3 < 0 ? 0 : i - d1 - 3, hi = i - d1;
+      for (let q = lo; q < hi; q++) if (ns[q] === w) { score++; break; }
+    }
+    for (let d1 = 0; d1 < aLen; d1++) {
+      const w = seq[pos + 1 + d1];
+      const lo = i + d1 + 1, hi = i + d1 + 4 > nsLen ? nsLen : i + d1 + 4;
+      for (let q = lo; q < hi; q++) if (ns[q] === w) { score++; break; }
+    }
+    if (score > bestScore) { bestScore = score; bestI = i; bestExt = -1; }
+    else if (score === bestScore && score > 0 && eLen > aLen) {
+      if (bestExt < 0) bestExt = ext(bestI);
+      const e = ext(i);
+      if (e > bestExt) { bestI = i; bestExt = e; }
+    }
+  }
+  // a lone digit or letter (a citation or footnote mark, a figure panel) needs strong context
+  const need = target.length <= 1 || /^\d+$/.test(target) ? 3 : Math.min(2, bLen + aLen);
+  if (bestI < 0 || bestScore < need) return null;
+  return {start: toks[bestI].s, end: toks[bestI].e, k, i: bestI};
+}
+
+// source span of word k of page pg: by the page alignment, else by its neighbours
+function wordSource(pg, k) {
+  const al = alignPage(pg), toks = srcTokens();
+  const i = al[k];
+  if (i >= 0) return {start: toks[i].s, end: toks[i].e, k, i};
+  return locateLocal(pg, k);
+}
+
+// the words around word k, for the server to find it in another file
+function context(pg, k) {
+  const ws = pageWords(pg), kk = ws[k].cont && k > 0 ? k - 1 : k;
+  const seq = ws.filter(x => !x.cont).map(x => x.n), pos = ws.slice(0, kk).filter(x => !x.cont).length;
+  return {word: seq[pos], before: seq.slice(Math.max(0, pos - 4), pos), after: seq.slice(pos + 1, pos + 5)};
+}
+
+// the page word of token t; when the page has it more than once (a title repeated in a running
+// head, a macro used twice): the one nearest the click (PV.nearHint) or else the caret
+function pickK(pg, p, t) {
+  const al = alignPage(pg);
+  let k = al.indexOf(t);
+  if (k < 0) return k;
+  const ref = PV.nearHint && PV.nearHint.p === p ? PV.nearHint : PV.cd && PV.cd.p === p ? PV.cd : null;
+  if (!ref) return k;
+  // (a hyphenated word's second half has its token too, but is not another copy: the first half
+  // stands for both)
+  const ws = pageWords(pg);
+  let j = k + 1;
+  while ((j = al.indexOf(t, j)) >= 0 && ws[j].cont) j++;
+  if (j < 0) return k;
+  const dist = (w) => 4 * Math.abs(w.v - ref.v) + (ref.x < w.x0 ? w.x0 - ref.x : ref.x > w.x1 ? ref.x - w.x1 : 0);
+  let bd = Infinity;
+  for (let i = k; i < al.length; i++) {
+    if (al[i] !== t || ws[i].cont) continue;
+    const d = ws[i].hy && ws[i + 1] ? Math.min(dist(ws[i]), dist(ws[i + 1])) : dist(ws[i]);
+    if (d < bd) { bd = d; k = i; }
+  }
+  return k;
+}
+
+function tokIndexAt(toks, offset) {
+  let lo = 0, hi = toks.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (toks[m].e < offset) lo = m + 1; else hi = m; }
+  return lo < toks.length ? lo : toks.length - 1;
+}
+
+// synchronous fast path for posOf when the expected page is already parsed
+function posOfSync(offset, near) {
+  const toks = srcTokens();
+  const t = tokIndexAt(toks, offset);
+  if (t < 0) return null;
+  const tok = toks[t], p = near || 1;
+  if (p >= 1 && p <= PV.pages) {
+    const pg = pageNow(PV.hashes[p]);
+    if (pg) {
+      const k = pickK(pg, p, t);
+      if (k >= 0) return {p, k, c: Math.max(0, Math.min(offset - tok.s, tok.e - tok.s)), pg};
+    }
+  }
+  return null;
+}
+
+// page position of a source offset: {p, k, c, pg}, searching the pages near `near`
+async function posOf(offset, near) {
+  const toks = srcTokens();
+  const t = tokIndexAt(toks, offset);
+  if (t < 0) return null;
+  const tok = toks[t];
+  const p0 = near || 1, order = [];
+  for (let dp = 0; dp < PV.pages && order.length < 6; dp++)
+    for (const p of [p0 + dp, p0 - dp]) if (p >= 1 && p <= PV.pages && !order.includes(p)) order.push(p);
+  for (const p of order) {   // the page word aligned with this token
+    const pg = pageNow(PV.hashes[p]) || await getPage(PV.hashes[p]); if (!pg) continue;
+    const k = pickK(pg, p, t);
+    if (k >= 0) return {p, k, c: Math.max(0, Math.min(offset - tok.s, tok.e - tok.s)), pg};
+  }
+  for (let p = 1; p <= PV.pages; p++) {   // further away: pages at hand first
+    if (order.includes(p)) continue;
+    const pg = pageNow(PV.hashes[p]); if (!pg) continue;
+    const k = pickK(pg, p, t);
+    if (k >= 0) return {p, k, c: Math.max(0, Math.min(offset - tok.s, tok.e - tok.s)), pg};
+  }
+  const before = toks.slice(Math.max(0, t - 4), t).map(x => x.n), after = toks.slice(t + 1, t + 5).map(x => x.n);
+  for (const p of order) {
+    const pg = pageNow(PV.hashes[p]) || await getPage(PV.hashes[p]); if (!pg) continue;
+    const ws = pageWords(pg);
+    let best = null;
+    ws.forEach((w, k) => {
+      if (w.cont || w.n !== tok.n) return;
+      const sb = [], sa = [];
+      for (let j = k - 1; j >= 0 && sb.length < 7; j--) if (!ws[j].cont) sb.push(ws[j].n);
+      for (let j = k + 1; j < ws.length && sa.length < 7; j++) if (!ws[j].cont) sa.push(ws[j].n);
+      let score = 0;
+      before.forEach(n => { if (sb.includes(n)) score++; });
+      after.forEach(n => { if (sa.includes(n)) score++; });
+      if (!best || score > best.score) best = {score, k};
+    });
+    if (best && best.score >= Math.min(2, before.length + after.length))
+      return {p, k: best.k, c: Math.max(0, Math.min(offset - tok.s, tok.e - tok.s)), pg};
+  }
+  return null;
+}
+
+// exact position of normalized character boundary c of word k: {x, y0, y1, v, f, w}
+function xyOf(pg, k, c) {
+  const ws = pageWords(pg);
+  let w = ws[k];
+  if (w.hy && c > w.n1 && ws[k + 1]) { c -= w.n1; w = ws[k + 1]; }
+  const i = Math.max(0, Math.min(c, w.nx.length - 1));
+  return {x: w.nx.length ? w.nx[i] : w.x0, y0: w.y0, y1: w.y1, v: w.v, line: w.line, f: w.f, w};
+}
+
+// ---------- caret stops ----------
+// The places the caret can be on a page, by source offset: [{o, x, k (its word, for the line and
+// height), gap (between words)}], sorted by o. A word's character boundaries; between two words,
+// before and after each glyph the source shows as a character (punctuation, quotes, dashes), and
+// after a command that printed glyphs (\cite{..} -> "[12]": one step). Markup the page does not
+// show has none: an arrow key goes over it at once instead of seeming stuck.
+const SHOWN_AS = [['---', '—'], ['--', '–'], ['``', '“'], ["''", '”'], ['`', '‘'], ["'", '’']];
+function pageStops(pg) {
+  const text = docText();
+  if (pg.stops && pg.stops.text === text) return pg.stops.list;
+  const ws = pageWords(pg), al = alignPage(pg), toks = srcTokens(), list = [];
+  const ks = [];
+  for (let k = 0; k < ws.length; k++) if (al[k] >= 0 && !ws[k].cont) ks.push(k);
+  const nextTok = (ti, d) => { while (ti >= 0 && ti < toks.length && toks[ti].hid) ti += d; return ti >= 0 && ti < toks.length ? ti : -1; };
+  if (ks.length && ws[ks[0]].lead) {
+    // before the page's first word: a "(" or a quote that starts it (the source since the word before)
+    const k0 = ks[0], t0 = toks[al[k0]], tp = nextTok(al[k0] - 1, -1), st = tp >= 0 ? toks[tp].e : 0;
+    if (t0.s - st <= 300) gapStops(text.slice(st, t0.s), st, ws[k0].lead.map(g => Object.assign({k: k0}, g)), list);
+  }
+  for (let q = 0; q < ks.length; q++) {
+    const k = ks[q], w = ws[k], tok = toks[al[k]];
+    for (let c = 0; c <= tok.e - tok.s; c++) { const g = xyOf(pg, k, c); list.push({o: tok.s + c, x: g.x, v: g.v, y0: g.y0, y1: g.y1, k: c > (w.n1 || Infinity) ? k + 1 : k}); }
+    // the source between this word and the page's next one, against the glyphs between them
+    const k2 = q + 1 < ks.length ? ks[q + 1] : ws.length, t2 = k2 < ws.length ? toks[al[k2]] : null;
+    // the glyphs in between: punctuation after words, and the characters of the words the
+    // alignment did not place (a formula's letters, a citation's number)
+    const A = [], wl = w.hy ? k + 1 : k;
+    const glyphs = (gs, u) => { for (const g of gs || []) A.push({t: g.t, x0: g.x0, x1: g.x1, v: g.v, y0: g.y0, y1: g.y1, k: u}); };
+    glyphs(ws[wl].after, wl);
+    let G;
+    if (t2 && t2.s > tok.e && t2.s - tok.e <= 2000) {
+      for (let u = wl + 1; u < k2; u++) {
+        const W = ws[u], cs = [...W.t];
+        glyphs(W.lead, u);
+        if (!W.cont && W.nx.length === cs.length + 1) cs.forEach((ch, i) => A.push({t: ch, x0: W.nx[i], x1: W.nx[i + 1], v: W.v, y0: W.y0, y1: W.y1, k: u}));
+        glyphs(W.after, u);
+      }
+      glyphs(ws[k2].lead, k2);
+      // (more words in the source than the page shows here -- a page break, a running head placed
+      // before the text: its letters are not these glyphs. Only the punctuation up to the next word)
+      let nt = 0, nw = 0, first = -1;
+      for (let ti = al[k] + 1; ti < al[k2]; ti++) if (!toks[ti].hid) { nt++; if (first < 0) first = ti; }
+      for (let u = wl + 1; u < k2; u++) if (!ws[u].cont) nw++;
+      G = text.slice(tok.e, nt > nw + 2 ? toks[first].s : t2.s);
+    } else {
+      // the page's last word, or the next one is earlier in the source (a float, a footnote): the
+      // source after this word up to the next word, against its own punctuation
+      const tn = nextTok(al[k] + 1, 1);
+      let e = Math.min(text.length, tok.e + 300, tn >= 0 ? toks[tn].s : Infinity);
+      const pb = text.indexOf('\n\n', tok.e); if (pb >= 0 && pb < e) e = pb;
+      G = text.slice(tok.e, e);
+    }
+    if (A.length) gapStops(G, tok.e, A, list);
+  }
+  list.sort((a, b) => a.o - b.o);
+  pg.stops = {text, list};
+  return list;
+}
+// commands that print no glyph of their own (\left: its delimiter is the next source character)
+const NO_GLYPH = new Set(['begin', 'end', 'centering', 'raggedright', 'raggedleft', 'bf', 'it', 'em', 'rm', 'sf', 'tt', 'sc', 'sl', 'up', 'md', 'normalfont',
+  'tiny', 'scriptsize', 'footnotesize', 'small', 'normalsize', 'large', 'Large', 'LARGE', 'huge', 'Huge', 'par', 'newline', 'linebreak',
+  'pagebreak', 'newpage', 'clearpage', 'vfill', 'hfill', 'smallskip', 'medskip', 'bigskip', 'label', 'index', 'nonumber', 'notag', 'protect', 'hspace', 'vspace', 'quad', 'qquad', 'noindent', 'left', 'right', 'middle', 'big', 'Big', 'bigg', 'Bigg', 'bigl', 'bigr', 'Bigl', 'Bigr', 'biggl', 'biggr', 'displaystyle', 'textstyle', 'scriptstyle', 'limits', 'nolimits', 'phantom', 'hphantom', 'vphantom', 'nobreak', 'allowbreak', 'relax', 'ignorespaces', 'xspace']);
+const SAME_GLYPH = {'-': '−', '*': '∗', "'": '′', '’': '′'};   // (in a formula: a minus, an asterisk, a prime)
+function gapStops(G, base, A, list) {
+  const same = (t, g) => g === t || SAME_GLYPH[t] === g;
+  const lit = (i) => {   // the next source character that may show, from i: [index, its glyph text, length]
+    for (; i < G.length; i++) {
+      const ch = G[i];
+      if (/\s/.test(ch) || ch === '~' || ch === '{' || ch === '}' || ch === '$' || ch === '^' || ch === '_' || ch === '&') continue;
+      if (ch === '%') { while (i < G.length && G[i] !== '\n') i++; continue; }
+      if (ch === '\\' && /[\s,;:!\/@]/.test(G[i + 1] || '')) { i++; continue; }   // (a space: \ , \, ...)
+      if (ch === '\\') return '%&#$_{}'.includes(G[i + 1]) ? [i, G[i + 1], 2] : [i, null, 0];   // (\% shows a %)
+      for (const [s, t] of SHOWN_AS) if (G.startsWith(s, i)) return [i, t, s.length];
+      return [i, ch, 1];
+    }
+    return [G.length, null, 0];
+  };
+  // a stop before glyph a at source index i, unless one is there already (the end of what came before)
+  const before = (i, a) => { if (!list.length || list[list.length - 1].o !== base + i) list.push(stopAt(base + i, A[a].x0, A[a])); };
+  // (a stop has its glyph's own baseline and height: a "(" after a subscript is not one)
+  const stopAt = (o, x, g) => ({o, x, v: g.v, y0: g.y0, y1: g.y1, k: g.k, gap: true});
+  let si = 0, ai = 0, from = -1, miss = 0;   // from: where commands that left their glyphs to the next one start (\alpha\beta)
+  while (si < G.length && ai < A.length) {
+    const [i, t, n] = lit(si);
+    if (i >= G.length) break;
+    if (G[i] === '\\' && t === null) {
+      // a command with its [..] and {..} arguments
+      let e = i + 1;
+      if (/[A-Za-z@]/.test(G[e] || '')) { while (e < G.length && /[A-Za-z@]/.test(G[e])) e++; if (G[e] === '*') e++; }
+      else e++;
+      const nameEnd = e;
+      for (;;) {
+        if (G[e] === '[') { const j = G.indexOf(']', e); e = j < 0 ? G.length : j + 1; }
+        else if (G[e] === '{') {
+          let d = 0, j = e;
+          for (; j < G.length; j++) { if (G[j] === '\\') { j++; continue; } if (G[j] === '{') d++; else if (G[j] === '}' && --d === 0) break; }
+          e = j >= G.length ? G.length : j + 1;
+        } else break;
+        if (e >= G.length) break;
+      }
+      if (e >= G.length) break;   // (its argument goes on into the next word: \textbf{...)
+      // the glyphs it printed: up to the one that shows the next source character. Unsure (that
+      // character not on the page; another command next, as \LaTeX\ or two Greek letters): none --
+      // the next command takes them, or no stop (better none than one put elsewhere)
+      const [i2, t2] = lit(e), name = G.slice(i + 1, e).match(/^[A-Za-z@]*/)[0];
+      let j = ai;
+      const open = A[ai] && (A[ai].t === '[' || A[ai].t === '('), close = open && (A[ai].t === '[' ? ']' : ')');
+      if (NO_GLYPH.has(name) || !name) { si = e; continue; }
+      if (open && e > nameEnd && /cite|ref/i.test(name)) {   // (a citation's "[1, 2]": to its closing bracket)
+        let d = 0, shut = false;
+        for (j = ai; j < A.length && j < ai + 40; j++) { if (A[j].t === A[ai].t) d++; else if (A[j].t === close && --d === 0) { j++; shut = true; break; } }
+        if (!shut) j = ai;
+      } else if (t2 !== null) { while (j < A.length && j < ai + 12 && !same(t2, A[j].t)) j++; if (j >= A.length || !same(t2, A[j].t)) j = ai; }
+      else j = i2 >= G.length ? A.length : ai;
+      if (j > ai) {
+        before(from >= 0 ? from : i, ai);
+        list.push(stopAt(base + e, A[j - 1].x1, A[j - 1]));
+        from = -1;
+      } else if (from < 0 && t2 === null && i2 < G.length) from = i;
+      ai = j; si = e;
+      continue;
+    }
+    // a character: the glyph that shows it (a few on at most: a mark TeX added)
+    let j = ai;
+    while (j < A.length && j < ai + 3 && !same(t, A[j].t)) j++;
+    from = -1;
+    if (j < A.length && same(t, A[j].t)) {
+      before(i, j);
+      list.push(stopAt(base + i + n, A[j].x1, A[j]));
+      ai = j + 1; miss = 0;
+    } else if (++miss > 4) break;   // (the source is not what these glyphs show)
+    si = i + n;
+  }
+}
+
+// a stop between words at offset o (as pageStops), near page `near`: {p, s, pg}. ti: the token at o
+// if o is in or at the edge of one -- then only where that token is not placed on the page (a
+// formula's letter). Several (a title in a running head too): the one nearest the click or caret.
+function gapStopAt(o, near, ti = -1) {
+  const ref = PV.nearHint || PV.cd;
+  // o between tokens with no stop of its own (after the "}" of z_{i_1}, in \cite{..}'s markup):
+  // the last stop before it since the previous token ended -- markup that shows nothing draws where
+  // what came before it ends
+  let low = -1;
+  if (ti < 0) { const toks = srcTokens(), t = tokIndexAt(toks, o); low = t > 0 ? toks[t - 1].e : 0; }
+  const dist = (s, p) => ref && ref.p === p ? 4 * Math.abs(s.v - ref.v) + Math.abs(s.x - ref.x) : 0;
+  for (const p of [near, near - 1, near + 1]) {
+    if (!p || p < 1 || p > PV.pages) continue;
+    const pg = pageNow(PV.hashes[p]); if (!pg) continue;
+    if (ti >= 0 && alignPage(pg).indexOf(ti) >= 0) return null;
+    const L = pageStops(pg);
+    if (!L.length) continue;
+    let lo = 0, hi = L.length, best = null, bd = Infinity;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (L[m].o < o) lo = m + 1; else hi = m; }
+    for (let i = lo; i < L.length && L[i].o === o; i++) {
+      const s = L[i];
+      if (!s.gap) continue;
+      const d = dist(s, p);
+      if (d < bd) { bd = d; best = s; }
+    }
+    if (best && (ti < 0 || alignPage(pg).indexOf(ti) < 0)) return {p, s: best, pg};
+    if (!best && low >= 0 && lo > 0 && L[lo - 1].o >= low) {
+      const o2 = L[lo - 1].o;
+      for (let i = lo - 1; i >= 0 && L[i].o === o2; i--) { const d = dist(L[i], p); if (d < bd) { bd = d; best = L[i]; } }
+      return {p, s: best, pg};
+    }
+    if (o >= L[0].o && o <= L[L.length - 1].o) return null;   // (in this page's text: not on the others)
+  }
+  return null;
+}
+
+// where offset o is drawn (as drawCaret does): {p, pg, k (its word), x, v, y0, y1}
+async function placeOf(o, near) {
+  const toks = srcTokens(), ti = tokIndexAt(toks, o), tk = toks[ti];
+  const gs = gapStopAt(o, near || 1, tk && tk.s <= o && o <= tk.e ? ti : -1);
+  if (gs) return {p: gs.p, pg: gs.pg, k: gs.s.k, x: gs.s.x, v: gs.s.v, y0: gs.s.y0, y1: gs.s.y1, gap: true};
+  const pos = posOfSync(o, near) || await posOf(o, near);
+  if (!pos) return null;
+  const g = xyOf(pos.pg, pos.k, pos.c), ws = pageWords(pos.pg);
+  return {p: pos.p, pg: pos.pg, k: g.w === ws[pos.k] ? pos.k : pos.k + 1, x: g.x, v: g.v, y0: g.y0, y1: g.y1, pos};
+}
+
+// Left/Right: the next stop (dir 1) or the one before (-1) that shows somewhere else than the
+// caret now -- on its page, else the pages after (before) it: the pages in between may show
+// another file's text (\input{authors}); without stops, a character (as before)
+async function arrowTarget(dir) {
+  const o = PV.caret.offset, cd = PV.cd, pt = 65536;
+  if (!cd) return o + dir;
+  const at = (s, q) => Math.abs(s.x - q.x) <= 0.3 * pt && Math.abs(s.v - q.v) <= 0.3 * pt;
+  const next = async (p) => {   // page p's next stop (dir) shown elsewhere than the caret
+    if (p < 1 || p > PV.pages) return null;
+    const pg = pageNow(PV.hashes[p]) || await getPage(PV.hashes[p]); if (!pg) return null;
+    // of an offset shown twice (a title in the running head, an equation set twice), the copy
+    // nearest the caret: where it would be drawn
+    const L = [], all = pageStops(pg);
+    for (let i = 0; i < all.length;) {
+      let b = all[i], bd = Infinity, j = i;
+      for (; j < all.length && all[j].o === all[i].o; j++) {
+        const d = p === cd.p ? 4 * Math.abs(all[j].v - cd.v) + Math.abs(all[j].x - cd.x) : j - i;
+        if (d < bd) { bd = d; b = all[j]; }
+      }
+      L.push(b); i = j;
+    }
+    const elsewhere = (s) => p !== cd.p || !at(s, cd);
+    if (dir > 0) { for (const s of L) if (s.o > o && elsewhere(s)) return s; return null; }
+    for (let i = L.length - 1; i >= 0; i--) {
+      if (!(L[i].o < o && elsewhere(L[i]))) continue;
+      while (i > 0 && at(L[i - 1], L[i])) i--;   // (\emph{word}, : "word|" inside the \emph, as Right)
+      return L[i];
+    }
+    return null;
+  };
+  // the nearest in the source on the caret's page and its neighbours: a running head or a float on
+  // this page is further away than the text going on on the next page
+  let best = null;
+  for (const p of [cd.p, cd.p + dir, cd.p - dir]) {
+    const s = await next(p);
+    if (s && (!best || (dir > 0 ? s.o < best.o : s.o > best.o))) best = s;
+  }
+  if (best) return best.o;
+  // the pages after those may show another file's text (\input{authors}); none further on any
+  // page: this file shows nothing more that way -- to its end (start) at once
+  for (let p = cd.p + 2 * dir; p >= 1 && p <= PV.pages; p += dir) { const s = await next(p); if (s) return s.o; }
+  return dir > 0 ? S.view.state.doc.length : 0;
+}
+
+// ---------- what changed since the last commit ----------
+// PV.head: {file, text (null: a new file), v}; changedToks(): the srcTokens indices changed
+// relative to it (words inserted or replaced, and words next to a deletion), by a Myers diff
+// over words and punctuation.
+async function pvLoadHead() {
+  if (!S.repo || !S.file) return;
+  const file = S.file;
+  const r = await api('/api/git/head?' + new URLSearchParams({repo: S.repo, path: file}));
+  if (!r.ok || file !== S.file) return;
+  PV.head = {file, text: r.d.content, v: (PV.head ? PV.head.v : 0) + 1};
+  PV.chg = null;
+  for (let p = 1; p <= PV.pages; p++) if (visible(p) && PV.drawn[p]) drawMarks(p);
+}
+
+function richTokens(text, off = 0) {
+  const out = [];
+  for (const m of text.matchAll(/[\p{L}\p{N}]+|\S/gu)) out.push({t: m[0], s: off + m.index, e: off + m.index + m[0].length});
+  return out;
+}
+
+// Myers' diff of a and b (arrays of strings): the matched index pairs [[i, j], ...] in order;
+// null if they differ in more than maxD tokens
+function myers(a, b, maxD) {
+  const N = a.length, M = b.length, off = N + M + 1;
+  const v = new Int32Array(2 * off + 2);
+  const trace = [];
+  let found = -1;
+  for (let d = 0; d <= maxD && found < 0; d++) {
+    trace.push(v.slice(off - d - 1, off + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
+      let y = x - k;
+      while (x < N && y < M && a[x] === b[y]) { x++; y++; }
+      v[off + k] = x;
+      if (x >= N && y >= M) { found = d; break; }
+    }
+  }
+  if (found < 0) return null;
+  const pairs = [];
+  let x = N, y = M;
+  for (let d = found; d > 0; d--) {
+    const tv = trace[d], at = (k) => tv[k + d + 1];   // v before step d, window -d-1..d+1
+    const k = x - y;
+    const down = k === -d || (k !== d && at(k - 1) < at(k + 1));
+    const pk = down ? k + 1 : k - 1, px = at(pk), py = px - pk;
+    while (x > px && y > py) { x--; y--; pairs.push([x, y]); }
+    x = px; y = py;
+  }
+  while (x > 0 && y > 0) { x--; y--; pairs.push([x, y]); }
+  return pairs.reverse();
+}
+
+// the changes since the last commit: [{ns, ne: range in the current text, os, oe: range in
+// the committed text, add: new words, del: removed words}], from the gaps between matched
+// words and punctuation (whitespace between them included, so a revert is exact)
+function hunks() {
+  if (!S.view || !PV.head || PV.head.file !== S.file || PV.head.text === null) return null;
+  srcTokens();
+  if (PV.hk && PV.hk.for === PV.tokText && PV.hk.hv === PV.head.v) return PV.hk.list;
+  const old = PV.head.text, cur = PV.tokText;
+  if (old === cur) { PV.hk = {for: cur, hv: PV.head.v, list: []}; return PV.hk.list; }
+  const A = PV.head.toks || (PV.head.toks = richTokens(old));
+  // skip identical character prefix/suffix so only the changed middle of cur is regex-tokenized
+  const minLen = Math.min(old.length, cur.length);
+  let cp = 0;
+  while (cp < minLen && old.charCodeAt(cp) === cur.charCodeAt(cp)) cp++;
+  let cs = 0;
+  while (cs < minLen - cp && old.charCodeAt(old.length - 1 - cs) === cur.charCodeAt(cur.length - 1 - cs)) cs++;
+  let lo = 0, hi = A.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (A[m].e < cp) lo = m + 1; else hi = m; }
+  let p0 = lo;
+  const oldSuf = old.length - cs;
+  lo = p0; hi = A.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (A[m].s <= oldSuf) lo = m + 1; else hi = m; }
+  let a1 = lo;
+  const shift = cur.length - old.length;
+  const ns0 = p0 > 0 ? A[p0 - 1].e : 0;
+  const ne0 = a1 < A.length ? A[a1].s + shift : cur.length;
+  const Bmid = richTokens(cur.slice(ns0, ne0), ns0);
+  let b0 = 0, b1 = Bmid.length;
+  while (p0 < a1 && b0 < b1 && A[p0].t === Bmid[b0].t) { p0++; b0++; }
+  while (a1 > p0 && b1 > b0 && A[a1 - 1].t === Bmid[b1 - 1].t) { a1--; b1--; }
+  const mid = myers(A.slice(p0, a1).map(t => t.t), Bmid.slice(b0, b1).map(t => t.t), 3000);
+  let list = [];
+  if (mid) {
+    const aEnd = (i) => i < 0 ? 0 : A[i].e;
+    const aStart = (i) => i < A.length ? A[i].s : old.length;
+    const bEnd = (j) => j >= 0 ? Bmid[j].e : (p0 > 0 ? A[p0 - 1].e : 0);
+    const bStart = (j) => j < Bmid.length ? Bmid[j].s : (a1 < A.length ? A[a1].s + shift : cur.length);
+    let pa = p0 - 1, pb = b0 - 1;
+    const emit = (i, j) => {
+      if (i > pa + 1 || j > pb + 1) {
+        const ns = bEnd(pb), ne = bStart(j);
+        const os = aEnd(pa), oe = aStart(i);
+        list.push({ns, ne, os, oe, add: j - pb - 1, del: i - pa - 1, old: old.slice(os, oe)});
+      }
+      pa = i; pb = j;
+    };
+    for (let m = 0; m < mid.length; m++) emit(p0 + mid[m][0], b0 + mid[m][1]);
+    emit(a1, b1);
+  } else list = null;
+  PV.hk = {for: cur, hv: PV.head.v, list};
+  return list;
+}
+
+// srcTokens index -> index into hunks() of every word that changed (new or replaced words;
+// for a pure deletion the words on both sides)
+function sameChgKeys(a, b) {
+  if (!a || !b || a.size !== b.size) return false;
+  for (const k of a.keys()) if (!b.has(k)) return false;
+  return true;
+}
+function scheduleChanges() {
+  if (PV.chgSched) return;
+  PV.chgSched = setTimeout(() => {
+    PV.chgSched = null;
+    if (!S.view) return;
+    const busy = PV.lastKey && performance.now() - PV.lastKey < 400;
+    if (busy) { scheduleChanges(); return; }
+    // (the diff -- 20-40 ms on a long document -- when the page's thread is idle: a key typed just
+    // then does not wait for it)
+    const work = () => {
+      if (!S.view) return;
+      if (PV.lastKey && performance.now() - PV.lastKey < 400) { scheduleChanges(); return; }
+      const prev = PV.chg && PV.chg.for === PV.tokText && PV.head && PV.chg.hv === PV.head.v ? PV.chg.map : null;
+      const next = changedToks();
+      if (prev && next && sameChgKeys(prev, next)) return;
+      for (let p = 1; p <= PV.pages; p++) if (visible(p) && PV.drawn[p]) drawMarks(p);
+    };
+    if (window.requestIdleCallback) requestIdleCallback(work, {timeout: 1500}); else work();
+  }, 450);
+}
+
+function changedToks() {
+  if (!S.view || !PV.head || PV.head.file !== S.file) return null;
+  const toks = srcTokens();
+  if (PV.chg && PV.chg.for === PV.tokText && PV.chg.hv === PV.head.v && !PV.chg.stale) return PV.chg.map;
+  const map = new Map();
+  if (PV.head.text === null) toks.forEach((t, i) => map.set(i, -1));   // a new file: all of it
+  else {
+    const hs = hunks() || [];
+    let j = 0;
+    toks.forEach((t, i) => {
+      while (j < hs.length && hs[j].ne < t.s) j++;
+      for (let h = j; h < hs.length && hs[h].ns <= t.e; h++) {
+        const H = hs[h];
+        const inside = H.add > 0 && t.e > H.ns && t.s < H.ne;
+        const beside = H.add === 0 && (t.e === H.ns || t.s === H.ne || (t.s < H.ne && t.e > H.ns));
+        if (inside || beside) { map.set(i, h); break; }
+      }
+    });
+  }
+  PV.chg = {for: PV.tokText, hv: PV.head.v, map};
+  return map;
+}
+
+// ---------- caret ----------
+function caretEls() { return document.querySelectorAll('.pg .caret'); }
+
+// put the caret where the source offset is on the pages
+async function drawCaret(scroll) {
+  if (!PV.caret || !S.view || PV.caret.file !== S.file) {
+    if (PV.caretEl) { PV.caretEl.style.display = 'none'; PV.caretEl = null; }
+    else for (const c of caretEls()) c.style.display = 'none';
+    return;
+  }
+  const want = PV.caret.offset, near = PV.caret.p || (PV.cd && PV.cd.p);
+  // synchronous fast path when the caret's page is already parsed (zero microtask delay on keystrokes)
+  // between words (after a ";", after a citation): its stop there (pageStops)
+  // (also in a word the page shows elsewhere than its alignment: a formula's letter)
+  const toks = srcTokens(), ti = tokIndexAt(toks, want), tk = toks[ti];
+  const gs = gapStopAt(want, near || 1, tk && tk.s <= want && want <= tk.e ? ti : -1);
+  if (gs) {
+    const w = pageWords(gs.pg)[gs.s.k];
+    PV.nearHint = null; PV.caret.p = gs.p;
+    PV.cd = {p: gs.p, x: gs.s.x, y0: gs.s.y0, y1: gs.s.y1, v: gs.s.v, f: w.f, h: PV.hashes[gs.p], nx: w.nx, m: w.m};
+    schedulePrep();
+    paintCaret();
+    if (scroll) scrollToPage(gs.p, gs.s.y0 * pageScale(gs.p));
+    return;
+  }
+  const pos = posOfSync(want, near) || await posOf(want, near);
+  if (!PV.caret || PV.caret.offset !== want) return;   // moved meanwhile
+  PV.nearHint = null;
+  if (!pos) {   // not visible on the pages (math, a macro, ...): keep the last one if it is near
+    if (PV.cd && PV.caret.p && PV.cd.p !== PV.caret.p) { PV.cd = null; paintCaret(); }
+    return;
+  }
+  PV.caret.p = pos.p;
+  const g = xyOf(pos.pg, pos.k, pos.c);
+  PV.cd = {p: pos.p, x: g.x, y0: g.y0, y1: g.y1, v: g.v, f: g.f, h: PV.hashes[pos.p], nx: g.w.nx, m: g.w.m};
+  schedulePrep();
+  paintCaret();
+  if (scroll) scrollToPage(pos.p, g.y0 * pageScale(pos.p));
+}
+
+function paintCaret() {
+  if (!PV.cd) {
+    if (PV.caretEl) { PV.caretEl.style.display = 'none'; PV.caretEl = null; }
+    else for (const c of caretEls()) c.style.display = 'none';
+    return;
+  }
+  const el = pgEl(PV.cd.p); if (!el) return;
+  const caret = el.querySelector('.caret');
+  if (PV.caretEl && PV.caretEl !== caret) PV.caretEl.style.display = 'none';
+  PV.caretEl = caret;
+  // batch layout reads before style writes (no forced synchronous reflow)
+  const s = pageScale(PV.cd.p), x = PV.cd.x * s, y = PV.cd.y0 * s, h = (PV.cd.y1 - PV.cd.y0) * s;
+  const kb = $('#pkb'), offL = kb ? el.offsetLeft : 0, offT = kb ? el.offsetTop : 0;
+  Object.assign(caret.style, {display: 'block', left: (x - 1) + 'px', top: y + 'px', height: h + 'px'});
+  if (caret.getAnimations) {
+    const anims = caret.getAnimations();
+    for (let i = 0; i < anims.length; i++) anims[i].currentTime = 0;
+  }
+  if (kb) Object.assign(kb.style, {left: (offL + x) + 'px', top: (offT + y) + 'px'});
+}
+
+function dropEcho() { PV.caretStale = false; }
+
+function setCaret(offset, p, keepAnchor) {
+  PV.caret = {offset, p, file: S.file};
+  if (!keepAnchor) PV.anchor = null;
+  dropEcho();
+  const a = PV.anchor ?? offset;
+  S.view.dispatch({selection: {anchor: a, head: offset}});   // the editor follows, without scrolling
+  drawCaret(true);
+  drawSelection();
+  focusKb();
+}
+
+function focusKb() { const kb = $('#pkb'); if (kb && document.activeElement !== kb) kb.focus({preventScroll: true}); }
+
+// ---------- selection ----------
+function selRange() {
+  if (!PV.caret || PV.anchor === null || PV.anchor === PV.caret.offset) return null;
+  return [Math.min(PV.anchor, PV.caret.offset), Math.max(PV.anchor, PV.caret.offset)];
+}
+
+async function drawSelection() {
+  const r = selRange();
+  if (!r) {
+    if (PV.hasSel) { for (const s of document.querySelectorAll('.pg .sel')) s.innerHTML = ''; PV.hasSel = false; }
+    return;
+  }
+  // (each end where the caret would be drawn there: between words too, as after a ";")
+  const a = await placeOf(r[0], PV.cd && PV.cd.p), b = await placeOf(r[1], PV.cd && PV.cd.p);
+  if (PV.hasSel) for (const s of document.querySelectorAll('.pg .sel')) s.innerHTML = '';
+  PV.hasSel = false;
+  if (!a || !b) return;
+  for (let p = a.p; p <= b.p; p++) {
+    const pg = p === a.p ? a.pg : p === b.p ? b.pg : await getPage(PV.hashes[p]); if (!pg) continue;
+    const el = pgEl(p); if (!el) continue;
+    const ws = pageWords(pg), s = el.clientWidth / pg.w;
+    const k0 = p === a.p ? a.k : 0, k1 = p === b.p ? b.k : ws.length - 1;
+    const lines = new Map();
+    for (let k = k0; k <= k1; k++) {
+      const w = ws[k];
+      let x0 = w.x0, x1 = w.x1;
+      if (p === a.p && k === a.k) x0 = a.x;
+      if (p === b.p && k === b.k) x1 = b.x;
+      if (x1 < x0) x1 = x0;
+      const L = lines.get(w.line);
+      if (L) { L.x0 = Math.min(L.x0, x0); L.x1 = Math.max(L.x1, x1); L.y0 = Math.min(L.y0, w.y0); L.y1 = Math.max(L.y1, w.y1); }
+      else lines.set(w.line, {x0, x1, y0: w.y0, y1: w.y1});
+    }
+    el.querySelector('.sel').innerHTML = [...lines.values()].map(L =>
+      `<div style="left:${L.x0 * s}px;top:${L.y0 * s}px;width:${Math.max(2, (L.x1 - L.x0) * s)}px;height:${(L.y1 - L.y0) * s}px"></div>`).join('');
+    PV.hasSel = true;
+  }
+}
+
+// ---------- mouse ----------
+async function hit(e) {
+  const el = e.target.closest('.pg'); if (!el) return null;
+  const p = +el.dataset.p, pg = await getPage(PV.hashes[p]); if (!pg) return null;
+  const r = el.getBoundingClientRect(), s = el.clientWidth / pg.w;
+  return {p, pg, x: (e.clientX - r.left) / s, y: (e.clientY - r.top) / s};
+}
+
+// the word under (x, y), or the nearest one on that line
+function wordNear(pg, x, y) {
+  let best = -1, bd = 1e18;
+  pageWords(pg).forEach((w, k) => {
+    const dy = y < w.y0 ? w.y0 - y : y > w.y1 ? y - w.y1 : 0;
+    const dx = x < w.x0 ? w.x0 - x : x > w.x1 ? x - w.x1 : 0;
+    const dist = dy * 4 + dx;
+    if (dist < bd) { bd = dist; best = k; }
+  });
+  return bd < 40 * SP_PER_BP ? best : -1;
+}
+
+// nearest character boundary of word w to x
+function charAt(w, x) {
+  let best = 0, bd = 1e18;
+  w.nx.forEach((bx, i) => { const d = Math.abs(bx - x); if (d < bd) { bd = d; best = i; } });
+  return best;
+}
+
+// source offset at a mouse event, in the open file; {remote} for another file
+async function offsetAt(e, allowRemote) {
+  const h = await hit(e); if (!h) return null;
+  const k = wordNear(h.pg, h.x, h.y); if (k < 0) return null;
+  const ws = pageWords(h.pg), w = ws[k];
+  let c = charAt(w, h.x);
+  if (w.cont && k > 0) c += ws[k - 1].n1 || 0;
+  const loc = wordSource(h.pg, k);
+  if (loc) return {offset: loc.start + Math.min(c, loc.end - loc.start), p: h.p, loc, near: {p: h.p, x: h.x, v: w.v}};
+  if (!allowRemote) return null;
+  const r = await api('/api/doc/locate', {repo: S.repo, ...context(h.pg, k)});
+  if (!r.ok) { $('#pstat').innerHTML = `<span class="err">${esc((r.d && r.d.error) || 'not in the source')}</span>`; return null; }
+  return {remote: r.d, c, p: h.p};
+}
+
+async function mouseDown(e) {
+  if (e.button !== 0 || e.target.closest('.fbox')) return;
+  e.preventDefault();
+  focusKb();
+  if (e.detail === 2) return;   // the dblclick handler selects the word
+  PV.dragging = !e.shiftKey;     // (the button may come up before the word is found)
+  const at = await offsetAt(e, !e.shiftKey);
+  if (PV.fb) return;             // (the first click of a double-click that opened a formula's box)
+  if (!at) {
+    // text LaTeX generates (citation numbers, references, cross-references, ...): no caret, so
+    // typing never goes on at some earlier place unseen
+    if (!e.shiftKey) { PV.caret = null; PV.anchor = null; PV.cd = null; paintCaret(); drawSelection(); }
+    return;
+  }
+  if (at.remote) {   // a word in another file of the document: open it there
+    const r = at.remote;
+    withFile(r.path, () => setCaret(r.start + Math.min(at.c, r.end - r.start), at.p));
+    return;
+  }
+  if (e.shiftKey && PV.caret) { if (PV.anchor === null) PV.anchor = PV.caret.offset; PV.nearHint = at.near; setCaret(at.offset, at.p, true); return; }
+  PV.anchor = at.offset;
+  PV.nearHint = at.near;   // (the word clicked, should its text be on the page twice)
+  setCaret(at.offset, at.p, true);
+}
+
+// the change under the mouse: {h: hunk, p, word box} or null
+async function changeAt(e) {
+  const h = await hit(e); if (!h) return null;
+  const ws = pageWords(h.pg);
+  const k = ws.findIndex(w => h.x >= w.x0 - SP_PER_BP && h.x <= w.x1 + SP_PER_BP && h.y >= w.y0 && h.y <= w.y1 + 2 * SP_PER_BP);
+  if (k < 0) return null;
+  const i = alignPage(h.pg)[k], chg = changedToks();
+  if (i < 0 || !chg || !chg.has(i)) return null;
+  const hs = hunks();
+  const hunk = hs && chg.get(i) >= 0 ? hs[chg.get(i)] : null;
+  return {hunk, p: h.p};
+}
+
+function tip(html, e) {
+  let t = $('#pvtip');
+  if (!html) { if (t) t.style.display = 'none'; return; }
+  if (!t) { t = document.createElement('div'); t.id = 'pvtip'; document.body.appendChild(t); }
+  t.innerHTML = html;
+  Object.assign(t.style, {display: 'block', left: Math.min(e.clientX + 14, innerWidth - 440) + 'px', top: (e.clientY + 18) + 'px'});
+}
+
+function showOld(H) {
+  if (!H) return '<b>New</b> since the last commit';
+  const o = H.old.trim();
+  if (!o) return H.add ? '<b>Added</b> since the last commit' : 'Changed spacing';
+  const shown = o.length > 400 ? o.slice(0, 400) + '…' : o;
+  return `<b>${H.add ? 'Was' : 'Deleted here'}:</b> <span class="old">${esc(shown)}</span>`;
+}
+
+async function hoverChange(e) {
+  if (PV.lastKey && performance.now() - PV.lastKey < 800) return;   // not while typing
+  if (PV.dragging || e.buttons) return;
+  clearTimeout(PV.tipT);
+  PV.tipT = setTimeout(async () => {
+    const c = await changeAt(e);
+    tip(c ? showOld(c.hunk) + '<div class="hint">Right-click to undo this change</div>' : null, e);
+  }, 120);
+}
+
+// ---------- the pages' context menu ----------
+const MODK = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+
+function closeMenu(refocus) {
+  PV.menuSeq = (PV.menuSeq || 0) + 1;   // (a menu still being made is not shown)
+  const m = $('#pvmenu'); if (!m) return;
+  m.remove();
+  if (refocus) focusKb();
+}
+
+// a short message by the mouse (or the caret), gone after a few seconds
+function note(text, e) {
+  let n = $('#pvnote');
+  if (!n) { n = document.createElement('div'); n.id = 'pvnote'; document.body.appendChild(n); }
+  n.textContent = text;
+  Object.assign(n.style, {display: 'block', left: Math.max(4, Math.min(e.clientX, innerWidth - 440)) + 'px', top: (e.clientY + 8) + 'px'});
+  clearTimeout(PV.noteT); PV.noteT = setTimeout(() => { n.style.display = 'none'; }, 3500);
+}
+
+// Right-click on the pages: the editor's menu (Cut, Copy, Paste, selecting; over a change, undoing
+// it) instead of the browser's (the pages are canvases: "Copy image"). A right-click in the selection
+// keeps it; elsewhere it first puts the caret there, as word processors do. Shift+right-click: the
+// browser's menu.
+async function contextMenu(e) {
+  closeMenu();
+  if (e.shiftKey) return;
+  e.preventDefault();
+  tip(null);
+  const seq = PV.menuSeq, r0 = selRange();
+  const [c, at] = await Promise.all([changeAt(e), offsetAt(e, false)]);
+  if (seq !== PV.menuSeq) return;
+  if (at && !(r0 && at.offset >= r0[0] && at.offset <= r0[1])) { PV.nearHint = at.near; setCaret(at.offset, at.p); }
+  const r = selRange(), H = c && c.hunk, on = !!(PV.caret && S.view);
+  const item = (a, label, ok, key) => `<div class="it${ok ? '' : ' off'}" role="menuitem" data-a="${a}"${ok ? ' tabindex="-1"' : ' aria-disabled="true"'}>` +
+                                      `${label}${key ? `<span class="k">${MODK}${key}</span>` : ''}</div>`;
+  const m = document.createElement('div');
+  m.id = 'pvmenu'; m.tabIndex = -1; m.setAttribute('role', 'menu');
+  m.innerHTML = (H ? item('revert', 'Undo this change', true) + `<div class="sub">${showOld(H)}</div><div class="sep"></div>` : '') +
+    item('cut', 'Cut', !!r, 'X') + item('copy', 'Copy', !!r, 'C') + item('paste', 'Paste', on, 'V') + '<div class="sep"></div>' +
+    item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A');
+  document.body.appendChild(m);
+  const w = m.offsetWidth, h = m.offsetHeight;
+  Object.assign(m.style, {left: Math.max(4, Math.min(e.clientX, innerWidth - w - 4)) + 'px',
+                          top: (e.clientY + h > innerHeight - 4 ? Math.max(4, e.clientY - h) : e.clientY) + 'px'});
+  m.focus({preventScroll: true});
+  m.addEventListener('keydown', menuKey);
+  m.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  m.addEventListener('mousemove', (ev) => { const it = ev.target.closest('.it:not(.off)'); if (it && document.activeElement !== it) it.focus({preventScroll: true}); });
+  m.addEventListener('click', (ev) => { const it = ev.target.closest('.it:not(.off)'); if (it) menuDo(it.dataset.a, e, c, at); });
+}
+
+// the menu by keyboard: arrows (Home, End) choose, Enter or Space does it, Escape or Tab closes it
+function menuKey(ev) {
+  const its = [...$('#pvmenu').querySelectorAll('.it:not(.off)')], i = its.indexOf(document.activeElement), n = its.length;
+  if (ev.key === 'Escape' || ev.key === 'Tab') { ev.preventDefault(); closeMenu(true); }
+  else if (!n) return;
+  else if (ev.key === 'ArrowDown') { ev.preventDefault(); its[(i + 1) % n].focus(); }
+  else if (ev.key === 'ArrowUp') { ev.preventDefault(); its[i < 0 ? n - 1 : (i + n - 1) % n].focus(); }
+  else if (ev.key === 'Home' || ev.key === 'End') { ev.preventDefault(); its[ev.key === 'Home' ? 0 : n - 1].focus(); }
+  else if ((ev.key === 'Enter' || ev.key === ' ') && i >= 0) { ev.preventDefault(); its[i].click(); }
+}
+
+async function menuDo(a, e, c, at) {
+  closeMenu(true);
+  if (a === 'revert') {
+    const H = c.hunk;
+    PV.caret = {offset: H.ns, p: c.p, file: S.file};
+    PV.anchor = null;
+    edit(H.ns, H.ne, H.old);   // back to the committed text (the underline goes with it)
+  } else if (a === 'cut' || a === 'copy') {
+    const r = selRange(); if (!r) return;
+    try { await navigator.clipboard.writeText(S.view.state.sliceDoc(r[0], r[1])); if (a === 'cut') replaceSel(''); }
+    catch (err) { if (!document.execCommand(a)) note(`The browser did not let the page use the clipboard: press ${MODK}${a === 'cut' ? 'X' : 'C'}.`, e); }   // (the copy and cut events below)
+  } else if (a === 'paste') {
+    let t;
+    try { t = await navigator.clipboard.readText(); }
+    catch (err) { note(`The browser did not let the page read the clipboard: press ${MODK}V to paste.`, e); return; }
+    pasteText(t);
+  } else if (a === 'word') dblClick(e);
+  else if (a === 'para') {   // the source paragraph at the caret: between blank lines
+    const t = docText(), o = PV.caret.offset, re = /\n[ \t]*\n/g;
+    let s = 0, x;
+    while ((x = re.exec(t)) && x.index < o) s = x.index + x[0].length;
+    let end = x ? x.index : t.length;
+    while (s < end && /\s/.test(t[s])) s++;
+    while (end > s && /\s/.test(t[end - 1])) end--;
+    PV.anchor = s; setCaret(end, PV.caret.p, true);
+  } else if (a === 'all') {   // (the view stays where it is)
+    const n = S.view.state.doc.length;
+    PV.anchor = 0; PV.caret = {offset: n, p: PV.caret.p, file: S.file};
+    S.view.dispatch({selection: {anchor: 0, head: n}});
+    drawCaret(false); drawSelection();
+  }
+}
+
+async function mouseMove(e) {
+  hoverChange(e);
+  if (!PV.dragging || !(e.buttons & 1) || PV.moveBusy) return;
+  PV.moveBusy = true;
+  try {
+    const at = await offsetAt(e, false);
+    if (at && !at.remote && PV.caret && at.offset !== PV.caret.offset) setCaret(at.offset, at.p, true);
+  } finally { PV.moveBusy = false; }
+}
+
+// the end of a drag: a drag that went nowhere is a plain click (no selection)
+function mouseUp() {
+  if (PV.dragging && PV.caret && PV.anchor === PV.caret.offset) PV.anchor = null;
+  PV.dragging = false;
+}
+
+async function dblClick(e) {
+  if (e.target.closest('.fbox')) return;
+  e.preventDefault();
+  const h = await hit(e); if (!h) return;
+  const f = formulaAt(h); if (f) { openFormula(h.p, f); return; }   // (a formula: its LaTeX in a box)
+  const k = wordNear(h.pg, h.x, h.y); if (k < 0) return;
+  const loc = wordSource(h.pg, k);
+  if (!loc) {
+    const r = await api('/api/doc/locate', {repo: S.repo, ...context(h.pg, k)});
+    if (r.ok) withFile(r.d.path, () => { PV.anchor = r.d.start; setCaret(r.d.end, h.p, true); revealInEditor(); });
+    return;
+  }
+  PV.anchor = loc.start;
+  setCaret(loc.end, h.p, true);
+  revealInEditor();
+}
+
+// ---------- a formula's LaTeX, edited in a box ----------
+// Double-click on a formula: a box under it with its LaTeX; each key goes to the source at once and
+// the page above shows the formula as it becomes. Enter or a click elsewhere: done; Esc: as it was.
+
+// the formula around offset o of text: {a, b: the whole (delimiters too), s, e: its LaTeX}, or null
+function mathSpan(text, o) {
+  const ps = text.lastIndexOf('\n\n', o - 1) + 1;
+  let open = -1, kind = null;
+  for (let i = ps; i < o; i++) {
+    const c = text[i];
+    if (c === '%') { const e = text.indexOf('\n', i); if (e < 0 || e >= o) break; i = e; continue; }
+    if (c === '\\') {
+      const d = text[i + 1];
+      if ((d === '(' || d === '[') && open < 0) { open = i; kind = d; }
+      else if ((d === ')' && kind === '(') || (d === ']' && kind === '[')) { open = -1; kind = null; }
+      i++;
+      continue;
+    }
+    if (c === '$') {
+      const dd = text[i + 1] === '$';
+      if (open < 0) { open = i; kind = dd ? '$$' : '$'; }
+      else if (kind === '$' || kind === '$$') { open = -1; kind = null; }
+      if (dd) i++;
+    }
+  }
+  if (open >= 0) {
+    const close = {'$': '$', '$$': '$$', '(': '\\)', '[': '\\]'}[kind], s = open + (kind === '$' ? 1 : 2);
+    for (let e = s; e < text.length; e++) {
+      if (text.startsWith(close, e)) return {a: open, s, e, b: e + close.length};
+      if (text[e] === '\\') e++;
+      else if (text[e] === '\n' && text[e + 1] === '\n') return null;   // (not closed in its paragraph)
+    }
+    return null;
+  }
+  // a math environment (equation, align, ...): the innermost open at o
+  const env = [], re = /\\(begin|end)\{([^}]*)\}/g;
+  re.lastIndex = Math.max(0, o - 20000);
+  for (let x; (x = re.exec(text)) && x.index < o;) {
+    if (x[1] === 'begin') env.push({name: x[2], a: x.index, s: x.index + x[0].length});
+    else { const k = env.map(v => v.name).lastIndexOf(x[2]); if (k >= 0) env.length = k; }
+  }
+  const top = env[env.length - 1];
+  if (!top || !MATH_ENVS.test(top.name)) return null;
+  const end = '\\end{' + top.name + '}', e = text.indexOf(end, o);
+  return e < 0 ? null : {a: top.a, s: top.s, e, b: e + end.length};
+}
+
+// the formula under a mouse hit {p, pg, x, y}: its span (mathSpan) and the stop clicked, or null
+function formulaAt(h) {
+  let best = null, bd = 30 * SP_PER_BP;
+  for (const st of pageStops(h.pg)) {
+    const dy = h.y < st.y0 ? st.y0 - h.y : h.y > st.y1 ? h.y - st.y1 : 0;
+    const d = Math.abs(st.x - h.x) + 4 * dy;
+    if (d < bd) { bd = d; best = st; }
+  }
+  if (!best) return null;
+  const sp = mathSpan(docText(), best.o);
+  return sp && Object.assign(sp, {st: best});
+}
+
+function openFormula(p, sp) {
+  closeFormula(true);
+  const el = pgEl(p), pg = pageNow(PV.hashes[p]); if (!el || !pg) return;
+  const text = docText(), st = sp.st;
+  const hl = document.createElement('div'), box = document.createElement('div'), ta = document.createElement('textarea');
+  hl.className = 'fhl'; box.className = 'fbox';
+  // where it is on the page: its stops near the one clicked (again once the page shows it changed)
+  const place = (a, b, first) => {
+    const pg2 = pageNow(PV.hashes[p]) || pg, k = pageScale(p);
+    let x0 = st.x, x1 = st.x, y0 = st.y0, y1 = st.y1, n = 0;
+    for (const t of pageStops(pg2)) {
+      if (t.o < a || t.o > b || Math.abs(t.v - st.v) > 120 * SP_PER_BP) continue;
+      if (!n++) { x0 = x1 = t.x; y0 = t.y0; y1 = t.y1; }
+      x0 = Math.min(x0, t.x); x1 = Math.max(x1, t.x); y0 = Math.min(y0, t.y0); y1 = Math.max(y1, t.y1);
+    }
+    if (!n && !first) return;
+    Object.assign(hl.style, {left: (x0 * k - 3) + 'px', top: (y0 * k - 3) + 'px', width: ((x1 - x0) * k + 6) + 'px', height: ((y1 - y0) * k + 6) + 'px'});
+    if (first) Object.assign(box.style, {left: Math.max(4, Math.min(el.clientWidth - 260, x0 * k - 6)) + 'px', top: (y1 * k + 8) + 'px'});
+  };
+  place(sp.a, sp.b, true);
+  ta.value = text.slice(sp.s, sp.e); ta.spellcheck = false;
+  ta.setAttribute('aria-label', 'The formula in LaTeX');
+  const hint = document.createElement('div'); hint.className = 'fhint';
+  hint.textContent = 'Enter: done · Esc: as it was · Shift+Enter: new line';
+  box.append(ta, hint);
+  el.append(hl, box);
+  const fit = () => {
+    ta.style.height = 'auto'; ta.style.height = Math.min(220, ta.scrollHeight + 2) + 'px';
+    ta.style.width = Math.max(240, Math.min(el.clientWidth - 16, (Math.max(...ta.value.split('\n').map(l => l.length)) + 3) * 7.6)) + 'px';
+  };
+  const f = PV.fb = {p, s: sp.s, len: ta.value.length, orig: ta.value, tail: sp.b - sp.e, box, hl, ta};
+  const put = (v) => {   // (the formula's LaTeX in the source: edit() needs a caret in this file)
+    if (!PV.caret || PV.caret.file !== S.file) PV.caret = {offset: f.s, p: f.p, file: S.file};
+    const n = f.len; f.len = v.length;
+    edit(f.s, f.s + n, v);
+  };
+  f.put = put;
+  let again = 0;
+  ta.addEventListener('input', () => {
+    if (PV.fb !== f) return;
+    put(ta.value); fit();
+    clearTimeout(again);
+    again = setTimeout(() => { if (PV.fb === f) place(f.s - (sp.s - sp.a), f.s + f.len + f.tail, false); }, 700);
+  });
+  ta.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') { e.preventDefault(); closeFormula(false); }
+    else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); closeFormula(true); }
+  });
+  ta.addEventListener('blur', () => setTimeout(() => { if (PV.fb === f && document.activeElement !== ta) closeFormula(true); }, 0));
+  fit();
+  ta.focus({preventScroll: true});
+  const c = Math.max(0, Math.min(ta.value.length, st.o - sp.s));   // (the caret where it was clicked)
+  ta.setSelectionRange(c, c);
+}
+
+function closeFormula(keep) {
+  const f = PV.fb; if (!f) return;
+  PV.fb = null;
+  if (!keep && f.ta.value !== f.orig) f.put(f.orig);
+  f.box.remove(); f.hl.remove();
+  focusKb();
+  setCaret(f.s + f.len + f.tail, f.p, true);   // (after the formula)
+}
+
+// in Split view, scroll the source editor to the selection
+function revealInEditor() {
+  if (mode() !== 'split' || !S.view) return;
+  S.view.dispatch({effects: CM.EditorView.scrollIntoView(S.view.state.selection.main.head, {y: 'center'})});
+}
+
+// ---------- keyboard and clipboard ----------
+function replaceSel(text) {
+  const r = selRange();
+  edit(r ? r[0] : PV.caret.offset, r ? r[1] : PV.caret.offset, text);
+}
+
+// a paste (Ctrl+V, the menu) replaces the selection -- unless it is the selection's own text, as
+// after a copy with the selection still there: replacing it would change nothing, so the second copy
+// goes after it (Copy + Paste: the text twice)
+function pasteText(t) {
+  if (!t || !PV.caret) return;
+  t = t.replace(/\r\n?/g, '\n');
+  const r = selRange();
+  if (r && S.view.state.sliceDoc(r[0], r[1]) === t) edit(r[1], r[1], t);
+  else replaceSel(t);
+}
+
+function edit(from, to, text) {
+  if (window.GTX) GTX.mark('key', {text});
+  PV.lastKey = performance.now();
+  // where the edit is on the page shown: found with the old text (the page's words are matched
+  // with it); the typesetting waits until the edit has gone to TeX
+  const t0 = performance.now();
+  const old = docText();
+  // (the caret and its page now: the prediction is planned on them, after the edit has gone to TeX)
+  const at = PV.cd ? {cd: Object.assign({}, PV.cd), h: PV.hashes[PV.cd.p]} : null;
+  // (planned on the text and tokens before the edit: its words are matched with them)
+  let plan = null;
+  if (at) { try { plan = planEdit(from, to, text, old, at); } catch (e) { console.warn('predict', e); } }
+  else PV.predWhy = 'no caret';
+  const t1 = performance.now();
+  const newText = old.slice(0, from) + text + old.slice(to);
+  // userEvent: the editor's history groups a burst of typing (or deleting) into one undo step
+  S.editHint = {file: S.file, text: newText, from, to, insert: text};
+  try {
+    S.view.dispatch({changes: {from, to, insert: text}, selection: {anchor: from + text.length},
+                     userEvent: text ? 'input.type' : 'delete'});
+  } finally { S.editHint = null; }
+  { const d = S.view.state.doc;   // (the new text is known: no toString of it)
+    if (DOCMEMO.doc !== d && d.length === newText.length && d.sliceString(from, from + text.length) === text) { DOCMEMO.doc = d; DOCMEMO.text = newText; } }
+  const t2 = performance.now();
+  tokensEdit(old, from, to, text, newText);
+  const t3 = performance.now();
+  PV.anchor = null;
+  PV.caret.offset = from + text.length;
+  drawSelection();
+  // TeX in the browser sends the edited paragraph's own lines within tens of milliseconds (pvTexPara):
+  // they get a head start, and the model predicts only if they do not come in time (its layout
+  // would hold up the page's thread: up to ~100 ms on a two-column page)
+  const predictNow = () => {
+    PV.waitPred = null;
+    const tP = performance.now();
+    // (TeX's page came meanwhile: no prediction over it)
+    if (at && PV.hashes[at.cd.p] !== at.h) { if (window.GTX) GTX.mark('nopred', {why: 'page came'}); return; }
+    const tL = performance.now();
+    let pg = null;
+    if (plan) {
+      try { pg = predictPage(plan.pg, plan.P, plan.items, plan.tex, plan.at); } catch (e) { console.warn('predict', e); }
+      if (!pg) PV.predWhy = LEARN.why || 'layout failed';
+      // (a costly refusal is remembered for the paragraph: see the wait below)
+      PV.lastFail = pg ? null : {id: paraId(plan), ms: performance.now() - tL};
+    }
+    const t4 = performance.now();
+    if (pg && pg.plan) {
+      // the words of the predicted paragraph and their places in the new source: the old ones
+      // before and after the edit (those after moved by its length), the edited ones new
+      const g = [];
+      let cur = null;
+      pg.plan.items.forEach((it, k) => {
+        if (it.t === 'glue') { cur = null; return; }
+        if (it.t === 'pen') return;
+        if (!cur) { cur = {i0: k, i1: k, boxes: []}; g.push(cur); }
+        cur.i1 = k; cur.boxes.push(it);
+      });
+      const before = plan.groups.slice(0, plan.g0), after = plan.groups.slice(plan.g1 + 1);
+      PV.planDbg = [g.length, before.length, plan.spans.length, after.length];
+      if (g.length === before.length + plan.spans.length + after.length) {
+        const sp = before.map(x => (x.s === undefined ? null : [x.s, x.e])).concat(plan.spans,
+                     after.map(x => (x.s === undefined ? null : [x.s + plan.delta, x.e + plan.delta])));
+        g.forEach((x, k) => { if (sp[k]) { x.s = sp[k][0]; x.e = sp[k][1]; } });
+        pg.plan.groups = g;
+        pg.plan.text = PV.tokText === newText ? newText : docText();
+      }
+    }
+    if (pg) {
+      // drawn at once; TeX's page replaces it when it comes (usually identical)
+      const key = 'pred' + (++PV.predN), p = plan.p;
+      DL[key] = pg;
+      if (PV.pred[p] && PV.pred[p] !== key) delete DL[PV.pred[p]];
+      PV.pred[p] = key; PV.hashes[p] = key; (PV.predAt = PV.predAt || {})[p] = S.editSeq || 0;
+      drawPage(p, false, pg.band);
+      PV.caretStale = false;
+      drawCaret(false);
+      const t5 = performance.now();
+      PV.lastPred = {p, pg, ms: t5 - t0, phases: {plan: t1 - t0, dispatch: t2 - t1, tokens: t3 - t2, layout: t4 - tL, draw: t5 - t4}};
+      const cost = t5 - tP + (t1 - t0);   // (what predicting holds up the page's thread: planning, layout, drawing)
+      PV.predCost = PV.predCost === undefined ? cost : 0.7 * PV.predCost + 0.3 * cost;
+      // (the layout's cost per paragraph item: what the next prediction is expected to take)
+      const per = (t4 - tL) / Math.max(1, plan.items.length);
+      PV.layPerItem = PV.layPerItem === undefined ? per : 0.7 * PV.layPerItem + 0.3 * per;
+      if (PV.phaseLog) PV.phaseLog.push(PV.lastPred.phases);
+      if (window.GTX) GTX.mark('pred', {p, ms: Math.round(t5 - t0)});
+    } else {
+      // no prediction: the page (and the caret on it) changes once, when TeX's page arrives
+      PV.caretStale = true;
+      if (window.GTX) GTX.mark('nopred', {why: PV.predWhy});
+    }
+  };
+  if (PV.waitPred) { clearTimeout(PV.waitPred.t); PV.waitPred = null; }   // (an earlier key's: its text is gone)
+  // A prediction is drawn at once if its layout is expected to be done before TeX's lines would be
+  // (they come LT.paraMs after the edit was sent, and take PV.tparaMs to put on the page); TeX's lines
+  // replace it then. One expected to take longer would hold them up: it waits for them, and is made
+  // only if they do not come (in time) or do not fit. (Expected: the layout's recent cost per
+  // paragraph item; not known yet: at once.)
+  // A paragraph where the last keystroke's prediction was refused after a costly layout (a near tie,
+  // a ripple: typing there usually goes on in the same state) waits for TeX's lines first, so as not
+  // to hold them up by another refusal.
+  const failedHere = plan && PV.lastFail && PV.lastFail.ms > 15 && PV.lastFail.id === paraId(plan);
+  const est = failedHere ? Infinity : plan && PV.layPerItem !== undefined ? PV.layPerItem * plan.items.length : 0;
+  const texAt = (LT.paraMs === undefined ? 70 : LT.paraMs) + (PV.tparaMs === undefined ? 10 : PV.tparaMs) - (t3 - t1);
+  PV.predEst = {est, texAt};
+  const wait = plan && LT.ready && est > texAt ? LT.paraWait() : 0;
+  if (wait > 0) PV.waitPred = {t: setTimeout(predictNow, wait), run: predictNow, seq: S.editSeq};
+  else predictNow();
+}
+
+// a plan's paragraph, the same on the pages that follow from typing in it: its page and first baseline
+function paraId(plan) { return plan.p + ':' + Math.round(plan.P.lines[0].v / 65536); }
+
+// ---------- predicting the page after an edit (texlayout.js does the typesetting) ----------
+const TEXFORM = [[/\u2019/g, "'"], [/\u2018/g, '`'], [/\u201c/g, '``'], [/\u201d/g, "''"], [/\u2013/g, '--'], [/\u2014/g, '---'], [/\u00a0/g, '~']];
+function texForm(t) { t = t.normalize('NFKC'); for (const [re, r] of TEXFORM) t = t.replace(re, r); return t; }
+
+// the paragraph's words (boxes joined by discretionaries) with their spans in the source
+function groupSpans(pg, items, text) {
+  const ws = pageWords(pg), al = alignPage(pg), toks = srcTokens();
+  if (!pg.byLine || pg.byLineFor !== ws) {   // the page's words by baseline (pt)
+    pg.byLine = new Map(); pg.byLineFor = ws;
+    ws.forEach((w, k) => { const key = Math.round(w.lv / 65536); (pg.byLine.get(key) || pg.byLine.set(key, []).get(key)).push(k); });
+  }
+  const byLine = pg.byLine;
+  const groups = [];
+  let g = null;
+  items.forEach((it, k) => {
+    if (it.t === 'glue') { g = null; return; }
+    if (it.t === 'pen') return;
+    if (!g) { g = {i0: k, i1: k, boxes: []}; groups.push(g); }
+    g.i1 = k; g.boxes.push(it);
+  });
+  for (const g of groups) {
+    const tk = [];
+    let ok = true;
+    for (const b of g.boxes) {
+      const a = b.cs[0], z = b.cs[b.cs.length - 1];
+      if (!a.src || !z.src) { ok = false; break; }
+      const v = a.src.v - a.dv, x0 = a.src.h, x1 = z.src.h + z.src.w;
+      for (let d = -1; d <= 1; d++) for (const k of (byLine.get(Math.round(v / 65536) + d) || []))
+        { const w = ws[k]; if (al[k] >= 0 && Math.abs(w.lv - v) < 2 * 65536 && w.x0 >= x0 - 65536 && w.x1 <= x1 + 65536) tk.push(al[k]); }
+    }
+    if (!ok || !tk.length) continue;
+    const form = texForm(g.boxes.map(b => b.cs.map(c => c.t).join('')).join(''));
+    const i = form.search(/[\p{L}\p{N}]/u);
+    let j = form.length; while (j > 0 && !/[\p{L}\p{N}]/u.test(form[j - 1])) j--;
+    if (i < 0) continue;
+    const s = toks[Math.min(...tk)].s - i, e = toks[Math.max(...tk)].e + (form.length - j);
+    if (text.slice(s, e) === form) { g.s = s; g.e = e; }
+  }
+  // punctuation on its own (no word to find it by): right after the previous word, or right
+  // before the next one, in the source too
+  groups.forEach((g, k) => {
+    if (g.s !== undefined) return;
+    const form = texForm(g.boxes.map(b => b.cs.map(c => c.t).join('')).join(''));
+    if (!form || /[\p{L}\p{N}]/u.test(form)) return;
+    const prev = groups[k - 1], next = groups[k + 1];
+    if (prev && prev.s !== undefined) {
+      let q = prev.e; while (q < text.length && /[ \t\n]/.test(text[q])) q++;
+      if (q > prev.e && !/\n\s*\n/.test(text.slice(prev.e, q)) && text.slice(q, q + form.length) === form) { g.s = q; g.e = q + form.length; return; }
+    }
+    if (next && next.s !== undefined) {
+      let q = next.s; while (q > 0 && /[ \t\n]/.test(text[q - 1])) q--;
+      if (q < next.s && text.slice(q - form.length, q) === form) { g.s = q - form.length; g.e = q; }
+    }
+  });
+  // a word not found in the source between two that are, with just one plain word between them
+  // there: that one (a page of an older text -- typing went on before TeX's page came, the keys
+  // since were not predicted -- shows the word as it was)
+  groups.forEach((g, k) => {
+    const prev = groups[k - 1], next = groups[k + 1];
+    if (g.s !== undefined || !prev || !next || prev.s === undefined || next.s === undefined) return;
+    const m = text.slice(prev.e, next.s).match(/^([ \t]*\n?[ \t]*)([^\s\\{}$%&#^_~]+)([ \t]*\n?[ \t]*)$/);
+    if (m && m[1] && m[3]) { g.s = prev.e + m[1].length; g.e = g.s + m[2].length; }
+  });
+  return groups;
+}
+
+// where on the page shown the edit [from, to) -> ins is: {p, pg, P, items, tex, at} for
+// predictPage, or null (PV.predWhy says why)
+function planEdit(from, to, ins, preText, at) {
+  PV.predWhy = null;
+  const why = (w) => { PV.predWhy = w; return null; };
+  const cd = at ? at.cd : PV.cd;   // (the caret and page when the key was pressed)
+  if (!cd || !S.view) return why('no caret');
+  const p = cd.p, pg = pageNow(at ? at.h : PV.hashes[p]);
+  if (!pg || !pg.chars || !pg.chars.length) return why('no page');
+  const text = preText !== undefined ? preText : docText();
+  const pl = pg.plan;
+  if (pl && pl.groups && pl.text === text) {   // typing goes on in the paragraph just predicted
+    const L = pl.P.lines;
+    PV.planTries = (PV.planTries || 0) + 1;
+    // (the caret in its lines: also in its column, on a page of two)
+    if (cd.v >= L[0].v - 65536 && cd.v <= L[L.length - 1].v + 65536 && !(cd.x < pl.P.L - 12 * 65536 || cd.x > pl.P.R + 12 * 65536)) { PV.planHits = (PV.planHits || 0) + 1; return planFrom(p, pg, pl.P, pl.items, pl.tex, pl.groups, text, from, to, ins); }
+  }
+  const b = planBase(p, pg, cd, text);
+  if (!b) return null;
+  return planFrom(p, pg, b.P, b.items, b.tex, b.groups, text, from, to, ins);
+}
+
+// the caret's paragraph on page pg (its lines, items, words in the source) for text: prepared
+// when the page and caret came (prepPlan, in idle time), else made now. A prepared plan serves
+// one keystroke (predicting rewrites its items' characters to the predicted page).
+// the character line of the caret (baseline v, x): the nearest by baseline among those it is
+// beside (on a page of two columns, the lines of both are at the same heights); none if it is
+// beside none (text the model does not see, e.g. in a box: not a line of the other column).
+// Without x: the nearest by baseline.
+function caretLine(pg, v, x) {
+  const lines = charLines(pg), pt = 65536, hasX = Number.isFinite(x);
+  let li = -1, best = Infinity, lx = -1, bestX = Infinity;
+  for (let k = 0; k < lines.length; k++) {
+    const L = lines[k], d = Math.abs(L.v - v);
+    if (d >= L.size) continue;
+    if (d < best) { best = d; li = k; }
+    if (hasX && x >= L.x0 - 12 * pt && x <= L.x1 + 12 * pt && d < bestX) { bestX = d; lx = k; }
+  }
+  return hasX ? lx : li;
+}
+function planBase(p, pg, cd, text) {
+  const why = (w) => { PV.predWhy = w; return null; };
+  const li = caretLine(pg, cd.v, cd.x);
+  if (li < 0) return why('no line');
+  const c = PV.prep;
+  // (prepared with the same pages around: its parts in other columns are worked out from them)
+  const prevPg = () => pageNow(PV.hashes[p - 1]) || null, nextPg = () => pageNow(PV.hashes[p + 1]) || null;
+  if (c && c.pg === pg && c.text === text && li >= c.P.l0 && li <= c.P.l1 &&
+      (!c.P.top || c.P.prevPg === prevPg()) && (!c.P.open || c.P.nextPg === nextPg())) {
+    PV.prep = null; PV.prepHits = (PV.prepHits || 0) + 1;
+    usePage(pg, c.P);
+    return c;
+  }
+  if (c && c.pg === pg) PV.prep = null;
+  const P = paraAround(pg, li); if (!P) return why('no paragraph');
+  P.tokSet = PV.tokSet;
+  // (its parts on the pages before and after, if at hand: a paragraph over a page break)
+  if (P.top) P.prevPg = prevPg();
+  if (P.open) P.nextPg = nextPg();
+  usePage(pg, P);
+  const {items, tex} = paraItems(pg, P.lines, PV.tokSet);
+  const groups = groupSpans(pg, items, text);
+  return {pg, text, P, items, tex, groups};
+}
+
+// in idle time after the caret is placed or its page changes: the caret's paragraph planned
+// (planBase) and the model checked on it (prepModel), so that a keystroke there only lays the
+// paragraph out again. Nothing it computes depends on more than the page and the text.
+function schedulePrep() {
+  if (PV.prepT) return;
+  const run = () => { PV.prepT = null; try { prepPlan(); } catch (e) { console.warn('prep', e); } };
+  PV.prepT = window.requestIdleCallback ? requestIdleCallback(run, {timeout: 200}) : setTimeout(run, 30);
+  PV.prepIdle = !!window.requestIdleCallback;
+}
+function prepPlan() {
+  if (!PV.cd || !S.view || PV.anchor !== null) return;
+  const p = PV.cd.p, pg = pageNow(PV.hashes[p]);
+  if (!pg || !pg.chars || !pg.chars.length) return;
+  const text = docText();
+  if (pg.plan && pg.plan.groups && pg.plan.text === text) return;   // (typing goes on in a predicted paragraph)
+  const li = caretLine(pg, PV.cd.v, PV.cd.x);
+  if (li < 0) return;
+  const c = PV.prep;
+  if (c && c.pg === pg && c.text === text && li >= c.P.l0 && li <= c.P.l1) return;
+  const t0 = performance.now();
+  PV.prep = null;
+  const why = PV.predWhy;
+  const b = planBase(p, pg, PV.cd, text);
+  PV.predWhy = why;
+  if (!b) return;
+  prepModel(pg, b.P, b.items, b.tex);
+  prepWhole(pg, b.P, b.items, b.tex);
+  usePage(pg, b.P);
+  PV.prep = b;
+  PV.prepMs = performance.now() - t0;
+  if (window.GTX) GTX.mark('prep', {p, ms: Math.round(PV.prepMs)});
+}
+
+function planFrom(p, pg, P, items, tex, groups, text, from, to, ins) {
+  const why = (w) => { PV.predWhy = w; return null; };
+  const has = (g) => g.s !== undefined;
+  let g0 = -1, g1 = -1;
+  groups.forEach((g, k) => { if (has(g) && g.s <= to && g.e >= from) { if (g0 < 0) g0 = k; g1 = k; } });
+  if (g0 < 0) {   // between two words
+    groups.forEach((g, k) => { if (has(g) && g.e <= from) g0 = k; });
+    if (g0 < 0 || g0 + 1 >= groups.length || !has(groups[g0 + 1]) || groups[g0 + 1].s < to) return why('not in the paragraph');
+    g1 = g0 + 1;
+  }
+  for (let k = g0; k <= g1; k++) {
+    if (!has(groups[k])) return why('unmapped word');
+    if (k < g1) {
+      if (!/^\s+$/.test(text.slice(groups[k].e, groups[k + 1].s)) || /\n\s*\n/.test(text.slice(groups[k].e, groups[k + 1].s))) return why('markup between words');
+      for (let i = groups[k].i1 + 1; i < groups[k + 1].i0; i++) if (items[i].t !== 'glue') return why('not text');
+    }
+  }
+  const Sx = groups[g0].s, Ex = groups[g1].e;
+  if (from < Sx || to > Ex) return why('beyond the words');
+  const nt = text.slice(Sx, from) + ins + text.slice(to, Ex);
+  if (/[\\{}$%&#^_~]/.test(nt) || /\n\s*\n/.test(nt)) return why('markup');
+  const c0 = groups[g0].boxes[0].cs.find(c => !c.sub && c.src) || groups[g0].boxes[0].cs[0];
+  // the new words and where they are in the new text (for the next keystroke's plan)
+  const words = [], spans = [];
+  for (const m of nt.matchAll(/\S+/g)) { words.push(m[0]); spans.push([Sx + m.index, Sx + m.index + m[0].length]); }
+  return {p, pg, P, items, tex, groups, g0, g1, spans, delta: ins.length - (to - from),
+          at: {i0: groups[g0].i0, i1: groups[g1].i1, words, f: c0.f}};
+}
+
+function moveTo(offset, shift) {
+  if (shift) { if (PV.anchor === null) PV.anchor = PV.caret.offset; }
+  else PV.anchor = null;
+  setCaret(Math.max(0, Math.min(S.view.state.doc.length, offset)), PV.caret.p, true);
+}
+
+// the line above/below (dir), or the start/end (edge) of the caret's line
+async function lineTarget(dir, edge) {
+  if (edge) {
+    const pos = await posOf(PV.caret.offset, PV.cd && PV.cd.p); if (!pos) return null;
+    const pg = pos.pg, ws = pageWords(pg), g = xyOf(pg, pos.k, pos.c);
+    const ks = ws.map((u, k) => k).filter(k => ws[k].line === g.line);
+    for (const k of edge < 0 ? ks : ks.slice().reverse()) {
+      const loc = locateLocal(pg, k);
+      if (loc) return edge < 0 ? loc.start : loc.end;
+    }
+    return null;
+  }
+  // the line above/below (by line, not by baseline: a superscript is not a line): its caret stop
+  // nearest the caret's x (the x kept over several presses, as in a word processor), preferring the
+  // line's main text; on this page or the next/previous ones. A line with no stop is not this file's
+  // text (a running head, a page number) and is passed over.
+  const at = await placeOf(PV.caret.offset, PV.cd && PV.cd.p); if (!at) return null;
+  const text = docText(), w0 = pageWords(at.pg)[at.k], line0 = w0 ? w0.line : -1;
+  const gx = PV.vgoal && PV.vgoal.o === PV.caret.offset && PV.vgoal.text === text ? PV.vgoal.x : (PV.cd ? PV.cd.x : at.x);
+  const best = (pg2, ok) => {
+    const ws2 = pageWords(pg2), byLine = new Map();
+    for (const st of pageStops(pg2)) {
+      const u = ws2[st.k]; if (!u || !ok(u.line)) continue;
+      const d = Math.abs(st.x - gx) + (u.v !== u.lv ? 3 * SP_PER_BP : 0);
+      const c = byLine.get(u.line); if (!c || d < c.d) byLine.set(u.line, {st, d});
+    }
+    if (!byLine.size) return null;
+    const lns = [...byLine.keys()].sort((x, y) => dir > 0 ? x - y : y - x);
+    return byLine.get(lns[0]).st;
+  };
+  let p2 = at.p, r = best(at.pg, ln => dir > 0 ? ln > line0 : ln < line0);
+  for (let n = 0; !r && n < 3; n++) {   // over the page break
+    p2 += dir; if (p2 < 1 || p2 > PV.pages) break;
+    const pg2 = await getPage(PV.hashes[p2]); if (pg2) r = best(pg2, () => true);
+  }
+  if (!r) return null;
+  PV.caret.p = p2; PV.vgoal = {o: r.o, x: gx, text};
+  return r.o;
+}
+
+// word boundaries for Ctrl+arrows: starts of the words that show on the page
+function wordLeft(o) {
+  const toks = srcTokens();
+  for (let i = toks.length - 1; i >= 0; i--) if (!toks[i].hid && toks[i].s < o) return toks[i].s;
+  return 0;
+}
+function wordRight(o) {
+  const toks = srcTokens();
+  for (const t of toks) if (!t.hid && t.s > o) return t.s;
+  return S.view.state.doc.length;
+}
+// delete [a, b) unless that would delete LaTeX markup the page doesn't show
+function plainSpan(a, b) { return !/[\\{}$%&#^_~]/.test(S.view.state.sliceDoc(a, b)); }
+
+async function keyDown(e) {
+  if (!PV.caret || !S.view || PV.caret.file !== S.file) return;
+  const o = PV.caret.offset, mod = e.ctrlKey || e.metaKey, n = S.view.state.doc.length;
+  // a new formula: Alt+= (as in Word), or Ctrl+4 / Ctrl+$ (as $ in LaTeX)
+  if ((e.altKey && !mod && e.key === '=') || (mod && !e.altKey && (e.code === 'Digit4' || e.key === '$'))) {
+    e.preventDefault();
+    newFormula();
+    return;
+  }
+  if (mod) {
+    const k = e.key.toLowerCase();
+    if (k === 'z' || k === 'y') {
+      e.preventDefault();
+      (k === 'y' || e.shiftKey ? CM.redo : CM.undo)(S.view);
+      PV.anchor = null; PV.caret.offset = S.view.state.selection.main.head;
+      dropEcho(); drawSelection(); drawCaret(false);
+    } else if (k === 'a') {
+      e.preventDefault(); PV.anchor = 0; setCaret(n, PV.caret.p, true);
+    } else if (e.key === '_' || e.key === '=' || e.key === '+') {
+      // (in a formula, a subscript or superscript -- in text, \textsubscript, \textsuperscript)
+      e.preventDefault();
+      const math = inMath(docText(), selRange() ? selRange()[0] : o);
+      if (e.key === '+') wrapSel(math ? '^{' : '\\textsuperscript{', '}');
+      else wrapSel(math ? '_{' : '\\textsubscript{', '}');
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      moveTo(e.key === 'ArrowLeft' ? wordLeft(o) : wordRight(o), e.shiftKey);
+    } else if (e.key === 'Backspace' || e.key === 'Delete') {
+      e.preventDefault();
+      if (selRange()) { replaceSel(''); return; }
+      const a = e.key === 'Backspace' ? wordLeft(o) : o, b = e.key === 'Backspace' ? o : wordRight(o);
+      if (b > a && plainSpan(a, b)) edit(a, b, '');
+      else if (e.key === 'Backspace' && o > 0) edit(o - 1, o, '');
+      else if (e.key === 'Delete' && o < n) edit(o, o + 1, '');
+    }
+    return;   // c/x/v: the clipboard events below
+  }
+  if (e.altKey) return;
+  switch (e.key) {
+    // (to the next place that shows elsewhere: markup the page does not show is gone over at once)
+    case 'ArrowLeft': e.preventDefault(); return moveTo(selRange() && !e.shiftKey ? selRange()[0] : await arrowTarget(-1), e.shiftKey);
+    case 'ArrowRight': e.preventDefault(); return moveTo(selRange() && !e.shiftKey ? selRange()[1] : await arrowTarget(1), e.shiftKey);
+    case 'ArrowUp': case 'ArrowDown': case 'Home': case 'End': {
+      e.preventDefault();
+      const t = await lineTarget(e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0,
+                                 e.key === 'Home' ? -1 : e.key === 'End' ? 1 : 0);
+      if (t !== null) moveTo(t, e.shiftKey);
+      return;
+    }
+    case 'Backspace': e.preventDefault(); if (selRange()) replaceSel(''); else if (o > 0) edit(o - 1, o, ''); return;
+    case 'Delete': e.preventDefault(); if (selRange()) replaceSel(''); else if (o < n) edit(o, o + 1, ''); return;
+    case 'Enter': e.preventDefault(); replaceSel('\n\n'); return;
+    case 'Escape': e.preventDefault(); PV.anchor = null; drawSelection(); return;
+    case 'Tab': e.preventDefault(); return;
+  }
+}
+
+function onInput(e) {
+  if (e.isComposing) return;   // wait for the composition to finish
+  const kb = e.target, t = kb.value; kb.value = '';
+  if (!t || !PV.caret) return;
+  // LaTeX collapses spaces: a space next to a space would change nothing on the page. As in a word
+  // processor it is shown: typed as ~ (a space TeX keeps; one character, one Backspace)
+  if (t === ' ' && !selRange() && extraSpace(docText(), PV.caret.offset)) { replaceSel('~'); return; }
+  replaceSel(t);
+}
+
+// a space typed at offset o would be one TeX drops: next to another (before it: any, a line's end
+// too; after it: on the same line -- typing at a line's end is ordinary typing)
+function extraSpace(text, o) { return /\s/.test(text.slice(o - 1, o)) || /[ \t]/.test(text.slice(o, o + 1)); }
+
+// math at offset o of text? (TeX's modes, roughly: $ toggles and \( \[ open, \) \] close in the
+// paragraph before it, outside comments; or inside a math environment)
+const MATH_ENVS = /^(equation|align|alignat|flalign|gather|multline|eqnarray|math|displaymath)\*?$/;
+function inMath(text, o) {
+  const ps = text.lastIndexOf('\n\n', o - 1) + 1;
+  let m = false;
+  for (let i = ps; i < o; i++) {
+    const c = text[i];
+    if (c === '%') { const e = text.indexOf('\n', i); if (e < 0 || e >= o) break; i = e; continue; }
+    if (c === '\\') {
+      const d = text[i + 1];
+      if (d === '(' || d === '[') m = true;
+      else if (d === ')' || d === ']') m = false;
+      i++;
+      continue;
+    }
+    if (c === '$') { m = !m; if (text[i + 1] === '$') i++; }
+  }
+  if (m) return true;
+  // (the innermost environment open at o, within the last 20000 characters)
+  const open = [], re = /\\(begin|end)\{([^}]*)\}/g;
+  re.lastIndex = Math.max(0, o - 20000);
+  for (let x; (x = re.exec(text)) && x.index < o;) {
+    if (x[1] === 'begin') open.push(x[2]);
+    else { const k = open.lastIndexOf(x[2]); if (k >= 0) open.length = k; }
+  }
+  return open.length > 0 && MATH_ENVS.test(open[open.length - 1]);
+}
+
+// a formula at the caret: the selection made one (\(..\)); nothing selected, \(x\) with the x
+// selected -- the page shows something at once, and typing replaces it. In a formula already: nothing.
+function newFormula() {
+  const r = selRange(), a = r ? r[0] : PV.caret.offset, text = docText();
+  if (inMath(text, a) || (r && inMath(text, r[1]))) return;
+  if (/(^|[^\\])%/.test(text.slice(text.lastIndexOf('\n', a - 1) + 1, a))) return;   // (in a comment)
+  if (r) { wrapSel('\\(', '\\)'); return; }
+  edit(a, a, '\\(x\\)');
+  moveTo(a + 2); moveTo(a + 3, true);
+}
+
+function wrapSel(pre, post) {
+  const r = selRange(), a = r ? r[0] : PV.caret.offset, b = r ? r[1] : PV.caret.offset;
+  const mid = S.view.state.sliceDoc(a, b);
+  edit(a, b, pre + mid + post);
+  moveTo(a + pre.length + mid.length);
+}
+
+function bindPages() {
+  const box = $('#pages'); if (!box) return;
+  const kb = $('#pkb');
+  kb.addEventListener('keydown', keyDown);
+  kb.addEventListener('input', onInput);
+  kb.addEventListener('compositionend', onInput);
+  kb.addEventListener('copy', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); e.clipboardData.setData('text/plain', S.view.state.sliceDoc(r[0], r[1])); });
+  kb.addEventListener('cut', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); e.clipboardData.setData('text/plain', S.view.state.sliceDoc(r[0], r[1])); replaceSel(''); });
+  kb.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const d = e.clipboardData, h = d.getData('text/plain') ? '' : d.getData('text/html');   // (a copy with HTML only: its text)
+    pasteText(h ? new DOMParser().parseFromString(h, 'text/html').body.textContent : d.getData('text/plain'));
+  });
+  if (box.dataset.bound) return;
+  box.dataset.bound = '1';
+  box.addEventListener('mousedown', mouseDown);
+  box.addEventListener('mousemove', mouseMove);
+  window.addEventListener('mouseup', mouseUp);
+  box.addEventListener('dblclick', dblClick);
+  box.addEventListener('contextmenu', contextMenu);
+  box.addEventListener('mouseleave', () => { clearTimeout(PV.tipT); tip(null); });
+  box.addEventListener('scroll', () => tip(null));
+  // (the user's scrolling ends a glide, and closes the menu: a right-click near the edge may scroll)
+  box.addEventListener('wheel', () => { PV.glide = null; closeMenu(); }, {passive: true});
+  document.addEventListener('mousedown', (e) => { if (!e.target.closest('#pvmenu')) closeMenu(); });
+  window.addEventListener('blur', () => closeMenu());
+  window.addEventListener('resize', () => { clearTimeout(PV.rsT); PV.rsT = setTimeout(pvBuild, 200); });
+}

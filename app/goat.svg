@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <defs>
+    <!-- the goat's outline: body, legs, tail, neck, head and snout as one shape -->
+    <g id="b">
+      <ellipse cx="12.6" cy="18.2" rx="8.6" ry="5.4"/>
+      <rect x="6.2" y="20" width="2.3" height="7.2" rx="1.15"/>
+      <rect x="10.2" y="20" width="2.3" height="7.2" rx="1.15"/>
+      <rect x="14.6" y="20" width="2.3" height="7.2" rx="1.15"/>
+      <rect x="18.6" y="20" width="2.3" height="7.2" rx="1.15"/>
+      <ellipse cx="4.3" cy="14.6" rx="1.3" ry="2.1" transform="rotate(-30 4.3 14.6)"/>
+      <path d="M15.6 16.4 C16.6 13 18.2 10.4 20.6 9 L24.2 10.4 L22.4 16.6 C20.6 18.6 17.6 19 15.6 16.4 Z"/>
+      <ellipse cx="22.8" cy="11.6" rx="4.6" ry="4.1"/>
+      <ellipse cx="26.6" cy="13.4" rx="2.8" ry="2.3"/>
+    </g>
+  </defs>
+  <!-- horns, behind the head -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M21 8.6 C20 6 18.4 4.8 16.6 5" stroke="#3a3733" stroke-width="2.8"/>
+    <path d="M21 8.6 C20 6 18.4 4.8 16.6 5" stroke="#c8ad84" stroke-width="1.6"/>
+    <path d="M22.8 8.2 C22.4 5.6 21.2 4 19.4 3.8" stroke="#3a3733" stroke-width="2.8"/>
+    <path d="M22.8 8.2 C22.4 5.6 21.2 4 19.4 3.8" stroke="#d9c29c" stroke-width="1.6"/>
+  </g>
+  <use href="#b" fill="#3a3733" stroke="#3a3733" stroke-width="2.4" stroke-linejoin="round"/>
+  <use href="#b" fill="#f7f1e6"/>
+  <!-- hooves -->
+  <g fill="#3a3733">
+    <rect x="6.2" y="25.7" width="2.3" height="1.5" rx="0.6"/>
+    <rect x="10.2" y="25.7" width="2.3" height="1.5" rx="0.6"/>
+    <rect x="14.6" y="25.7" width="2.3" height="1.5" rx="0.6"/>
+    <rect x="18.6" y="25.7" width="2.3" height="1.5" rx="0.6"/>
+  </g>
+  <!-- a floppy ear -->
+  <path d="M20.4 10.2 C18.6 10 17 11 16.4 12.6 C18.2 13 19.8 12.4 20.8 11.4 Z" fill="#e9dcc6" stroke="#3a3733" stroke-width="1.1" stroke-linejoin="round"/>
+  <!-- face: a round eye with a light in it, a pink cheek, a small smile, a nostril, a tuft of beard -->
+  <circle cx="23.4" cy="11" r="1.25" fill="#3a3733"/>
+  <circle cx="23.8" cy="10.6" r="0.42" fill="#fff"/>
+  <circle cx="24.6" cy="13.9" r="1" fill="#f0a9a0" opacity="0.75"/>
+  <path d="M26.4 14.9 Q27.4 15.6 28.3 14.8" fill="none" stroke="#3a3733" stroke-width="0.9" stroke-linecap="round"/>
+  <circle cx="28.3" cy="12.7" r="0.45" fill="#3a3733"/>
+  <path d="M23.6 15.4 C23.2 16.6 23.4 17.8 24.2 18.4 C24.6 17.4 25 16.4 25.4 15.8 Z" fill="#c8ad84" stroke="#3a3733" stroke-width="0.9" stroke-linejoin="round"/>
+</svg>
