@@ -90,15 +90,31 @@ Options: `--port 8080`, `--host 127.0.0.1` (the address to listen on), `--tex <u
 
 | | |
 |---|---|
-| `app/` | The editor: `index.html`, the page view and caret (`preview.js`, `texlayout.js`), TeX in a worker (`texworker.js`, `localtex.js`), projects in the browser and .zip in and out (`localproj.js`), the PDF (`pdfworker.js`), the source editor (CodeMirror, `cm.js`) |
+| `app/` | The editor: `index.html`, the page view and caret (`preview.js`, `texlayout.js`), TeX in a worker (`texworker.js`, `localtex.js`), projects in the browser and .zip in and out (`localproj.js`), the New paper templates (`templates.js`), the PDF (`pdfworker.js`), the source editor (CodeMirror, `cm.js`) |
 | `server.py` | Serves the editor, passes TeX Live's files on |
 | `engine/` | pdfTeX's source as C (`engine/c/`), with GOATeX's changes: display lists of the pages, checkpoints to typeset again from any page, faster macro expansion; and the WEB sources it came from (`engine/texlive/`) |
 | `build/` | Building the engine for the browser with emscripten (`build-wasm.sh`), and natively (`build-prof.sh`); the display-list (`gtxdl.c`) and checkpoint (`gtxwasm.c`) code |
 
-Building the engine needs TeX Live 2026's source and emscripten. The build scripts still assume the
-directory layout of the machine they are developed on: set `W`, `J`, `SRC`, `TLSRC` and `STOCK` as
-their headers describe. You don't need to build it to run the editor: the engine comes from the
-TeX server, like TeX Live's files.
+The experimental WEB-to-Goose translator, its comparison tests and benchmarks live in
+`translator/`, `tests/` and `bench/`. The browser runs the C engine.
+
+### Build the browser engine
+
+Use Linux with a C/C++ toolchain, make, rsync, Python 3, libpng development headers,
+TeX Live 2026 sources and an activated Emscripten SDK (tested with 5.0.4).
+Set `TLSRC` to the absolute path of the TeX Live source tree containing `configure`, `texk/`
+and `libs/`. From the repository root run
+
+```sh
+bash build/build-baseline.sh src
+bash build/build-prof.sh pdftex
+bash build/build-wasm.sh libs gtx gtxpdf bibtex
+```
+
+The generated JavaScript modules and WebAssembly binaries are in
+`$HOME/.cache/goatex/wasm/gtx/`. Set `GTX_OUT` to choose another output directory and
+`CPUS` to limit CPU affinity. The local editor fetches its runtime from the TeX server
+selected by `server.py --tex`.
 
 ## License
 

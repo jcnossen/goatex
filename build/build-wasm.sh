@@ -10,21 +10,21 @@
 # host tools tangle/ctangle with the target's flags).
 #
 # Usage: build/build-wasm.sh [step ...]   steps: libs engine gtx gtxpdf bibtex (default: libs engine)
-#   gtx: the editor's engine (display lists, checkpoints); test and benchmark: jit/wasm-bench.mjs
-# Env: W (default /root/cslatex/build/goosetex-wasm), J (native build), SRC (TeX Live source),
+#   gtx: the editor's engine (display lists, checkpoints); test and benchmark: build/wasm-bench.mjs
+# Env: W (default $HOME/.cache/goatex/wasm), J (native build), SRC (TeX Live source),
 #      GTX_OUT (gtx/bibtex output directory, default $W/gtx: what the editor serves, GTX_WASM_DIR).
 #      GTX_OPT (the engine's optimization flags, default -O2; -O3, -Os, -O1, -flto, PGO
 #      (-fprofile-instr-use) and a lower -inline-threshold were measured: none faster), LDEXTRA (more
 #      link flags, e.g. --profiling-funcs for function names in a profile).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-W=${W:-/root/cslatex/build/goosetex-wasm}
-J=${J:-/root/cslatex/build/goosetex-jit}
-SRC=${SRC:-/root/cslatex/build/goosetex-baseline/src}
-CPUS=${CPUS:-2,3}; T="taskset -c $CPUS"
+W=${W:-$HOME/.cache/goatex/wasm}
+J=${J:-$HOME/.cache/goatex/native}
+SRC=${SRC:-$HOME/.cache/goatex/baseline/src}
+T=${CPUS:+taskset -c $CPUS}
 STEPS=${*:-libs engine}
 # shellcheck disable=SC1091
-source /root/cslatex/build/env.sh >/dev/null 2>&1   # emsdk (emcc 5.0.4)
+if [[ -n "${EMENV:-}" ]]; then source "$EMENV"; fi
 B=$W/b
 Z="-I$B/libs/zlib/include" P="-I$B/libs/libpng/include"
 

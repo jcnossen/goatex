@@ -8,8 +8,8 @@
 set -e
 E=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:?usage: regen.sh <out dir>}
-NATIVE=${NATIVE:-/root/cslatex/build/goosetex-jit/build/texk/web2c}   # tie, tangle, web2c/{web2c,fixwrites,splitup,makecpool}
-SRC=${SRC:-/root/cslatex/build/goosetex-baseline/src/texk/web2c}      # web2c's convert and .defines (read only)
+NATIVE=${NATIVE:-$HOME/.cache/goatex/native/build/texk/web2c}   # tie, tangle, web2c/{web2c,fixwrites,splitup,makecpool}
+SRC=${SRC:-$HOME/.cache/goatex/baseline/src/texk/web2c}      # web2c's convert and .defines (read only)
 mkdir -p "$OUT" && cd "$OUT"
 rm -f web2c && ln -s "$NATIVE/web2c" web2c
 export TEXMFCNF=$SRC/../kpathsea

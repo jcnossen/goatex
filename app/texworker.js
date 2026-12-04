@@ -725,6 +725,20 @@ function bodyStart() {
   if (!BODY_AT.has(t)) BODY_AT.set(t, td.decode(t).indexOf('\\begin{document}'));
   return BODY_AT.get(t);
 }
+// a generated input new since the checkpoints were made (a first run's .aux, a first .bbl): TeX
+// looked for it and went on without it, which their reads do not show (valid() checks only the
+// versions they read). Only the preamble's checkpoints stay: from before \begin{document}, where
+// LaTeX reads the .aux (a main file without one, its body in another file: those with no page yet).
+// (Only the job's own files: an \include'd chapter's .aux, which the server may not have sent, is
+// read where the chapter is; its first appearance is left to the refresh as before.)
+const isJobFile = (p) => p.slice(p.lastIndexOf('/') + 1).startsWith(job + '.');
+function dropForNew() {
+  const t = files[mainPath], b = t ? beginDoc(t) : -1;
+  snaps = snaps.filter((S) => S.pages === 0 && (b < 0 || readPos(S, mainPath) <= b));
+}
+// BibTeX done while a run went on (an edit's, typed meanwhile): that run may have passed the
+// bibliography without the .bbl; the next run to end refreshes
+let bibLate = false;
 function valid(S) {
   // (a state from another day -- see texEpoch -- only from the preamble: after \begin{document} the
   // title, with its date, may be typeset already, even before a page is shipped. The server's
@@ -896,6 +910,11 @@ function startRun(id, from, refresh = 0, hint = null, prepareOnly = false, over 
       // state of those inputs. The checkpoints that read the old one are no longer valid; a refresh
       // run (at most two per edit, as LaTeX's reruns) typesets with the new one
       let refresh = null;
+      if (bibLate && !pendingEdit && !R.spec) {
+        bibLate = false;
+        dropForNew();
+        refresh = {run: id, refresh: R.refresh + 1};
+      }
       if (!pendingEdit && !R.spec) {   // (a speculative run's files are of a virtual text: not adopted)
         const changed = [];
         for (const f of M.FS.readdir(docDir)) {
@@ -905,7 +924,9 @@ function startRun(id, from, refresh = 0, hint = null, prepareOnly = false, over 
           if (!files[p] || !bytesEq(files[p], c)) changed.push([p, c.slice()]);
         }
         if (changed.length && R.refresh < 2) {
+          const fresh = changed.some(([p]) => !files[p] && isJobFile(p));
           for (const [p, c] of changed) files[p] = c;
+          if (fresh) dropForNew();
           refresh = {run: id, refresh: R.refresh + 1};
         }
       }
@@ -932,6 +953,7 @@ function startRun(id, from, refresh = 0, hint = null, prepareOnly = false, over 
           bibtex().then((changed) => {
             settling--;
             // a new .bbl, or else the .aux's own change (also when BibTeX could not run)
+            if (changed && (run || pendingEdit)) bibLate = true;
             if (!run && !pendingEdit) {
               if (changed && R.refresh < 3) pendingEdit = {run: id, refresh: R.refresh + 1};
               else if (refresh) pendingEdit = refresh;
@@ -1399,7 +1421,10 @@ function fileText(rel) {
   try { return M.FS.readFile(p); } catch (e) { return null; }
 }
 // what BibTeX's result depends on; first=true: only note it (the server ran BibTeX for the
-// files it gave us)
+// files it gave us). With no .bbl at all (a project kept in the browser, which no server ran
+// BibTeX for, or one just made from a template): BibTeX all the same, once for these inputs (not
+// again after every run when it makes none, a style missing say).
+let bibNone = null;
 function bibNeeded(first) {
   const aux = auxText(job + '.aux');
   if (!/\\bibdata\{/.test(aux)) return false;
@@ -1408,7 +1433,9 @@ function bibNeeded(first) {
   for (const b of bibs.concat(bst ? [bst] : [])) { const d = fileText(b); key = fnv(b + ':' + (d ? d.length + ':' + fnv(td.decode(d)) : '-'), key); }
   const changed = lastBib !== null && key !== lastBib;
   lastBib = key;
-  return first ? false : changed;
+  const none = !fileText(job + '.bbl') && bibNone !== key;
+  if (none) bibNone = key;
+  return (first ? false : changed) || none;
 }
 let BibMod = null;
 async function bibtex() {
@@ -1442,7 +1469,9 @@ async function bibtex() {
     try { bbl = B.FS.readFile('/doc/' + job + '.bbl'); } catch (e) { return false; }
     const p = docDir + '/' + job + '.bbl';
     if (files[p] && bytesEq(files[p], bbl)) return false;
+    const isNew = !files[p];
     files[p] = bbl.slice();
+    if (isNew) dropForNew();
     M.FS.writeFile(p, files[p]);
     post({type: 'status', text: 'bibliography…'});
     return true;

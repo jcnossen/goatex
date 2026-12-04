@@ -1,0 +1,137 @@
+% macro.tex -- macro-expansion stress test for plain TeX (Knuth's tex, no e-TeX).
+% Written for GooseTeX; public domain.
+%
+% Kernels, in the style of expl3 internals:
+%   1. \romannumeral unary replication + tail-recursive \ifx loop
+%   2. fully expandable list reversal (\romannumeral0 + \expandafter chains) in \edef
+%   3. \csname property-list store and pseudo-random lookups
+%   4. \loop...\repeat integer arithmetic (trial-division primes)
+%   5. token-register appends and \edef concatenation (quadratic copying)
+%   6. expandable insertion sort of a number list
+% Every kernel feeds a checksum; the results are \message'd and typeset on one
+% page, so the log and the DVI both show whether an implementation got it right.
+%
+% Usage: tex -fmt=plain macro            (default \benchreps = 10)
+%        tex -fmt=plain '\def\benchreps{3}\input macro'
+\catcode`\@=11
+\ifx\benchreps\undefined \def\benchreps{10}\fi
+
+\newcount\rep  \newcount\btotal \newcount\bn \newcount\bm \newcount\bk
+\newcount\seed \newcount\bt \newcount\bsum
+\newtoks\acc
+
+% LCG: seed <- (1103*seed + 12345) mod 65536
+\def\nextrand{\multiply\seed 1103 \advance\seed 12345
+  \bt\seed \divide\bt 65536 \multiply\bt 65536 \advance\seed-\bt}
+
+% ---- 1. \romannumeral replication --------------------------------------------
+\def\mtimes#1{\expandafter\@mloop\romannumeral#1000\relax}
+\def\@mloop#1{\ifx#1\relax\else\advance\bsum\@ne\expandafter\@mloop\fi}
+\def\kernelone{\bsum\z@ \mtimes{20000}\mtimes{16000}\advance\btotal\bsum}
+
+% ---- 2. expandable reversal ----------------------------------------------------
+\def\@q{\@q}
+\def\rev#1{\romannumeral0\@rev{}#1\@q}
+\def\@rev#1#2{\ifx\@q#2\expandafter\@revend\else\expandafter\@revstep\fi{#1}{#2}}
+\def\@revend#1#2{ #1}
+\def\@revstep#1#2{\@rev{#2#1}}
+% count letters expandably-ish: one \advance per token
+\def\@cnt#1{\ifx\@q#1\else\advance\bsum\@ne\expandafter\@cnt\fi}
+\def\alphabet{abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ}
+\edef\longlist{\alphabet\alphabet\alphabet\alphabet\alphabet\alphabet\alphabet\alphabet\alphabet\alphabet}% 520 letters
+\def\kerneltwo{%
+  \edef\r{\expandafter\rev\expandafter{\longlist}}%
+  \edef\r{\expandafter\rev\expandafter{\r}}%
+  \ifx\r\longlist \else \errmessage{reversal broken}\fi
+  \edef\r{\expandafter\rev\expandafter{\r}}%
+  \edef\r{\expandafter\rev\expandafter{\r}}%
+  \edef\r{\expandafter\rev\expandafter{\r}}%
+  \bsum\z@ \expandafter\@cnt\r\@q
+  \advance\btotal\bsum
+  \edef\firstofr{\expandafter\@firsttok\r\@q}%
+  \advance\btotal\expandafter`\firstofr}
+\def\@firsttok#1#2\@q{#1}
+
+% ---- 3. \csname property list --------------------------------------------------
+\def\plput#1#2{\expandafter\edef\csname pl@#1\endcsname{#2}}
+\def\plget#1{\csname pl@#1\endcsname}
+\def\plfill{\bn\z@
+  \loop \advance\bn\@ne
+    \bm\bn \multiply\bm 7 \bt\bm \divide\bt 1000 \multiply\bt 1000 \advance\bm-\bt
+    \plput{k\number\bn}{\number\bm}%
+  \ifnum\bn<500 \repeat}
+\def\kernelthree{\seed 4711 \bk\z@ \bsum\z@
+  \loop \advance\bk\@ne
+    \nextrand \bn\seed \divide\bn 131 \advance\bn\@ne % 1..501
+    \expandafter\ifx\csname pl@k\number\bn\endcsname\relax
+      \advance\bsum 1000
+    \else
+      \advance\bsum\plget{k\number\bn}\relax
+    \fi
+  \ifnum\bk<8000 \repeat
+  \advance\btotal\bsum}
+
+% ---- 4. \loop arithmetic: primes below 3000 -------------------------------------
+\newif\ifprime
+\def\trydiv{\advance\bm\@ne \bt\bm \multiply\bt\bm
+  \ifnum\bt>\bn \let\next\relax \else
+    \bt\bn \divide\bt\bm \multiply\bt\bm
+    \ifnum\bt=\bn \primefalse \let\next\relax \else \let\next\trydiv \fi
+  \fi \next}
+\def\kernelfour{\bsum\z@ \bn\@ne
+  \loop \advance\bn\@ne
+    \primetrue \bm\@ne \trydiv
+    \ifprime \advance\bsum\bn \fi
+  \ifnum\bn<3000 \repeat
+  \advance\btotal\bsum}
+
+% ---- 5. token appends and \edef concatenation ------------------------------------
+\def\kernelfive{\acc{}\bk\z@
+  \loop \advance\bk\@ne
+    \acc\expandafter{\the\acc x\relax}%
+  \ifnum\bk<1000 \repeat
+  \edef\bigacc{\the\acc\the\acc}%
+  \bsum\z@ \expandafter\@cntx\bigacc\@q
+  \advance\btotal\bsum}
+\def\@cntx#1{\ifx\@q#1\else\advance\bsum\@ne\expandafter\@cntx\fi}
+
+% ---- 6. insertion sort of a \do-list ----------------------------------------------
+% list: \do{n}\do{n}...; insert keeps it ascending.
+\newtoks\outt
+\def\sortinsert#1{\def\@new{#1}\let\@done\relax \outt{}%
+  \let\do\@insdo \@list
+  \ifx\@done\relax \@outadd{#1}\fi
+  \edef\@list{\the\outt}}
+\def\@outadd#1{\edef\@tmp{\the\outt\noexpand\do{#1}}\outt\expandafter{\@tmp}}
+\def\@insdo#1{%
+  \ifx\@done\relax \ifnum#1>\@new\relax
+      \expandafter\@outadd\expandafter{\@new}\let\@done\empty \fi\fi
+  \@outadd{#1}}
+\def\@sumdo#1{\advance\bsum#1\relax \multiply\bsum 3 \bt\bsum
+  \divide\bt 1000003 \multiply\bt 1000003 \advance\bsum-\bt}
+\def\kernelsix{\def\@list{}\seed 31 \bk\z@
+  \loop \advance\bk\@ne
+    \nextrand \expandafter\sortinsert\expandafter{\number\seed}%
+  \ifnum\bk<90 \repeat
+  \bsum\z@ \let\do\@sumdo \@list
+  \advance\btotal\bsum}
+
+% ---- driver ---------------------------------------------------------------------
+\plfill
+% (plain's \loop does not nest, and the kernels use it, so the driver recurses)
+\def\drive{\advance\rep\@ne
+  \kernels
+  \ifnum\btotal>100000000 \advance\btotal-100000000 \fi
+  \ifnum\rep<\benchreps\relax \expandafter\drive \fi}
+\def\kernels{\kernelone \kerneltwo \kernelthree \kernelfour \kernelfive \kernelsix}
+\btotal\z@ \rep\z@
+\drive
+
+\message{[macro.tex: reps=\benchreps, checksum=\number\btotal]}
+\nopagenumbers
+\centerline{\bf macro.tex results}
+\medskip
+\line{reps \hfil \benchreps}
+\line{checksum \hfil \number\btotal}
+\line{first token of reversed list \hfil \tt \firstofr}
+\bye

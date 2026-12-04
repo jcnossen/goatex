@@ -4,19 +4,18 @@
 #
 # Usage: build/build-baseline.sh [step ...]
 #   steps: src o2 o3 trip texmf fmt wasm   (default: all, in that order)
-# Env: BASE (default /root/cslatex/build/goosetex-baseline)
-#      TLSRC (default /root/cslatex/build/texlyre-busytex-build/source/texlive; read only)
+# Env: BASE (default $HOME/.cache/goatex/baseline)
+#      TLSRC (default $HOME/src/texlive; read only)
 #      TEXMFDIST (default /usr/share/texlive/texmf-dist; plain.tex, hyphen.tex, story.tex, CM + knuth-lib tfm)
-#      CPUS (default 2,3)  EMENV (default /root/cslatex/build/env.sh)
+#      CPUS (optional affinity list)  EMENV (optional emsdk environment script)
 set -euo pipefail
-BASE=${BASE:-/root/cslatex/build/goosetex-baseline}
-TLSRC=${TLSRC:-/root/cslatex/build/texlyre-busytex-build/source/texlive}
+BASE=${BASE:-$HOME/.cache/goatex/baseline}
+TLSRC=${TLSRC:-$HOME/src/texlive}
 TEXMFDIST=${TEXMFDIST:-/usr/share/texlive/texmf-dist}
-CPUS=${CPUS:-2,3}
-EMENV=${EMENV:-/root/cslatex/build/env.sh}
+EMENV=${EMENV:-}
 STEPS=${*:-src o2 o3 trip texmf fmt wasm}
 export PATH=/usr/bin:$PATH
-T="taskset -c $CPUS"
+T=${CPUS:+taskset -c $CPUS}
 
 CONF_OPTS=(--disable-all-pkgs --enable-tex --disable-synctex --without-x
            --disable-shared --enable-static --disable-native-texlive-build
@@ -112,7 +111,7 @@ step_fmt() {  # plain.fmt with the -O2 build (the O3 and wasm builds read the sa
 
 step_wasm() {  # cross-configure with emconfigure for kpathsea + lib.a; tex C from the O2 build
   # shellcheck disable=SC1090
-  source "$EMENV"
+  if [[ -n "$EMENV" ]]; then source "$EMENV"; fi
   local d="$BASE/build-wasm" w="$BASE/build-wasm/texk/web2c"
   mkdir -p "$d" && cd "$d"
   CFLAGS="-O3" CXXFLAGS="-O3" $T emconfigure ../src/configure --host=wasm32-unknown-emscripten \

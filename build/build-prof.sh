@@ -3,15 +3,15 @@
 # macro_call), a LaTeX format from the stock TeX Live 2026 tree, and env.sh for kpathsea.
 #
 # Usage: build/build-prof.sh [step ...]    steps: pdftex fmt prof serve (default: all)
-# Env: J (default /root/cslatex/build/goosetex-jit), SRC (trimmed TL source from
+# Env: J (default $HOME/.cache/goatex/native), SRC (trimmed TL source from
 #      build/build-baseline.sh, plus libs/libpng and libs/xpdf), TLSRC, STOCK (texlive root).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-J=${J:-/root/cslatex/build/goosetex-jit}
-SRC=${SRC:-/root/cslatex/build/goosetex-baseline/src}
-TLSRC=${TLSRC:-/root/cslatex/build/texlyre-busytex-build/source/texlive}
-STOCK=${STOCK:-/root/cslatex/build/corpus/stock/texlive}
-CPUS=${CPUS:-2,3}; T="taskset -c $CPUS"
+J=${J:-$HOME/.cache/goatex/native}
+SRC=${SRC:-$HOME/.cache/goatex/baseline/src}
+TLSRC=${TLSRC:-$HOME/src/texlive}
+STOCK=${STOCK:-/usr/local/texlive/2026}
+T=${CPUS:+taskset -c $CPUS}
 STEPS=${*:-pdftex fmt prof serve}
 export PATH=/usr/bin:$PATH
 FL="-O2 -g -fno-omit-frame-pointer"

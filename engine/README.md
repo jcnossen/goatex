@@ -2,7 +2,7 @@
 
 GoaTeX maintains pdfTeX (based on TeX Live 2026 / pdfTeX 1.40.29) directly in **C** under `engine/c/`,
 eliminating the `tie` / `tangle` / `web2c` Pascal-to-C pipeline and regex-based hook patching from
-normal builds (`jit/build-wasm.sh` and `jit/build-prof.sh`).
+normal builds (`build/build-wasm.sh` and `build/build-prof.sh`).
 
 - `c/`: permanent, hand-maintained C engine source (`pdftex0.c`, `pdftexini.c`, `pdftexd.h`,
   `pdftexcoerce.h`, `pdftex-pool.c`). ABI-compatible with TeX Live's `libpdftex.a`, `pdftexextra.c`,

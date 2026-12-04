@@ -527,118 +527,7 @@ LP.nameOf = function (raw) {
 };
 
 // ---------- templates (New paper) ----------
-const LP_TEMPLATES = {
-  article: {label: 'Article', note: 'One column, sections, math, a figure and references', tex: String.raw`\documentclass[11pt]{article}
-\usepackage{amsmath,amssymb}
-\usepackage{graphicx}
-\usepackage{hyperref}
-
-\title{Title of the paper}
-\author{Your Name}
-\date{\today}
-
-\begin{document}
-\maketitle
-
-\begin{abstract}
-A short summary of the paper.
-\end{abstract}
-
-\section{Introduction}
-Write here. Edit directly on the page, or switch to Split to see the LaTeX source.
-An equation:
-\begin{equation}
-  E = m c^2 .
-  \label{eq:energy}
-\end{equation}
-Equation~\eqref{eq:energy} is referenced like this.
-
-\section{Method}
-More text.
-
-\section{Conclusion}
-The end.
-
-\end{document}
-`},
-  twocolumn: {label: 'Two-column article', note: 'Conference-style two-column layout', tex: String.raw`\documentclass[10pt,twocolumn]{article}
-\usepackage[margin=0.75in]{geometry}
-\usepackage{amsmath,amssymb}
-\usepackage{graphicx}
-
-\title{Title of the paper}
-\author{First Author \and Second Author}
-\date{}
-
-\begin{document}
-\maketitle
-
-\begin{abstract}
-A short summary of the paper.
-\end{abstract}
-
-\section{Introduction}
-Write here. Text flows from the left column to the right one.
-
-\section{Related work}
-More text.
-
-\section{Method}
-An equation:
-\begin{equation}
-  y = W x + b .
-\end{equation}
-
-\section{Results}
-More text.
-
-\section{Conclusion}
-The end.
-
-\end{document}
-`},
-  beamer: {label: 'Slides (beamer)', note: 'A presentation with a title slide and frames', tex: String.raw`\documentclass{beamer}
-\usetheme{default}
-
-\title{Title of the talk}
-\author{Your Name}
-\date{\today}
-
-\begin{document}
-
-\begin{frame}
-  \titlepage
-\end{frame}
-
-\begin{frame}{Outline}
-  \begin{itemize}
-    \item First point
-    \item Second point
-    \item Third point
-  \end{itemize}
-\end{frame}
-
-\begin{frame}{An equation}
-  \[ \int_0^1 x^2 \, dx = \frac{1}{3} \]
-\end{frame}
-
-\end{document}
-`},
-  letter: {label: 'Letter', note: 'A formal letter', tex: String.raw`\documentclass[11pt]{letter}
-\signature{Your Name}
-\address{Your Street 1 \\ 1234 AB City}
-
-\begin{document}
-\begin{letter}{Recipient Name \\ Their Street 2 \\ 5678 CD Town}
-\opening{Dear Recipient,}
-
-Write the letter here.
-
-\closing{Kind regards,}
-\end{letter}
-\end{document}
-`},
-};
+// (LP_TEMPLATES: templates.js)
 
 // ---------- start page ----------
 function lpKB(n) { return n < 1024 ? n + ' B' : n < 1 << 20 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
@@ -721,9 +610,11 @@ LP.newDialog = function () {
   box.innerHTML = `<div class="card" style="max-width:520px;width:92vw">
     <h3 style="margin-top:0">New paper</h3>
     <div class="row" style="margin-top:0"><input id="lpname" value="Untitled paper" aria-label="Name"></div>
-    <ul>${Object.entries(LP_TEMPLATES).map(([k, t], i) => `<li class="item" style="display:block" tabindex="0" data-t="${k}">
-      <label style="cursor:pointer"><input type="radio" name="lpt" value="${k}" ${i ? '' : 'checked'}> <span class="name">${esc(t.label)}</span>
-      <span class="muted" style="font-size:13px"> · ${esc(t.note)}</span></label></li>`).join('')}</ul>
+    <div style="max-height:min(60vh,520px);overflow-y:auto;margin:0 -6px;padding:0 6px">${[['general', 'General'], ['journal', 'Journals']].map(([g, h]) => `
+      <h4 style="font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:12px 0 2px">${h}</h4>
+      <ul>${Object.entries(LP_TEMPLATES).filter(([, t]) => t.group === g && !t.hidden).map(([k, t]) => `<li class="item" style="display:block" tabindex="0" data-t="${k}">
+      <label style="cursor:pointer"><input type="radio" name="lpt" value="${k}" ${k === 'article' ? 'checked' : ''}> <span class="name">${esc(t.label)}</span>
+      <span class="muted" style="font-size:13px"> · ${esc(t.note)}</span></label></li>`).join('')}</ul>`).join('')}</div>
     <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
       <button class="btn" type="button" id="lpcancel">Cancel</button><button class="btn primary" type="button" id="lpmake">Create</button></div></div>`;
   document.body.appendChild(box);
@@ -733,7 +624,8 @@ LP.newDialog = function () {
   for (const li of box.querySelectorAll('li[data-t]')) li.addEventListener('dblclick', () => box.querySelector('#lpmake').click());
   box.querySelector('#lpmake').onclick = async () => {
     const t = box.querySelector('input[name=lpt]:checked').value;
-    const id = await LP.create(box.querySelector('#lpname').value.trim() || 'Untitled paper', [{path: 'main.tex', data: LP_TE.encode(LP_TEMPLATES[t].tex)}]);
+    const files = Object.entries(LP_TEMPLATES[t].files).map(([path, text]) => ({path, data: LP_TE.encode(text)}));
+    const id = await LP.create(box.querySelector('#lpname').value.trim() || 'Untitled paper', files);
     close();
     go('local:' + id, 'main.tex');
   };
