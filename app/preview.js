@@ -2232,6 +2232,8 @@ function paintCaret() {
   }
   if (kb) Object.assign(kb.style, {left: (offL + x) + 'px', top: (offT + y) + 'px'});
   formulaPeek();
+  // (a formula's box open: the caret is the one in its LaTeX -- not a second one on the page)
+  if (PV.fb && !PV.fb.field) caret.style.display = 'none';
 }
 
 function dropEcho() { PV.caretStale = false; }
@@ -2239,6 +2241,7 @@ function dropEcho() { PV.caretStale = false; }
 function setCaret(offset, p, keepAnchor) {
   endComp();
   PV.caret = {offset, p, file: S.file};
+  PV.autoFmt = null;   // (the caret moved: Backspace no longer undoes an auto list -- autoList sets it after)
   if (!keepAnchor) PV.anchor = null;
   dropEcho();
   const a = PV.anchor ?? offset;
@@ -2525,7 +2528,13 @@ async function offsetAt(e, allowRemote) {
   // or a footnote mark next to a formula is not in it)
   const f = formulaAt(h), w = ws[k];
   if (f && f.st.o >= f.s && f.st.o <= f.e && f.st.x >= w.x0 - SP_PER_BP && f.st.x <= w.x1 + SP_PER_BP
-      && f.st.y1 >= w.y0 && f.st.y0 <= w.y1) return {offset: f.st.o, p: h.p, near: {p: h.p, x: f.st.x, v: f.st.v}};
+      && f.st.y1 >= w.y0 && f.st.y0 <= w.y1) {
+    // (an inline formula's first or last stop -- a click on its edge, the right half of a lone \sim
+    // --: the caret before or after the formula, as by a character; into it only between its glyphs)
+    const t = docText(), inl = (t[f.a] === '$' && t[f.a + 1] !== '$') || t.startsWith('\\(', f.a);
+    const o = !inl || f.e <= f.s ? f.st.o : f.st.o === f.e ? f.b : f.st.o === f.s ? f.a : f.st.o;
+    return {offset: o, p: h.p, near: {p: h.p, x: f.st.x, v: f.st.v}};
+  }
   if (!allowRemote) return nearest();
   // a word not of the open file: another file of the document (the server finds it), else text
   // LaTeX made (a citation number, a reference): the caret by it, in the open file's text
@@ -2662,7 +2671,7 @@ async function contextMenu(e) {
   m.innerHTML = (H ? item('revert', 'Undo this change', true) + `<div class="sub">${showOld(H)}</div><div class="sep"></div>` : '') +
     item('cut', 'Cut', !!r, 'X') + item('copy', 'Copy', !!r, 'C') + item('paste', 'Paste', on, 'V') + '<div class="sep"></div>' +
     item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A') +
-    '<div class="sep"></div>' + item('ref', 'Insert reference…', on && !!PV.cd) + styleItems(item, on);
+    '<div class="sep"></div>' + item('ref', 'Insert reference…', on && !!PV.cd) + insertItems(item, on) + styleItems(item, on);
   document.body.appendChild(m);
   const w = m.offsetWidth, h = m.offsetHeight, my = e.menuY != null ? e.menuY : e.clientY;   // (by touch: under the finger's word)
   Object.assign(m.style, {left: Math.max(4, Math.min(e.clientX, innerWidth - w - 4)) + 'px',
@@ -2676,6 +2685,13 @@ async function contextMenu(e) {
 
 // the menu's styles for the paragraph at the caret: Section, Subsection, Subsubsection, Normal text
 // (a slide's text: Slide title) -- the one it has now marked, those it cannot have off
+// the menu's equation and lists: where the caret (the selection) can have them
+function insertItems(item, on) {
+  const text = on && PV.caret.file === S.file ? docText() : null, r = text ? selRange() : null, o = PV.caret ? PV.caret.offset : 0;
+  const eq = !!text && !!PV.cd && envOk(text, r ? r[0] : o) && !(r && !selOk(text, r[0], r[1]));
+  const ls = !!text && !!listTarget(text, r ? r[0] : o, r ? r[1] : o);
+  return item('eq', 'Insert equation', eq) + item('ul', 'Bulleted list', ls) + item('ol', 'Numbered list', ls);
+}
 function styleItems(item, on) {
   const t = on ? styleTarget(docText(), PV.caret.offset, selRange()) : null;
   if (!t) return '';
@@ -2723,7 +2739,9 @@ async function menuDo(a, e, c, at) {
     PV.anchor = s; setCaret(end, PV.caret.p, true);
   } else if (a === 'ref') {   // (a label chosen in a box at the caret: utoref{..}, or as the document can have it)
     cmdBox('label', bestRef(docPackages(docText())));
-  } else if (a.startsWith('style')) {
+  } else if (a === 'eq') envStart('equation', 'f');   // (a selection: the equation's LaTeX)
+  else if (a === 'ul' || a === 'ol') listMake(a === 'ul' ? 'itemize' : 'enumerate');
+  else if (a.startsWith('style')) {
     applyStyle(a === 'style-slide' ? -1 : +a.slice(5));
   } else if (a === 'all') {   // (the view stays where it is)
     const n = S.view.state.doc.length;
@@ -2946,6 +2964,8 @@ function formulaBox(p, sp, st) {
     const lineOf = (w) => (inline && w && w.line !== undefined ? w.line : 'x');
     for (const t of pageStops(pg2)) {
       if (t.o < a || t.o > b || Math.abs(t.v - st.v) > 120 * SP_PER_BP) continue;
+      // (a display's: not the stop after its \end -- by the equation's number --, the number not in it)
+      if (!inline && (t.disp || t.o > f.s + f.len)) continue;
       const w = ws[t.k]; add(lineOf(w), t.x, t.x, t.y0, t.y1, w ? w.lv : t.v);
     }
     // (and the ink of every glyph and rule TeX says comes from the formula: the stops are where a
@@ -2971,7 +2991,8 @@ function formulaBox(p, sp, st) {
         add(line, op.h, op.h + op.w, op.v - op.ht, op.v, op.v);
       }
     }
-    if (!rows.size) {
+    const real = rows.size > 0;
+    if (!real) {
       if (!first) return;
       rows.set('x', {x0: st.x, x1: st.x, y0: st.y0, y1: st.y1});
     }
@@ -2989,7 +3010,11 @@ function formulaBox(p, sp, st) {
     const last = list[list.length - 1];
     // (the box under the formula's last line, from where that starts; kept on the page: f.keepIn)
     // (at least 260 px of room: the view's width is its text's, wrapped at the page's edge)
-    if (first) { Object.assign(box.style, {left: Math.max(4, Math.min(el.clientWidth - 260, last.x0 * k - 6)) + 'px', top: (last.y1 * k + 8) + 'px'}); f.keepIn(); }
+    // (a new formula's: under it once the page shows it -- till then under the caret's line)
+    if (first || (f.follow && real && PV.hashes[p] !== f.h0)) {
+      Object.assign(box.style, {left: Math.max(4, Math.min(el.clientWidth - 260, last.x0 * k - 6)) + 'px', top: (last.y1 * k + 8) + 'px'}); f.keepIn();
+      if (real && !first) f.follow = false;
+    }
   };
   // (its right edge on the page as it grows -- the LaTeX box widens with the formula --: else the
   // pages scroll sideways and its end is cut off)
@@ -3077,9 +3102,28 @@ function formulaEdit(f, c) {
     const n = f.len; f.len = v.length;
     edit(f.s, f.s + n, v);
   };
-  ta.addEventListener('input', () => { if (PV.fb !== f) return; f.put(ta.value); fit(); f.replace(); });
+  // (a formula a $ began: $ again ends it, as in LaTeX -- the caret after it; $$ at once: a display.
+  // Not \$ -- a dollar sign in it --, nor over a selection)
+  const endsDollar = (i) => f.fresh && f.fresh.dollar && ta.selectionStart === ta.selectionEnd && !escaped(ta.value, i);
+  const dollar = () => {
+    if (ta.value.trim()) { closeFormula('after'); return; }
+    const u = f.fresh;
+    if (docText().slice(f.a, f.s) === '\\(' && docText().slice(f.s + f.len, f.s + f.len + 2) === '\\)') {
+      edit(f.a, f.s, '\\['); edit(f.s + f.len, f.s + f.len + 2, '\\]');
+      u.ins = '\\[' + u.ins.slice(2, -2) + '\\]'; u.empty = '\\$\\$'; u.back = u.a + 4; u.dollar = false;
+      const h = f.box.querySelector('.fhint'); if (h) h.textContent = 'a displayed formula · Enter: done · Esc with nothing typed: $$';
+    }
+  };
+  ta.addEventListener('input', () => {
+    if (PV.fb !== f) return;
+    // (a phone's keyboard: no keydown for the $ -- it is in the text, taken out again)
+    const i = ta.selectionStart - 1;
+    if (ta.value[i] === '$' && endsDollar(i)) { ta.value = ta.value.slice(0, i) + ta.value.slice(i + 1); ta.setSelectionRange(i, i); if (ta.value.length !== f.len) f.put(ta.value); dollar(); return; }
+    f.put(ta.value); fit(); f.replace();
+  });
   ta.addEventListener('keydown', (e) => {
     e.stopPropagation();
+    if (e.key === '$' && !e.isComposing && endsDollar(ta.selectionStart)) { e.preventDefault(); dollar(); return; }
     if (e.key === 'Escape') { e.preventDefault(); closeFormula('page'); }
     else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); closeFormula('after'); }
   });
@@ -3088,6 +3132,7 @@ function formulaEdit(f, c) {
   ta.focus({preventScroll: true});
   c = Math.max(0, Math.min(ta.value.length, c));
   ta.setSelectionRange(c, c);
+  if (PV.caretEl) PV.caretEl.style.display = 'none';   // (the caret is the box's now -- not one on the page too)
 }
 
 // a double-click on a formula: straight into its box, the caret where it was clicked
@@ -3099,11 +3144,25 @@ function openFormula(p, sp) {
   formulaEdit(f, sp.st.o - sp.s);
 }
 
-// the box away (the caret where it is)
+// the box away (the caret where it is -- shown on the page again: paintCaret hid it for the box's)
+// (a new formula left empty, the box gone: none -- freshDrop)
 function formulaHide() {
   const f = PV.fb; if (!f) return;
   PV.fb = null; clearTimeout(f.again);
   f.box.remove(); f.hl.remove(); for (const m of f.more || []) m.remove();
+  if (PV.caretEl && PV.cd) PV.caretEl.style.display = 'block';
+  if (f.fresh && f.editing && !f.closing) freshDrop(f);
+}
+// a new formula (f.fresh) left empty: taken out, what was there before it back (a $ typed: that $,
+// as text) -> the caret's offset then, or null (it has something in it, or the text around it changed)
+function freshDrop(f) {
+  const u = f.fresh, t = docText(), k = f.s - u.a, end = u.a + u.ins.length + f.len - u.len;
+  if (t.slice(f.s, f.s + f.len).trim() || t.slice(u.a, f.s) !== u.ins.slice(0, k) || t.slice(f.s + f.len, end) !== u.ins.slice(k + u.len)) return null;
+  f.fresh = null;
+  if (PV.caret && PV.caret.file === S.file) edit(u.a, end, u.empty);
+  else return null;
+  if (PV.caret.offset >= u.a && PV.caret.offset <= end) { PV.anchor = null; setCaret(u.back, f.p, true); }
+  return u.back;
 }
 
 // out of the box: 'after' the formula (done), or back on the 'page' where the caret was in the box
@@ -3111,9 +3170,12 @@ function formulaHide() {
 function closeFormula(to) {
   const f = PV.fb; if (!f) return;
   const c = f.ta ? f.ta.selectionStart : f.c;
+  f.closing = true;
   formulaHide();
   focusKb();
   if (f.field) { PV.anchor = null; setCaret(f.s + f.len + f.tail, f.p); return; }   // (a reference's box: after it)
+  // (a new formula left empty: none -- what was there before it back; a $ typed: that $, as text)
+  if (f.fresh) { const back = freshDrop(f); if (back !== null) { PV.anchor = null; setCaret(back, f.p, true); return; } }
   if (to === 'page') { PV.fOff = f.a; setCaret(f.s + c, f.p); }
   else setCaret(f.s + f.len + f.tail, f.p, true);
 }
@@ -3577,6 +3639,11 @@ function cmdBox(stage, cmd) {
   cmdFill(cb);
   return true;
 }
+// the environments the box may make where it is (none in a formula, the preamble)
+function cmdEnvs(cb) {
+  if (!cb.envs) { const text = docText(); cb.envs = PV.caret && envOk(text, PV.caret.offset) ? docEnvs(text, docPackages(text, auxNow())) : []; }
+  return cb.envs;
+}
 function cmdClose(refocus) {
   const cb = PV.cb; if (!cb) return;
   PV.cb = null; cb.box.remove();
@@ -3599,16 +3666,33 @@ function cmdFill(cb) {
   if (cb.stage === 'name') {
     if (!v.startsWith('\\')) { cmdClose(true); return; }   // (its \ rubbed out: nothing)
     const m = /^\\([A-Za-z@]*)([\s\S]*)$/.exec(v), q = m[1];
+    const envs = cmdEnvs(cb);
     if (m[2]) {
       if (!q) { cmdClose(true); cmdPut(() => ({ins: '\\' + m[2]})); return; }   // (\% \& \{ \\ ...: as typed)
+      if (q === 'begin' && m[2][0] === '{' && envs.length) { cb.stage = 'env'; cb.i = 0; cmdFill(cb); return; }   // (\begin{: an environment's name next)
+      if (m[2][0] === '*' && envs.some((e) => e.name === q + '*')) { cmdTake(cb, true, m[2].slice(1), q + '*'); return; }   // (\equation*)
       cmdTake(cb, true, m[2]); return;
     }
     const all = [...CMDS.keys()].filter((n) => cmdOk(n, pk) || n === q);
     const starts = all.filter((n) => n.startsWith(q)), lower = all.filter((n) => !n.startsWith(q) && n.toLowerCase().startsWith(q.toLowerCase()));
-    items = (q ? [...starts.filter((n) => n === q), ...starts.filter((n) => n !== q), ...lower] : all.filter((n) => /^(?:autoref|eqref|ref|cite|sim|approx|alpha|beta|pm|times|ldots|leq|geq|infty|to)$/.test(n)))
-      .slice(0, 8).map((n) => ({name: n, show: CMDS.get(n)[0].replace(/·/g, ' '), kind: CMDS.get(n)[1]}));
+    const cmds = (q ? [...starts.filter((n) => n === q), ...starts.filter((n) => n !== q), ...lower] : all.filter((n) => /^(?:autoref|eqref|ref|cite|sim|approx|alpha|beta|pm|times|leq|infty)$/.test(n)))
+      .map((n) => ({name: n, show: CMDS.get(n)[0].replace(/·/g, ' '), kind: CMDS.get(n)[1]}));
+    // (environments: by their name -- \equ, \itemize --, all of them for \begin; a new \item first in a list)
+    const ev = envs.filter((e) => (q.length >= 3 && 'begin'.startsWith(q)) || (q ? e.name.startsWith(q) && !e.name.endsWith('*') : /^(?:equation|itemize)$/.test(e.name)))
+      .map((e) => ({name: e.name, show: e.show, kind: 'e', ek: e.ek}));
+    const it = q.length >= 3 && 'item'.startsWith(q) && !CMDS.has(q) && listAt(docText(), PV.caret.offset) ? [{name: 'item', show: 'new item', kind: 'x'}] : [];
+    items = [...it, ...ev.filter((e) => e.name === q), ...cmds.slice(0, 8), ...ev.filter((e) => e.name !== q)].slice(0, q ? 10 : 14);
     if (!q) cb.i = -1; else if (cb.i < 0) cb.i = 0;   // (nothing typed yet: none marked -- Enter takes none)
     cb.hint.textContent = !q ? 'a command\'s name · ↓ to choose · Esc: none' : items.length ? 'Enter: this one · Esc: none' : 'Enter: \\' + q + ' as it is · Esc: none';
+  } else if (cb.stage === 'env') {
+    const m = /^\\begin\{([^{}\s]*)([\s\S]*)$/.exec(v);
+    if (!m) { if (/^\\[A-Za-z@]*$/.test(v)) { cb.stage = 'name'; cmdFill(cb); } else cmdClose(true); return; }   // (its { rubbed out: a command's name again)
+    if (m[2]) { cmdTake(cb, true, m[2][0] === '}' ? m[2].slice(1) : m[2]); return; }   // (its } typed -- a space --: the name as typed)
+    const q = m[1].toLowerCase(), envs = cmdEnvs(cb);
+    items = [...envs.filter((e) => e.name.toLowerCase().startsWith(q)), ...envs.filter((e) => !e.name.toLowerCase().startsWith(q) && e.name.toLowerCase().includes(q))]
+      .slice(0, 12).map((e) => ({name: e.name, show: e.show, kind: 'e', ek: e.ek}));
+    if (cb.i < 0) cb.i = 0;
+    cb.hint.textContent = items.length ? 'Enter: this one, with its \\end · Esc: none' : q ? `Enter: \\begin{${m[1]}} … \\end{${m[1]}} · Esc: none` : 'an environment\'s name · Esc: none';
   } else {
     const m = /^\\([A-Za-z]+)\{([^{}]*)(\}[\s\S]*)?$/.exec(v);
     if (!m) { cmdClose(true); return; }
@@ -3622,8 +3706,8 @@ function cmdFill(cb) {
     cb.hint.textContent = all.length ? 'Enter: this one · Esc: none' : cite ? 'no references found yet (a bibliography, once TeX ran)' : 'no labels in the document yet (\\label{..})';
   }
   cb.items = items; cb.i = Math.min(cb.i, items.length - 1);
-  cb.list.innerHTML = items.map((it, i) => `<div class="ci${i === cb.i ? ' on' : ''}" data-i="${i}">` + (cb.stage === 'name'
-    ? `<span class="cg">${esc(it.show)}</span><span class="cn">\\${esc(it.name)}</span>`
+  cb.list.innerHTML = items.map((it, i) => `<div class="ci${i === cb.i ? ' on' : ''}" data-i="${i}">` + (cb.stage !== 'label'
+    ? `<span class="cg">${esc(it.show)}</span><span class="cn">${it.kind === 'e' ? `\\begin{${esc(it.name)}}` : '\\' + esc(it.name)}</span>`
     : `<span class="cg">${esc(it.n || '')}</span><span class="cn">${esc(it.key)}</span><span class="cw">${esc([it.kind, it.what].filter(Boolean).join(' · '))}</span>`) + '</div>').join('');
   // (on the page: its right edge in, as it widens)
   const w = cb.box.offsetWidth, l = parseFloat(cb.box.style.left) || 0;
@@ -3639,12 +3723,35 @@ function cmdKey(cb, e) {
   else if (e.key === 'Backspace' && cb.input.selectionStart === cb.input.value.length && cb.input.value === (cb.stage === 'name' ? '\\' : `\\${cb.cmd}{`)) { e.preventDefault(); cmdClose(true); }
 }
 // the one marked (exact: the name or key as typed) into the text; `then`: what was typed after it
-function cmdTake(cb, exact, then) {
+function cmdTake(cb, exact, then, envName) {
   if (PV.cb !== cb) return;
+  if (cb.stage === 'env') {   // (an environment: its \begin and \end, whole -- one not known: as typed)
+    const q = (/^\\begin\{([^{}\s]*)/.exec(cb.input.value) || ['', ''])[1], it = exact || cb.i < 0 ? null : cb.items[cb.i];
+    const name = it ? it.name : q, e = cmdEnvs(cb).find((x) => x.name === name), kind = e ? e.ek : envKind(name);
+    cmdClose(true);
+    if (!name) { cmdType(then || ''); return; }
+    // (its arguments, pasted whole after it -- \begin{tabular}{cc} --: on its \begin's line; what is
+    // left typed in it, as typed)
+    let rest = then || '', args = '';
+    for (let m; (m = /^(?:\[[^\]\n]*\]|\{[^{}\n]*\})/.exec(rest));) { args += m[0]; rest = rest.slice(m[0].length); }
+    envStart(name, kind, args);
+    if (kind !== 'f' && rest.trim() && !PV.fb) cmdType(rest.replace(/^\s+/, ''));
+    return;
+  }
   if (cb.stage === 'name') {
     const q = (/^\\([A-Za-z@]*)/.exec(cb.input.value) || ['', ''])[1], it = exact || cb.i < 0 ? null : cb.items[cb.i];
-    const name = it ? it.name : q;
+    const name = envName || (it ? it.name : q);
     if (!name) { cmdClose(true); return; }
+    // (an environment chosen -- or its name typed, \itemize --: made whole; what was typed after a
+    // display's name not kept -- its box has the keys)
+    if (it && it.kind === 'x') { cmdClose(true); pageEnterKey(false); return; }   // (\item in a list: a new item, as Enter makes it)
+    const env = (!it || it.kind === 'e') && !CMDS.has(name) ? cmdEnvs(cb).find((x) => x.name === name) : null;
+    if (env) {
+      cmdClose(true);
+      envStart(env.name, env.ek);
+      if (env.ek !== 'f' && then && then.trim()) cmdType(then.replace(/^\s+/, ''));
+      return;
+    }
     const c = CMDS.get(name);
     if (c && (c[1] === 'r' || c[1] === 'c')) {   // (a reference: its label next, in the box -- what was typed after \ref{ kept)
       cb.stage = 'label'; cb.cmd = name; cb.i = 0;
@@ -3691,6 +3798,186 @@ function cmdPut(f) {
   const d = sepName(text, {a, b, ins: r.ins, caret: r.caret === undefined ? a + r.ins.length : r.caret});
   edit(d.a, d.b, d.ins);
   if (d.caret !== d.a + d.ins.length || d.a !== o) { PV.anchor = null; setCaret(d.caret, PV.caret.p, true); }
+}
+
+// ---------- a display, a list, a block: its \begin and \end made together ----------
+// (nothing half typed in the source: the box -- \equation, \itemize, \begin{..} --, the menu, $ or
+// "- " typed write the whole thing; a formula's box opens in a new formula, a list's caret is in its
+// first item)
+// name, what the box shows, kind ('f' a displayed formula, 'l' a list, 'b' a block of text), the
+// package it needs
+const ENVS = [['equation', 'numbered equation', 'f'], ['equation*', 'equation, no number', 'f', 'amsmath'],
+  ['align', 'aligned equations', 'f', 'amsmath'], ['align*', 'aligned, no numbers', 'f', 'amsmath'],
+  ['gather', 'centred equations', 'f', 'amsmath'], ['itemize', '• bulleted list', 'l'],
+  ['enumerate', '1. numbered list', 'l'], ['description', 'description list', 'l'],
+  ['quote', 'quotation', 'b'], ['center', 'centred lines', 'b']];
+const envKind = (name) => (MATH_ENVS.test(name) && !/^math$/.test(name) ? 'f' : LIST_ENV.test(name) ? 'l' : 'b');
+// the environments the box offers: [{name, show, ek}] -- the document's own theorems and
+// \newenvironment's too
+function docEnvs(text, pk) {
+  const out = ENVS.filter((e) => !e[3] || pk.has(e[3])).map(([name, show, ek]) => ({name, show, ek}));
+  const seen = new Set(out.map((e) => e.name)), bd = text.indexOf('\\begin{document}'), pre = bd > 0 ? text.slice(0, bd) : '';
+  for (const m of pre.matchAll(/^[^%\n]*\\(newtheorem\*?|newenvironment|NewDocumentEnvironment)\{([A-Za-z*]+)\}(\[[^\]\n]*\])?(?:\{([^{}\n]*)\})?/gm)) {
+    if (seen.has(m[2])) continue;
+    // (one that takes arguments: not offered -- its \begin would want them)
+    if ((m[1] === 'newenvironment' && /^\[\s*[1-9]/.test(m[3] || '')) || m[1] === 'NewDocumentEnvironment') continue;
+    seen.add(m[2]);
+    out.push({name: m[2], show: m[1].startsWith('newtheorem') && m[4] ? m[4] : m[2], ek: envKind(m[2])});
+  }
+  if (pk.has('amsthm') && !seen.has('proof')) out.push({name: 'proof', show: 'proof', ek: 'b'});
+  return out;
+}
+// may an environment be made at offset o (the document's text, not a formula, a comment, verbatim)?
+function envHere(text, o) {
+  const bd = text.indexOf('\\begin{document}');
+  return bd >= 0 && o > bd + 16 && !inMath(text, o) && cmdHere(text, o);
+}
+// may a display, a list, a block be made there: as envHere, and not in a command's argument (a
+// heading's title, a caption, \textbf{..}), a table's cell, a float
+function envOk(text, o) {
+  const env = envAt(text, o);
+  return envHere(text, o) && !TABLE_ENV.test(env) && !/^(?:figure|table|wrapfigure|tikzpicture|picture)\*?$/.test(env) && !groupsAround(text, o).length;
+}
+// the edit that makes environment name at o (over o..o2, its body then): on lines of its own -- the
+// text before the caret on its line stays before it (a sentence going on into a display), what is
+// after it goes on a line after \end --: {a, b, ins, caret, fa (its \begin), s (its body), tail}
+function envEdit(text, o, name, kind, o2 = o, body = '', args = '') {
+  let a = o, b = o2;
+  while (a > 0 && (text[a - 1] === ' ' || text[a - 1] === '\t')) a--;
+  while (b < text.length && (text[b] === ' ' || text[b] === '\t')) b++;
+  const ls = text.lastIndexOf('\n', a - 1) + 1, ind = /^[ \t]*/.exec(text.slice(ls))[0];
+  const pre = a > ls ? '\n' + ind : ind, post = b < text.length && text[b] !== '\n' ? '\n' + ind : '';
+  const head = `\\begin{${name}}${args}\n` + ind + '  ' + (kind === 'l' ? '\\item ' : ''), tail = '\n' + ind + `\\end{${name}}`;
+  const ins = pre + head + body + tail + post, s = a + pre.length + head.length;
+  return {a, b, ins, caret: s + body.length, fa: a + pre.length, s, tail: tail.length};
+}
+// environment name made at the caret (the selection its body); a formula's: its box open in it
+function envStart(name, kind, args = '') {
+  if (!PV.caret || PV.caret.file !== S.file) return;
+  const text = docText(), r = selRange(), o = r ? r[0] : PV.caret.offset, o2 = r ? r[1] : o;
+  if (!envOk(text, o) || (r && kind !== 'l' && !selOk(text, o, o2))) return;
+  const body = r && kind !== 'l' ? text.slice(o, o2).trim() : '', cd = PV.cd ? Object.assign({}, PV.cd) : null;
+  const d = envEdit(text, o, name, kind, r && kind !== 'l' ? o2 : o, body, args);
+  edit(d.a, d.b, d.ins);
+  PV.anchor = null; setCaret(d.caret, PV.caret.p, true);
+  if (kind === 'f' && cd) newFormulaBox(cd, {a: d.fa, s: d.s, e: d.s + body.length, b: d.s + body.length + d.tail},
+                                        {a: d.a, ins: d.ins, len: body.length, empty: text.slice(d.a, d.b), back: o});
+}
+// a new formula's box, open in it at once (cd: where the caret was -- the page has no formula there
+// yet --; fresh: {a, ins, len} what was put in, and what goes back if it is left empty: {empty, back})
+function newFormulaBox(cd, sp, fresh) {
+  const f0 = PV.fb;
+  if (f0 && f0.editing) closeFormula('after'); else if (f0) formulaHide();
+  const f = PV.fb = formulaBox(cd.p, sp, {x: cd.x, y0: cd.y0, y1: cd.y1, v: cd.v}); if (!f) return;
+  f.follow = true; f.h0 = PV.hashes[cd.p]; f.fresh = fresh;
+  formulaEdit(f, sp.e - sp.s);
+  if (fresh.dollar) { const h = f.box.querySelector('.fhint'); if (h) h.textContent = 'Enter or $: done · $$: a display · Esc with nothing typed: a $ sign'; }
+}
+// a new inline formula at the caret, its box open (dollar: a $ typed -- left empty, it is that $)
+function newInline(dollar) {
+  const o = PV.caret.offset, cd = Object.assign({}, PV.cd), ins = '\\(\\)';
+  edit(o, o, ins);
+  PV.anchor = null; setCaret(o + 2, cd.p, true);
+  newFormulaBox(cd, {a: o, s: o + 2, e: o + 2, b: o + 4}, {a: o, ins, len: 0, empty: dollar ? '\\$' : '', back: o + (dollar ? 2 : 0), dollar});
+}
+// a $ typed on the page: a new formula (a selection: into one), where the text is LaTeX's
+function typedDollar() {
+  const text = docText(), r = selRange(), o = r ? r[0] : PV.caret.offset;
+  if (!PV.cd || !envHere(text, o) || escaped(text, o) || /^comment$/.test(envAt(text, o))) return false;
+  // (not in an argument that is no text: a label, a reference's key, a file's name, \begin's)
+  if (groupsAround(text, o).some((g) => g.c && NONTEXT_ARG.test(g.c.name))) return false;
+  if (r) { if (!selOk(text, r[0], r[1])) return false; wrapSel('\\(', '\\)'); return true; }
+  newInline(true);
+  return true;
+}
+const NONTEXT_ARG = /^(?:begin|end|label|[a-zA-Z]*ref|cite[a-zA-Z]*|[a-z]*cite|includegraphics|input|include|usepackage|documentclass|url|path|bibliography|bibliographystyle|newenvironment|lstinline|mintinline|verb|hypersetup|setlength|addtolength|color|definecolor)$/;
+// may a selection go into a formula, an environment's body: whole LaTeX (braces, $ balanced, no
+// \begin or \end), one paragraph, not ending in a formula, in one environment
+function selOk(text, a, b) {
+  return wholeSpan(text, a, b) && !/\n[ \t]*\n/.test(text.slice(a, b)) && !inMath(text, a) && !inMath(text, b) && envAt(text, a) === envAt(text, b);
+}
+
+// a list made of the paragraphs at the caret (a..b: the selection's) -- as a word processor's list
+// button --: {s, e} their lines; {empty: true} on an empty line (a new list there); null where no
+// list can be (a formula, a heading's line, a table, a list's item, the preamble)
+const LIST_OK_ENV = /^(?:document|quote|quotation|center|flushleft|flushright|abstract|minipage|frame|column|block|alertblock|exampleblock)$/;
+const STOP_LINE = /^[ \t]*(?:%|\\(?:begin|end|item|part|chapter|(?:sub)*section|(?:sub)?paragraph|frametitle|framesubtitle|label|maketitle|tableofcontents|caption|includegraphics|centering|par|bibliography|printbibliography|newpage|clearpage)(?![A-Za-z@])|\\\[|\\\]|\$\$)/;
+function listTarget(text, a, b) {
+  const bd = text.indexOf('\\begin{document}'), env = envAt(text, a);
+  if (bd < 0 || a <= bd + 16 || inMath(text, a) || inMath(text, b) || inComment(text, a) || !LIST_OK_ENV.test(env) || envAt(text, b) !== env) return null;
+  if (groupsAround(text, a).length || groupsAround(text, b).length) return null;   // (in a footnote, a heading's title: no list)
+  if (b > a && text[b - 1] === '\n') b--;   // (a selection to a line's start: not that line's paragraph too)
+  const lineAt = (o) => { const s = text.lastIndexOf('\n', o - 1) + 1; let e = text.indexOf('\n', o); if (e < 0) e = text.length; return [s, e]; };
+  const blank = (s, e) => !text.slice(s, e).trim(), stop = (s, e) => STOP_LINE.test(text.slice(s, e));
+  let [s, e] = lineAt(a);
+  const [s2, e2] = lineAt(b);
+  if (a === b && blank(s, e)) return {empty: true};
+  for (let i = s; i <= s2;) { const [ls, le] = lineAt(i); if (stop(ls, le)) return null; i = le + 1; }
+  e = e2;
+  while (s > 0) { const [ps, pe] = lineAt(s - 1); if (blank(ps, pe) || stop(ps, pe)) break; s = ps; }
+  while (e < text.length) { const [ns, ne] = lineAt(e + 1); if (blank(ns, ne) || stop(ns, ne)) break; e = ne; }
+  // (its braces balanced: a group opened in it closes in it)
+  let d = 0;
+  for (let i = s; i < e; i++) { const c = text[i]; if ((c === '{' || c === '}') && !escaped(text, i)) { d += c === '{' ? 1 : -1; if (d < 0) return null; } }
+  return d ? null : {s, e};
+}
+// the edit making list name of t's paragraphs (listTarget), an item each (cut: characters dropped
+// from the first -- "- " typed --): {a, b, ins, caret} (the caret where it was in the text, or in
+// the first item)
+function listEdit(text, t, name, o, cut = 0) {
+  const ind = /^[ \t]*/.exec(text.slice(t.s))[0], paras = [];
+  let cur = null;
+  for (let i = t.s; i <= t.e;) {
+    let le = text.indexOf('\n', i); if (le < 0 || le > t.e) le = t.e;
+    const L = text.slice(i, le);
+    if (L.trim()) { const fs = i + /^[ \t]*/.exec(L)[0].length, fe = i + L.trimEnd().length; if (cur) cur.e = fe; else paras.push(cur = {s: fs, e: fe}); }
+    else cur = null;
+    i = le + 1;
+  }
+  if (!paras.length) return null;
+  paras[0].s = Math.min(paras[0].e, paras[0].s + cut);
+  while (paras[0].s < paras[0].e && /[ \t]/.test(text[paras[0].s])) paras[0].s++;
+  let ins = ind + `\\begin{${name}}`, caret = null;
+  for (const p of paras) {
+    ins += '\n' + ind + '  \\item ';
+    if (caret === null && o >= p.s && o <= p.e) caret = t.s + ins.length + (o - p.s);
+    ins += text.slice(p.s, p.e);
+  }
+  ins += '\n' + ind + `\\end{${name}}`;
+  if (caret === null) caret = t.s + ind.length + `\\begin{${name}}`.length + 1 + ind.length + 8;   // (the first item's text)
+  return {a: t.s, b: t.e, ins, caret};
+}
+// the menu's list: the paragraphs at the caret (the selection's) its items -- an empty one on an empty line
+function listMake(name) {
+  if (!PV.caret || PV.caret.file !== S.file) return;
+  const text = docText(), r = selRange(), a = r ? r[0] : PV.caret.offset, t = listTarget(text, a, r ? r[1] : a);
+  if (!t) return;
+  if (t.empty) { envStart(name, 'l'); return; }
+  const d = listEdit(text, t, name, PV.caret.offset);
+  if (!d) return;
+  edit(d.a, d.b, d.ins);
+  PV.anchor = null; setCaret(d.caret, PV.caret.p, true);
+}
+// "- ", "* ", "1. " typed at a paragraph's start: that paragraph a list's item (Backspace at once: the
+// "- " again, as typed -- PV.autoFmt)
+function autoList() {
+  const text = docText(), o = PV.caret.offset, ls = text.lastIndexOf('\n', o - 1) + 1, m = /^[ \t]*([-*]|1[.)])$/.exec(text.slice(ls, o));
+  if (!m) return false;
+  const t = listTarget(text, o, o);
+  if (!t || t.empty || t.s !== ls) return false;   // (only at the paragraph's first line)
+  const d = listEdit(text, t, m[1] === '-' || m[1] === '*' ? 'itemize' : 'enumerate', o, m[1].length);
+  if (!d) return false;
+  edit(d.a, d.b, d.ins);
+  PV.anchor = null; setCaret(d.caret, PV.caret.p, true);
+  PV.autoFmt = {a: d.a, ins: d.ins, caret: d.caret, orig: text.slice(d.a, o) + ' ' + text.slice(o, d.b), back: o + 1};
+  return true;
+}
+function autoUndo() {
+  const u = PV.autoFmt; PV.autoFmt = null;
+  if (!u || !PV.caret || PV.caret.offset !== u.caret || docText().slice(u.a, u.a + u.ins.length) !== u.ins) return false;
+  edit(u.a, u.a + u.ins.length, u.orig);
+  PV.anchor = null; setCaret(u.back, PV.caret.p, true);
+  return true;
 }
 
 // ---------- keyboard and clipboard ----------
@@ -5018,7 +5305,7 @@ async function keyDown(e) {
       return;
     }
     // (what the page shows, never half of a command: pageDelete)
-    case 'Backspace': e.preventDefault(); if (selRange()) deleteSel(); else pageDeleteKey(-1); return;
+    case 'Backspace': e.preventDefault(); if (selRange()) deleteSel(); else if (!autoUndo()) pageDeleteKey(-1); return;
     case 'Delete': e.preventDefault(); if (selRange()) deleteSel(); else pageDeleteKey(1); return;
     case 'Enter':
       e.preventDefault();
@@ -5046,6 +5333,7 @@ async function keyDown(e) {
 // compositionend), or when the caret moves (endComp).
 const commonLen = (a, b) => { let k = 0; while (k < a.length && k < b.length && a[k] === b[k]) k++; return k; };
 function compShow(t) {
+  PV.autoFmt = null;
   if (!PV.caret || PV.caret.file !== S.file) return;
   const c = PV.comp, o = PV.caret.offset;
   if (c && t.startsWith(c.pre) && S.view.state.sliceDoc(c.at, c.at + c.t.length) === c.t && o === c.at + c.t.length) {
@@ -5090,8 +5378,11 @@ function onInput(e) {
   // it puts the committed text in: one diff, at the second)
   if (PV.comp) { if (e.inputType !== 'deleteCompositionText') compDone(kb); return; }
   const t = kb.value; kb.value = '';
+  PV.autoFmt = null;
   if (!t || !PV.caret) return;
   if (t === '\\' && PV.cd && !selRange() && cmdHere(docText(), PV.caret.offset) && cmdBox('name')) return;   // (a LaTeX command: its name in a box -- cmdBox)
+  if (t === '$' && typedDollar()) return;   // (a formula: its box open in a new one -- typedDollar)
+  if (t === ' ' && !selRange() && autoList()) return;   // ("- " at a paragraph's start: a list -- autoList)
   // LaTeX collapses spaces: a space next to a space would change nothing on the page. As in a word
   // processor it is shown: typed as ~ (a space TeX keeps; one character, one Backspace)
   if (t === ' ' && !selRange() && extraSpace(docText(), PV.caret.offset)) { replaceSel('~'); return; }
@@ -5138,8 +5429,10 @@ function newFormula() {
   if (inMath(text, a) || (r && inMath(text, r[1]))) return;
   if (/(^|[^\\])%/.test(text.slice(text.lastIndexOf('\n', a - 1) + 1, a))) return;   // (in a comment)
   if (r) { wrapSel('\\(', '\\)'); return; }
-  edit(a, a, '\\(x\\)');
-  moveTo(a + 2); moveTo(a + 3, true);
+  if (!PV.cd || !envHere(text, a)) { edit(a, a, '\\(x\\)'); moveTo(a + 2); moveTo(a + 3, true); return; }
+  // (its box open in it; on a line of its own -- an empty paragraph --: a displayed equation, as Word makes one there)
+  if (blankLine(text, a) && envOk(text, a)) envStart('equation', 'f');
+  else newInline(false);
 }
 
 function wrapSel(pre, post) {
