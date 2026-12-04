@@ -50,14 +50,46 @@ const References = (() => {
   function literal(s) {
     return s.trim().replace(/[\\~^%&#_${}]/g,c=>({'\\':'\\textbackslash{}','~':'\\textasciitilde{}','^':'\\textasciicircum{}'})[c] || '\\'+c);
   }
+  function folded(s) {
+    return String(s || '').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase();
+  }
+  function authorYear(fields) {
+    const first = (fields.author || fields.editor || '').split(/\s+and\s+/i)[0].trim();
+    const parts = first.split(/\s+/);
+    let start = parts.length - 1;
+    while (start > 0 && /^\p{Ll}/u.test(parts[start-1])) start--;
+    const family = first.includes(',') ? first.split(',')[0] : parts.slice(start).join(' ');
+    const slug = s => folded(s).replace(/[^a-z0-9]/g,'');
+    const stem = slug(family) || slug((fields.title || '').split(/\s+/)[0]) || 'ref';
+    return stem + (String(fields.year || fields.date || '').match(/\d{4}/)?.[0] || 'nd');
+  }
+  function matches(entry, query) {
+    const text = folded([entry.key,entry.alias,entry.what].filter(Boolean).join(' '));
+    return folded(query).trim().split(/\s+/).every(word => text.includes(word));
+  }
+  function withKey(text,key) {
+    return text.replace(/^(@\w+\s*[{(]\s*)[^,\s]+/i, (_,head) => head+key);
+  }
+  function uniqueKey(ref, keys) {
+    const used = new Set(keys.map(k => k.toLowerCase()));
+    const base = ref.key;
+    if (!used.has(base.toLowerCase())) return;
+    if (!ref.auto) throw Error('The key '+base+' is already used. Choose a different citation key.');
+    for (let i=1; ; i++) {
+      let n=i, suffix='';
+      while (n) {n--; suffix=String.fromCharCode(97+n%26)+suffix; n=Math.floor(n/26);}
+      if (!used.has((base+suffix).toLowerCase())) {
+        ref.key=base+suffix; ref.text=withKey(ref.text,ref.key); return;
+      }
+    }
+  }
   function manual(f) {
     const title=f.title.value.trim(), author=f.author.value.trim(), year=f.year.value.trim(), source=f.source.value.trim();
     if (!title) throw Error('Enter a title.');
-    const stem=(author.split(/\s+and\s+/i)[0].split(',')[0].trim().split(/\s+/).pop() || title.split(/\s+/)[0]).normalize('NFKD').replace(/[^a-z0-9]/gi,'').toLowerCase();
-    const key=f.key.value.trim() || (stem || 'ref')+year.replace(/\D/g,'');
+    const key=f.key.value.trim() || authorYear({author,title,year});
     if (!validKey.test(key)) throw Error('Use a citation key such as smith2024.');
     const fields=[['title',title],['author',author],['year',year],['howpublished',source]];
-    return {key,text:`@misc{${key},\n`+fields.filter(([,v])=>v).map(([k,v])=>`  ${k} = {${literal(v)}}`).join(',\n')+'\n}',
+    return {key,auto:!f.key.value.trim(),text:`@misc{${key},\n`+fields.filter(([,v])=>v).map(([k,v])=>`  ${k} = {${literal(v)}}`).join(',\n')+'\n}',
       formatted:[author,title,source,year].filter(Boolean).map(literal).join('. ')+'.'};
   }
   function visible(text) {
@@ -90,12 +122,12 @@ const References = (() => {
     for (const [i, header] of headers.entries()) {
       const key = header[1], record = text.slice(header.index, headers[i + 1]?.index ?? text.length).trim();
       const sameDoi = ref.doi && bibFields(record).doi?.trim().toLowerCase() === ref.doi;
-      if ((sameDoi || record === ref.text) && validKey.test(key)) {
+      if ((sameDoi || record === ref.text || (ref.auto && withKey(record,ref.key) === ref.text)) && validKey.test(key)) {
         ref.key = key; // Reuse the key already used by this project.
         return text;
       }
-      if (key.toLowerCase() === ref.key.toLowerCase()) throw Error(`The key ${ref.key} is already used. Choose a different citation key.`);
     }
+    uniqueKey(ref, headers.map(h=>h[1]));
     return text+(text && !text.endsWith('\n')?'\n':'')+(text.trim()?'\n':'')+ref.text+'\n';
   }
   // Bibliographies linked by the active document, including papers that have not been cited yet.
@@ -113,7 +145,7 @@ const References = (() => {
       for (const [i,m] of headers.entries()) {
         if (!validKey.test(m[2]) || /^(comment|string|preamble)$/i.test(m[1])) continue;
         const fields=bibFields(content.slice(m.index,headers[i+1]?.index ?? content.length));
-        entries.push({key:m[2],what:[fields.title,fields.author,fields.year].filter(Boolean).join(' · ').replace(/[{}]/g,'')});
+        entries.push({key:m[2],alias:authorYear(fields),what:[fields.title,fields.author,fields.year].filter(Boolean).join(' · ').replace(/[{}]/g,'')});
       }
     }));
     return entries;
@@ -173,7 +205,7 @@ const References = (() => {
     const doi=(w.doi||'').replace(/^https?:\/\/doi\.org\//i,''), journal=w.primary_location?.source?.display_name;
     const fields=[['title',String(w.display_name || p.title).replace(/<\/?(?:i|b|sub|sup)>/gi,'')],['author',authors.map(n=>literal(n)).join(' and ')],['year',w.publication_year],
       ['journal',journal],['doi',doi],['url',w.doi || w.id]];
-    const key=p.id.toLowerCase(), type=w.type==='article' && journal?'article':'misc';
+    const key=authorYear({author:authors[0],year:w.publication_year,title:p.title}), type=w.type==='article' && journal?'article':'misc';
     return '@'+type+'{'+key+',\n'+fields.filter(([,v])=>v).map(([k,v])=>'  '+k+' = {'+(k==='author'?v:literal(String(v)))+'}').join(',\n')+'\n}';
   }
   async function open({citation,paper}={}) {
@@ -190,7 +222,7 @@ const References = (() => {
     d.querySelector('.refplacement').hidden = canCite || bibOnly;
     f.cite.checked=!!canCite; f.cite.parentElement.hidden=!canCite;
     if (citation) {f.cite.checked=true;f.cite.parentElement.hidden=true;d.querySelector('.refplacement').hidden=true;}
-    let request,busy=false;
+    let request,busy=false, suggestedKey=null;
     const suggestions=typeahead(f.query,(papers,statusText)=>{
       request?.abort(); f.search.disabled=false;
       results.replaceChildren(...papers.map(p=>paperButton(p,pickPaper)));
@@ -202,10 +234,14 @@ const References = (() => {
       results.replaceChildren(); message('Getting paper details…');
       try {
         const record=await openAlexRecord(p,signal);
-        if (!signal.aborted) {f.method.value='bibtex';panels();f.record.value=record;f.record.focus();}
+        if (!signal.aborted) {showRecord(record);}
       } catch(e) {if (!signal.aborted) message(e.message);}
     }
     const message=s=>{status.textContent=s;};
+    function showRecord(raw) {
+      const ref=parse(raw); suggestedKey=authorYear(bibFields(ref.text));
+      f.method.value='bibtex'; panels(); f.record.value=withKey(ref.text,suggestedKey); f.record.focus();
+    }
     function panels() {
       suggestions.cancel(); request?.abort(); f.search.disabled=false;
       for (const el of d.querySelectorAll('[data-ref-mode]')) el.hidden=el.dataset.refMode!==f.method.value;
@@ -222,8 +258,8 @@ const References = (() => {
         const response=await fetch(url,{signal,credentials:'omit',referrerPolicy:'no-referrer'});
         if (!response.ok) throw Error(response.status===404?'Crossref has no record for that DOI. Try pasting BibTeX.':'Crossref is unavailable. Try again, paste BibTeX, or enter details.');
         if (doi) {
-          const ref=parse(await response.text());
-          if (!signal.aborted) { f.method.value='bibtex'; panels(); f.record.value=ref.text; f.record.focus(); }
+          const record=await response.text();
+          if (!signal.aborted) showRecord(record);
           return;
         }
         const {items}=(await response.json()).message;
@@ -255,6 +291,7 @@ const References = (() => {
       try {
         current();
         const ref=f.method.value==='manual'?manual(f):parse(f.record.value);
+        if (f.method.value==='bibtex') ref.auto=ref.key===suggestedKey;
         if (bibOnly) {
           const next=append(original,ref);
           if (next!==original) view.dispatch({changes:{from:doc.length,insert:next.slice(original.length)},userEvent:'input'});
@@ -268,7 +305,7 @@ const References = (() => {
           let block='', pos=(bib||endDoc).index;
           if (inline && !bib && !resource) {
             if (!ref.formatted) throw Error('This document uses an inline bibliography. Choose Enter details to add an item.');
-            if (tex.includes('\\bibitem{'+ref.key+'}')) throw Error('That key is already in this bibliography.');
+            uniqueKey(ref, [...tex.matchAll(/\\bibitem(?:\[[^\]]*\])?\s*\{([^}]+)\}/g)].map(m=>m[1]));
             pos=inline.index; block+='\\bibitem{'+ref.key+'} '+ref.formatted+'\n';
           } else {
             const name=resource?resource[1]:bib?bib[1].split(',')[0].trim():'references';
@@ -312,5 +349,5 @@ const References = (() => {
     panels(); d.showModal(); f.query.focus();
     if (paper) pickPaper(paper);
   }
-  return {open,projectEntries,typeahead,paperButton};
+  return {open,projectEntries,typeahead,paperButton,matches};
 })();

@@ -41,6 +41,7 @@ const BYHASH = new Map();      // chunk hash -> stored chunk: equal blocks are s
 let prunes = 0, pruneT = null;   // (pruneT: a prune waiting for the worker to be idle)
 const TREE_CACHE = 'gtx-tex-v1';
 // (.log is write-only and never read back by TeX or the editor: skip copying it on every checkpoint/restore)
+const outputDirs = new Set(['']);
 const GENERATED = /\.(aux|toc|lof|lot|out|nav|snm|bbl|ind|gls|idx|glo|brf)$/;
 const GEN_IN = /\.(aux|toc|lof|lot|out|nav|snm|bbl)$/;   // made by a run (or BibTeX), read by the next
 const post = (m) => self.postMessage(m);
@@ -98,6 +99,9 @@ self.onmessage = async (e) => {
   const m = e.data;
   try {
     if (m.type === 'open') { if (m.defer === 'micro') { DEFER = (f) => Promise.resolve().then(f); fastDefer = true; } WTRACE = !!m.wtrace; VERIFY = !!m.verify; mainName = m.main || ''; curFile = m.cur || null; LOCAL = m.local || null; FRESH = !!m.fresh; opening = true; try { await open(m.repo); } finally { opening = false; } }
+    else if (m.type === 'projectFiles') {
+      for (const [rel, bytes] of m.inputs) files[norm(docDir + '/' + rel)] = bytes;
+    }
     else if (m.type === 'edit') edit(m);
     else if (m.type === 'prepare') prepare(m);
     // (the PDF, made by pdfworker.js on the user's request: the document's files as typeset here)
@@ -107,9 +111,7 @@ self.onmessage = async (e) => {
                                          found: [...found.values()].filter((p) => !p.startsWith(docDir + '/')).map((p) => { try { return [p, M.FS.readFile(p)]; } catch (e) { return null; } }).filter(Boolean)}));
     else if (m.type === 'log') { let text = ''; try { text = M.FS.readFile(docDir + '/' + job + '.log', {encoding: 'utf8'}); } catch (err) { /* none yet */ } post({type: 'log', text}); }   // (TeX's .log of the last run)
     else if (m.type === 'aux') whenIdle(() => {   // (the .aux files of the last run, once it is done: the labels' numbers, the citations' -- the page view's reference box)
-      let text = '';
-      try { for (const f of M.FS.readdir(docDir)) if (f.endsWith('.aux')) text += M.FS.readFile(docDir + '/' + f, {encoding: 'utf8'}) + '\n'; } catch (err) { /* none yet */ }
-      post({type: 'aux', text});
+      post({type:'aux', text:publishedAux});
     });
     else if (m.type === 'cks') wt('cks', {list: snaps.map((S) => S.pages + ':' + readPos(S, mainPath) + (S.spec ? 's' : '') + (valid(S) ? '' : '!')).join(' ')});   // (?wtrace=1: the checkpoints; s speculative, ! not valid)
   } catch (err) {
@@ -403,7 +405,13 @@ async function open(repo) {
   T.tree = Math.round(performance.now() - tq); T.doc = 0; tq = performance.now();
   status('starting TeX…');
   for (const x of doc) x[1] = cfMaskBytes(x[0], x[1]);
-  for (const [p, data] of doc) files[p] = data;
+  for (const [p, data] of doc) {
+    files[p] = data;
+    if (p.startsWith(docDir + '/') && /\.tex$/i.test(p)) {
+      const rel = p.slice(docDir.length + 1);
+      outputDirs.add(rel.slice(0, rel.lastIndexOf('/') + 1));
+    }
+  }
   // the file open in the editor: as it is there (newer than the server's copy when not saved yet)
   if (curFile && curFile.path) {
     const p = norm(docDir + '/' + curFile.path), d = te.encode(curFile.text);
@@ -544,9 +552,31 @@ const cloneStream = (s) => {
   c.shared = Object.assign({}, s.shared);
   return c;
 };
+// An \include in a subdirectory writes its own .aux alongside the chapter.
+function generatedNames() {
+  const names = [];
+  for (const dir of outputDirs) {
+    for (const file of M.FS.readdir(docDir + '/' + dir)) if (GENERATED.test(file)) names.push(dir + file);
+  }
+  return names;
+}
+let publishedAux = '';
+function currentAux() {
+  const chunks = [], seen = new Set();
+  function append(path) {
+    if (seen.has(path) || !path.startsWith(docDir + '/')) return;
+    seen.add(path);
+    let text;
+    try { text = M.FS.readFile(path, {encoding:'utf8'}); } catch { return; }
+    chunks.push(text);
+    for (const m of text.matchAll(/^\\@input\{([^{}]+\.aux)\}/gm)) append(norm(docDir + '/' + m[1]));
+  }
+  append(docDir + '/' + job + '.aux');
+  return chunks.join('\n');
+}
 function generatedFiles() {
   const out = {};
-  for (const f of M.FS.readdir(docDir)) if (GENERATED.test(f)) {
+  for (const f of generatedNames()) {
     try { out[f] = M.FS.readFile(docDir + '/' + f); } catch (e) { /* (a directory?) */ }
   }
   return out;
@@ -677,7 +707,7 @@ function restore(S) {
   RT.mem = performance.now() - t0;
   M.FS.streams.length = 0;
   S.streams.forEach((s, i) => { M.FS.streams[i] = cloneStream(s); });
-  for (const f of M.FS.readdir(docDir)) if (GENERATED.test(f) && !(f in S.outs)) { try { M.FS.unlink(docDir + '/' + f); } catch (e) { /* */ } }
+  for (const f of generatedNames()) if (!(f in S.outs)) { try { M.FS.unlink(docDir + '/' + f); } catch (e) { /* */ } }
   for (const [f, c] of Object.entries(S.outs)) M.FS.writeFile(docDir + '/' + f, c);
   // the generated inputs this state has not read yet: as they are now (a refresh run reads the
   // .aux the last run wrote)
@@ -915,18 +945,23 @@ function startRun(id, from, refresh = 0, hint = null, prepareOnly = false, over 
         dropForNew();
         refresh = {run: id, refresh: R.refresh + 1};
       }
-      if (!pendingEdit && !R.spec) {   // (a speculative run's files are of a virtual text: not adopted)
+      if (!code && !pendingEdit && !R.spec) {   // publish only complete runs of real text
+        const aux = currentAux();
+        if (aux !== publishedAux) {
+          publishedAux = aux;
+          post({type:'labels',run:id,text:aux});
+        }
         const changed = [];
-        for (const f of M.FS.readdir(docDir)) {
+        for (const f of generatedNames()) {
           if (!GEN_IN.test(f) || f.endsWith('.bbl')) continue;   // (BibTeX's, not TeX's)
           const p = docDir + '/' + f;
           let c; try { c = M.FS.readFile(p); } catch (e) { continue; }
           if (!files[p] || !bytesEq(files[p], c)) changed.push([p, c.slice()]);
         }
         if (changed.length && R.refresh < 2) {
-          const fresh = changed.some(([p]) => !files[p] && isJobFile(p));
+          const refreshLabels = changed.some(([p]) => p.endsWith('.aux') || (!files[p] && isJobFile(p)));
           for (const [p, c] of changed) files[p] = c;
-          if (fresh) dropForNew();
+          if (refreshLabels) dropForNew();
           refresh = {run: id, refresh: R.refresh + 1};
         }
       }

@@ -3036,7 +3036,17 @@ async function menuDo(a, e, c, at) {
     catch (err) { if (!document.execCommand(a)) note(`The browser did not let the page use the clipboard: press ${MODK}${a === 'cut' ? 'X' : 'C'}.`, e); }   // (the copy and cut events below)
   } else if (a === 'paste') {
     let t;
-    try { t = await navigator.clipboard.readText(); }
+    try {
+      if (navigator.clipboard.read) {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const type = item.types.find(t => t.startsWith('image/'));
+          if (type) { await FigurePaste.insert(item.getType(type),true).catch(FigurePaste.report); return; }
+        }
+        const item = items.find(i => i.types.includes('text/plain'));
+        t = item ? await (await item.getType('text/plain')).text() : '';
+      } else t = await navigator.clipboard.readText();
+    }
     catch (err) { note(`The browser did not let the page read the clipboard: press ${MODK}V to paste.`, e); return; }
     pasteText(t);
   } else if (a === 'word') dblClick(e);
@@ -3438,7 +3448,7 @@ function formulaView(f, text, c) {
       if (e.button !== 0 || PV.fb !== f) return;
       e.preventDefault(); e.stopPropagation();   // (the view is replaced: not the page's click)
       const at = viewOffset(v, e);
-      formulaEdit(f, at === null ? f.c : at);
+      formulaEdit(f, at === null ? f.c : at, at !== null);
     });
   }
   const src = text.slice(f.s, f.s + f.len);
@@ -3458,100 +3468,211 @@ function viewOffset(v, e) {
   return null;
 }
 
-// Attach the project's references to the source editor for a single citation.
-function citationChoices(f) {
-  const ta=f.ta;
-  const keysOf=source=>/^\\[A-Za-z]*cite[A-Za-z]*\*?\s*(?:\[[^\]]*\]\s*)*\{([^{}]*)\}$/i.exec(source);
-  const initial=keysOf(ta.value);
-  if (!initial) return;
-  const split=s=>s.split(',').map(k=>k.trim()).filter(Boolean);
-  const originalKeys=new Set(split(initial[1]));
-  const entries=new Map();
+// Both the command picker and a reopened citation complete the current comma-separated key.
+function citationArgument(source) {
+  return /^(\\[A-Za-z]*cite[A-Za-z]*\*?\s*(?:\[[^\]\n]*\]\s*)*\{)([^{}]*)(\})?$/i.exec(source);
+}
+
+function citationPicker({box,input,isNew,accept,importPaper,close,reveal}) {
   const panel=document.createElement('div'), filter=document.createElement('input');
-  const local=document.createElement('div'), online=document.createElement('div'), status=document.createElement('small');
-  panel.className='citechoices'; local.className=online.className='citeresults';
+  const results=document.createElement('div'), local=document.createElement('div'), online=document.createElement('div');
+  const message=document.createElement('small');
+  box.classList.add('citationbox');
+  panel.className='citechoices'; results.className='citescroll'; local.className=online.className='citeresults';
   filter.type='search'; filter.placeholder='Find a reference by title, author or key';
-  filter.setAttribute('aria-label','Find a reference'); local.setAttribute('aria-label','Project references');
-  online.setAttribute('aria-label','Online papers');
-  panel.append(filter,local,online,status); f.box.append(panel);
-  const add=items=>{for (const item of items) {
-    if (!entries.has(item.key) || item.what) entries.set(item.key,item);
+  filter.setAttribute('aria-label','Find a reference');
+  local.setAttribute('aria-label','Project references'); online.setAttribute('aria-label','Online papers');
+  message.setAttribute('role','status');
+  results.append(local,online,message); panel.append(filter,results); box.append(panel);
+  const original=new Set(isNew ? [] : (citationArgument(input.value)?.[2] || '').split(',').map(s=>s.trim()));
+  const entries=new Map();
+  let selected='', papers=[], status='', loadMessage='Loading project references…', fragment='', edited=false, applying=false;
+  let disposed=false, frame;
+  const add=items=>{for(const entry of items) {
+    if (!entries.has(entry.key) || entry.what || entry.alias) entries.set(entry.key,{...entries.get(entry.key),...entry});
   }};
   add(docCites(docText(),auxNow()));
-  let fragment='', loadMessage='';
-  function withKey(source,key) {
-    const m=keysOf(source);
-    if (!m || split(m[1]).includes(key)) return null;
-    const tail=fragment && m[1].trimEnd().endsWith(fragment) ? /[^,]*$/.exec(m[1])[0] : '';
-    const existing=tail?m[1].slice(0,-tail.length):m[1];
-    const separator=!existing.trim() || /,\s*$/.test(existing)?'':',';
-    return source.slice(0,source.length-m[1].length-1)+existing+separator+key+'}';
+
+  function layout() {
+    cancelAnimationFrame(frame);
+    frame=requestAnimationFrame(()=>{
+      if (!box.isConnected || disposed) return;
+      const pages=$('#pages'), pg=box.closest('.pg'), pane=pages.getBoundingClientRect(), page=pg.getBoundingClientRect();
+      const vv=window.visualViewport;
+      const left=Math.max(pane.left,page.left,vv?.offsetLeft || 0)+4;
+      const right=Math.min(pane.right,page.right,vv ? vv.offsetLeft+vv.width : innerWidth)-4;
+      const top=Math.max(pane.top,vv?.offsetTop || 0)+4, bottom=Math.min(pane.bottom,vv ? vv.offsetTop+vv.height : innerHeight)-4;
+      box.style.setProperty('--cite-width',Math.max(1,right-left)+'px');
+      box.style.setProperty('--cite-height',Math.max(1,bottom-top)+'px');
+      const b=box.getBoundingClientRect();
+      box.style.left=(Math.max(left,Math.min(right-b.width,b.left))-page.left)+'px';
+      if (reveal) reveal();
+      else if (b.top < bottom+32 && b.bottom > bottom) pages.scrollTop+=b.bottom-bottom;
+      else if (b.top < top && b.bottom > top-32) pages.scrollTop+=b.top-top;
+    });
+  }
+  const resize=new ResizeObserver(layout);
+  resize.observe($('#pages'));
+  window.visualViewport?.addEventListener('resize',layout);
+  function activeSlot() {
+    const m=citationArgument(input.value);
+    if (!m) return null;
+    const keys=m[2], pos=Math.max(0,Math.min(keys.length,(input.selectionStart ?? input.value.length)-m[1].length));
+    const a=keys.lastIndexOf(',',pos-1)+1, next=keys.indexOf(',',pos), b=next<0 ? keys.length : next;
+    const token=keys.slice(a,b).trim();
+    // Opening a finished citation offers another paper. Typing a key replaces just that slot.
+    const replace=isNew || edited && (!token || !original.has(token));
+    return {m,keys,a,b,token,replace};
+  }
+  function choosing(slot,key) {
+    const {m,keys,a,b,replace}=slot;
+    if (replace) {
+      const current=keys.slice(a,b), leading=current.match(/^\s*/)[0];
+      return m[1]+keys.slice(0,a)+leading+key+keys.slice(b)+'}';
+    }
+    const sep=keys.trim() && !/,\s*$/.test(keys) ? ',' : '';
+    return m[1]+keys+sep+key+'}';
+  }
+  const buttons=()=>[...results.querySelectorAll('button')];
+  function mark(id,scroll=false) {
+    selected=id;
+    for (const b of buttons()) {
+      const on=b.dataset.id===id;
+      b.classList.toggle('on',on);
+      if (on) {
+        b.setAttribute('aria-current','true');
+        if (scroll) {
+          const r=b.getBoundingClientRect(), v=results.getBoundingClientRect();
+          if(r.top<v.top) results.scrollTop+=r.top-v.top;
+          else if(r.bottom>v.bottom) results.scrollTop+=r.bottom-v.bottom;
+        }
+      } else b.removeAttribute('aria-current');
+    }
+  }
+  function choose(key) {
+    const slot=activeSlot(); if(!slot)return;
+    const value=choosing(slot,key);
+    selected=''; fragment=''; filter.value=''; edited=false; applying=true;
+    original.add(key);
+    try {accept(value);} finally {applying=false;}
+    if (!disposed) { search.update(); render(); input.focus({preventScroll:true}); }
   }
   function render() {
-    const m=keysOf(ta.value);
-    panel.hidden=!m;
-    if (!m) return;
-    const used=new Set(split(m[1])), q=filter.value.trim().toLowerCase(), words=q.split(/\s+/);
-    const options=[];
-    for (const {key,what} of entries.values()) {
-      const searchable=(key+' '+(what||'')).toLowerCase();
-      if (used.has(key) || !words.every(w=>searchable.includes(w))) continue;
-      const b=document.createElement('button'); b.type='button';
-      b.textContent=what?key+' · '+what:key;
-      b.onclick=()=>{
-        const value=withKey(ta.value,key);
-        if (!value) return;
-        fragment=''; filter.value=''; search.update();
-        ta.value=value; ta.setSelectionRange(value.length-1,value.length-1);
-        ta.dispatchEvent(new Event('input',{bubbles:true})); ta.focus({preventScroll:true});
-      };
-      options.push(b);
-      if (options.length===40) break;
+    if (disposed) return;
+    const slot=activeSlot();
+    panel.hidden=!slot; if (!slot) return;
+    const used=new Set(slot.keys.split(',').map(s=>s.trim()));
+    if (slot.replace) used.delete(slot.token);
+    const q=filter.value.trim(), matches=[];
+    for (const entry of entries.values()) if (!used.has(entry.key) && References.matches(entry,q)) matches.push(entry);
+    const selectedFocus=results.contains(document.activeElement);
+    local.replaceChildren(...matches.map(entry=>{
+      const b=document.createElement('button'); b.type='button'; b.dataset.id='local:'+entry.key;
+      b.textContent=entry.what ? entry.key+' · '+entry.what : entry.key;
+      b.onclick=()=>choose(entry.key); return b;
+    }));
+    if(!matches.length) local.textContent=loadMessage || (q ? 'No matching project references.' : 'No more project references.');
+    online.replaceChildren(...papers.map(p=>{
+      const b=References.paperButton(p,()=>{
+        const slot=activeSlot(); if(slot)importPaper(p,key=>choosing(slot,key));
+      });
+      b.dataset.id='online:'+p.id; return b;
+    }));
+    message.textContent=status;
+    if (!buttons().some(b=>b.dataset.id===selected)) selected='';
+    mark(selected);
+    if (selectedFocus) {
+      const active=buttons().find(b=>b.dataset.id===selected);
+      (active||filter).focus({preventScroll:true});
     }
-    local.replaceChildren(...options);
-    if (!options.length) local.textContent=loadMessage || (q?'No matching project references.':'No more project references.');
-    f.keepIn();
+    layout();
   }
-  const search=References.typeahead(filter,(papers,msg)=>{
-    online.replaceChildren(...papers.map(p=>References.paperButton(p,()=>{
-      const from=f.s, source=ta.value, to=from+source.length;
-      closeFormula('after');
-      References.open({paper:p,citation:{from,to,withKey:key=>withKey(source,key)}});
-    })));
-    status.textContent=papers.length?'Online papers':msg; f.keepIn();
-  });
-  f.disposeChoices=search.dispose;
-  filter.addEventListener('input',render);
-  ta.addEventListener('input',()=>{
-    const m=keysOf(ta.value), tail=m?.[1].split(',').pop().trim() || '';
-    fragment=tail && !originalKeys.has(tail) && !entries.has(tail)?tail:'';
-    filter.value=fragment; search.cancel(); online.replaceChildren(); status.textContent=''; render();
-  });
-  ta.addEventListener('keydown',e=>{
-    if (e.key==='ArrowDown' && fragment) {
-      const first=local.querySelector('button');
-      if (first) {e.preventDefault();first.focus();}
+  const search=References.typeahead(filter,(items,msg)=>{papers=items;status=msg;render();});
+  function sync() {
+    if (applying || disposed) return;
+    edited=true; selected='';
+    const slot=activeSlot(), next=slot?.replace ? slot.token : '';
+    fragment=next; filter.value=next; search.update();
+  }
+  input.addEventListener('input',sync);
+  filter.addEventListener('input',()=>{selected='';render();});
+  function keydown(e) {
+    if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey || !citationArgument(input.value))return;
+    const list=buttons(), active=list.findIndex(b=>b.dataset.id===selected);
+    const inRow=results.contains(e.target);
+    if(e.key==='Escape') {
+      e.preventDefault(); e.stopPropagation(); close(); return;
     }
-  });
-  panel.addEventListener('keydown',e=>{
-    if (e.key==='Escape') { e.preventDefault();e.stopPropagation();ta.focus(); }
-    else if (e.target===filter && (e.key==='ArrowDown' || e.key==='Enter')) {
-      const first=panel.querySelector('button');
-      if (first) {e.preventDefault();if (e.key==='Enter') first.click();else first.focus();}
+    if(['ArrowDown','ArrowUp','PageDown','PageUp'].includes(e.key)) {
+      if(!list.length)return;
+      const step=e.key.startsWith('Page') ? Math.max(1,Math.floor(results.clientHeight/(list[0].offsetHeight||24))) : 1;
+      const down=e.key.endsWith('Down'), i=active<0 ? (down?0:list.length-1) :
+        Math.max(0,Math.min(list.length-1,active+(down?step:-step)));
+      e.preventDefault(); e.stopPropagation(); mark(list[i].dataset.id,true); list[i].focus({preventScroll:true}); return;
     }
-  });
-  render();
-  Promise.allSettled([References.projectEntries(),docAux()]).then(([bib,aux])=>{
-    if (PV.fb!==f) return;
-    if (aux.status==='fulfilled') add(docCites(docText(),aux.value));
-    if (bib.status==='fulfilled') add(bib.value);
-    else loadMessage='A project bibliography could not be read.';
-    render();
-  });
+    if ((e.key==='Enter'||e.key==='Tab'&&!e.shiftKey) && !e.shiftKey) {
+      const pending=fragment || /,\s*\}?$/.test(input.value);
+      const b=inRow ? e.target.closest('button') : list[active] || ((e.target===filter || isNew || pending) && list[0]);
+      if (b) {e.preventDefault();e.stopPropagation();b.click();return;}
+      if(e.target===filter && e.key==='Enter'){e.preventDefault();e.stopPropagation();return;}
+      if(isNew && e.key==='Enter'){e.preventDefault();e.stopPropagation();finish();return;}
+    }
+    if(inRow && (e.key==='Home' || e.key==='End')){
+      const b=e.key==='Home'?list[0]:list.at(-1);
+      if(b){e.preventDefault();e.stopPropagation();mark(b.dataset.id,true);b.focus({preventScroll:true});}
+    } else if (inRow && e.key.length===1 && !e.isComposing) {
+      e.preventDefault(); e.stopPropagation(); filter.focus({preventScroll:true});
+      filter.setRangeText(e.key,filter.selectionStart??filter.value.length,filter.selectionEnd??filter.value.length,'end');
+      filter.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+  }
+  function finish() {
+    const m=citationArgument(input.value);
+    if(m?.[2].trim()) accept(m[1]+m[2]+'}');
+    else close();
+  }
+  box.addEventListener('keydown',keydown,true);
+  results.addEventListener('focusin',e=>{if(e.target.dataset.id)mark(e.target.dataset.id,true);});
+  References.projectEntries().then(items=>{
+    if(!disposed){add(items);loadMessage='';render();}
+  }).catch(()=>{if(!disposed){loadMessage='A project bibliography could not be read.';render();}});
+  docAux().then(aux=>{if(!disposed && aux){add(docCites(docText(),aux));render();}}).catch(()=>{});
+  if(isNew)sync();else render();
+  return {finish,dispose(){
+    disposed=true;search.dispose();resize.disconnect();cancelAnimationFrame(frame);
+    window.visualViewport?.removeEventListener('resize',layout);
+    input.removeEventListener('input',sync);box.removeEventListener('keydown',keydown,true);
+  }};
+}
+
+function citationChoices(f) {
+  if (!citationArgument(f.ta.value)) return;
+  const picker=citationPicker({box:f.box,input:f.ta,isNew:false,reveal:f.reveal,
+    close:()=>closeFormula('page'),accept:value=>{
+      f.ta.value=value; f.ta.setSelectionRange(value.length-1,value.length-1);
+      f.ta.dispatchEvent(new Event('input',{bubbles:true}));
+    },importPaper:(paper,withKey)=>{
+      const from=f.s,to=from+f.len;
+      closeFormula('after'); References.open({paper,citation:{from,to,withKey}});
+    }});
+  f.disposeChoices=picker.dispose;
+}
+
+function newCitationPicker(cb) {
+  const range=selRange() || [PV.caret.offset,PV.caret.offset];
+  const tie=/[A-Za-z0-9.,;:)\]}]/.test(docText()[range[0]-1]||'') && !escaped(docText(),range[0]-1) ? '~' : '';
+  cb.list.hidden=true;
+  cb.hint.textContent='↓ or ↑ to choose · Enter to insert · Esc to cancel';
+  cb.cites=citationPicker({box:cb.box,input:cb.input,isNew:true,close:()=>cmdClose(true),
+    accept:value=>{cmdClose(true);cmdPut(()=>({ins:tie+value}));},
+    importPaper:(paper,make)=>{
+      cmdClose(true);
+      References.open({paper,citation:{from:range[0],to:range[1],withKey:key=>tie+make(key)}});
+    }});
 }
 
 // the caret into the box: its LaTeX edited there, the caret at c
-function formulaEdit(f, c) {
+function formulaEdit(f, c, sourceClick = false) {
   if (f.editing) return;
   f.editing = true; f.hover = false; f.box.classList.add('editing');
   const text = docText(), ta = document.createElement('textarea'), hint = document.createElement('div');
@@ -3598,7 +3719,10 @@ function formulaEdit(f, c) {
     if (e.key === 'Escape') { e.preventDefault(); closeFormula('page'); }
     else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); closeFormula('after'); }
   });
-  if (f.field) citationChoices(f);
+  if (f.field) {
+    citationChoices(f);
+    if (f.disposeChoices && !sourceClick) c=ta.value.length-(ta.value.endsWith('}')?1:0);
+  }
   f.box.addEventListener('focusout', () => setTimeout(() => {
     if (PV.fb === f && !f.box.contains(document.activeElement)) closeFormula('after');
   }, 0));
@@ -3855,6 +3979,18 @@ function latexCopy(text, a, b) {
   }
   // what is still cut: kept around the part, or left out (and kept by a cut: keep)
   const {cl, op, ecl, eop} = cuts(), drop = [], keep = [];
+  // A delimiter whose mate is outside the selection stays in the source.
+  // Remove it from the clipboard fragment as well, so both pieces remain valid math.
+  const left = [], unmatched = [];
+  for (const m of text.slice(a,b).matchAll(/\\(left|middle|right)(?![A-Za-z@])\s*(?:\\(?:[A-Za-z@]+|[^\s])|[^\s\\])/g)) {
+    const pos = a + m.index, span = [pos,pos+m[0].length];
+    if (escaped(text,pos) || !inMath(text,pos)) continue;
+    if (m[1] === 'left') left.push([span]);
+    else if (m[1] === 'middle' && left.length) left[left.length-1].push(span);
+    else if (m[1] === 'right' && left.length) left.pop();
+    else unmatched.push(span);
+  }
+  for (const span of unmatched.concat(...left)) { keep.push(span); drop.push(span); }
   if (mpre && !sameM && ms.e >= a && ms.b <= b) keep.push([ms.e, ms.b]);
   if (mpost && !sameM && me.a >= a && me.s <= b) keep.push([me.a, me.s]);
   let pre = '', post = '';
@@ -4111,8 +4247,8 @@ function cmdBox(stage, cmd) {
   input.addEventListener('input', (e) => { if (!e.isComposing) cmdFill(cb); });
   input.addEventListener('compositionend', () => cmdFill(cb));
   input.addEventListener('keydown', (e) => cmdKey(cb, e));
-  input.addEventListener('blur', () => setTimeout(() => {
-    if (PV.cb !== cb || document.activeElement === input) return;
+  box.addEventListener('focusout', () => setTimeout(() => {
+    if (PV.cb !== cb || cb.box.contains(document.activeElement)) return;
     const a = document.activeElement;
     cmdClose(!a || a === document.body);   // (the focus gone elsewhere -- the source editor --: left there)
   }, 0));
@@ -4135,38 +4271,35 @@ function cmdEnvs(cb) {
 }
 function cmdClose(refocus) {
   const cb = PV.cb; if (!cb) return;
-  PV.cb = null; cb.box.remove();
+  PV.cb = null; cb.cites?.dispose(); cb.box.remove();
   if (refocus) focusKb();
 }
 // the labels (or citation keys) for the box, the .aux's numbers once they come
 function cmdLabels(cb) {
-  const text = docText(), cite = CMDS.get(cb.cmd) && CMDS.get(cb.cmd)[1] === 'c', of = S.repo + '\n' + S.doc;
-  const make = (aux) => (cite ? docCites(text, aux).map((c) => ({key: c.key, n: c.n ? '[' + c.n + ']' : '', kind: '', what: c.what}))
-                              : docLabels(text, aux).map((L) => Object.assign({}, L, {n: L.n ? (L.kind === 'Equation' ? '(' + L.n + ')' : L.n) : ''})));
-  let project=[], aux=auxNow();
-  const refresh=()=>{
-    const combined=new Map(make(aux).map(l=>[l.key,l]));
-    for (const entry of project) {
-      const current=combined.get(entry.key);
-      if (current) {if (entry.what) current.what=entry.what;}
-      else combined.set(entry.key,entry);
-    }
-    cb.labels=[...combined.values()];
-  };
-  refresh();
-  if (cite) References.projectEntries().then(entries=>{
-    if (PV.cb===cb) {project=entries;refresh();cmdFill(cb);}
-  }).catch(()=>{});
-  docAux().then(value=>{
-    if (!value || of!==S.repo+'\n'+S.doc) return;
-    aux=value; PV.aux={of,text:aux};
-    if (PV.cb===cb) {refresh();cmdFill(cb);}
+  if (CMDS.get(cb.cmd)?.[1]==='c') { newCitationPicker(cb); return; }
+  const of=S.repo+'\n'+S.doc;
+  const make=aux=>docLabels(docText(),aux).map(L=>({...L,n:L.n ? (L.kind==='Equation'?'('+L.n+')':L.n) : ''}));
+  cb.updateAux=aux=>{cb.labels=make(aux);cmdFill(cb);};
+  cb.labels=make(auxNow());
+  if (PV.aux?.of===of) return;
+  docAux().then(aux=>{
+    if(!aux || of!==S.repo+'\n'+S.doc || PV.aux?.of===of)return;
+    PV.aux={of,text:aux};
+    if(PV.cb===cb){cb.labels=make(aux);cmdFill(cb);}
   });
 }
 // the list for what is typed now; a character that ends a name (typed, pasted, a phone's keyboard):
 // the name taken, the rest typed after it
 function cmdFill(cb) {
   if (PV.cb !== cb) return;
+  if (cb.cites) {
+    const v=cb.input.value, end=v.indexOf('}',v.indexOf('{')+1);
+    if(end>=0 && citationArgument(v.slice(0,end+1))) {
+      cb.input.value=v.slice(0,end+1); cb.cites.finish();
+      if(end+1<v.length)cmdType(v.slice(end+1));
+    } else if (!citationArgument(v)) cmdClose(true);
+    return;
+  }
   const v = cb.input.value, pk = docPackages(docText(), auxNow());
   let items = [];
   if (cb.stage === 'name') {
@@ -4221,6 +4354,7 @@ function cmdFill(cb) {
 }
 function cmdKey(cb, e) {
   e.stopPropagation();
+  if (cb.cites) return;
   if (e.isComposing || e.keyCode === 229) return;
   const n = cb.items.length;
   if (e.key === 'Escape') { e.preventDefault(); cmdClose(true); }
@@ -6054,6 +6188,7 @@ function bindPages() {
   kb.addEventListener('copy', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); e.clipboardData.setData('text/plain', latexCopy(docText(), r[0], r[1]).text); });
   kb.addEventListener('cut', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); const lc = latexCopy(docText(), r[0], r[1]); e.clipboardData.setData('text/plain', lc.text); cutCopied(lc); });
   kb.addEventListener('paste', (e) => {
+    if (FigurePaste.handle(e,true)) return;
     e.preventDefault();
     const d = e.clipboardData, h = d.getData('text/plain') ? '' : d.getData('text/html');   // (a copy with HTML only: its text)
     pasteText(h ? new DOMParser().parseFromString(h, 'text/html').body.textContent : d.getData('text/plain'));

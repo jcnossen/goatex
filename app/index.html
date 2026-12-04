@@ -86,12 +86,16 @@
   .pg .fbox:not(.editing):not(.cbox) { background:#f1f2f4; border:0; box-shadow:none; }
   .pg .fbox textarea { max-width:100%; }
   .pg .fbox .fhint { font:11px system-ui,sans-serif; color:#888; padding:2px 4px 0; }
-  .pg .citechoices { width: min(320px, 70vw); }
-  .pg .citechoices input { box-sizing:border-box; width:100%; margin-top:5px; padding:4px; }
-  .pg .citeresults { max-height:150px; overflow:auto; }
-  .pg .citeresults button { display:block; width:100%; padding:4px; border:0; background:transparent; color:inherit; text-align:left; cursor:pointer; }
-  .pg .citeresults button:is(:hover,:focus-visible) { background:#e3edfc; }
-  .pg .citeresults small { display:block; }
+  .pg .fbox.citationbox { color-scheme:light; color:#000; background:#fff; width:min(360px, var(--cite-width, 90vw)); min-width:0; max-width:var(--cite-width, calc(100% - 8px)); max-height:var(--cite-height, 80vh); overflow:auto; overscroll-behavior:contain; }
+  .pg .fbox.citationbox :is(input,textarea,.fhint) { color:#000; }
+  .pg .citechoices { width:100%; color:#000; font:13px/1.35 system-ui,sans-serif; }
+  .pg .citechoices input { box-sizing:border-box; width:100%; margin:4px 0; padding:5px 6px; border:1px solid #bbb; border-radius:3px; background:white; color:#000; }
+  .pg .citechoices input::placeholder { color:#414141; }
+  .pg .citescroll { max-height:clamp(54px, calc(var(--cite-height, 70vh) - 125px), 225px); overflow-y:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }
+  .pg .citeresults[aria-label="Online papers"]:not(:empty)::before { content:"Online papers"; display:block; padding:4px 6px; color:#000; font-weight:600; }
+  .pg .citeresults button { display:block; width:100%; padding:5px 6px; border:0; background:#fff; color:#000; text-align:left; overflow-wrap:anywhere; cursor:pointer; font:inherit; }
+  .pg .citeresults button:is(:hover,:focus-visible,.on) { background:#e3edfc; }
+  .pg .citeresults :is(strong,small) { display:block; color:#000; }
   /* a LaTeX command typed on the pages: its name, the commands (or labels) that fit under it (preview.js, cmdBox) */
   .pg .cbox { min-width:260px; max-width:460px; }
   .pg .cbox input { display:block; width:100%; box-sizing:border-box; border:none; outline:none; font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; color:#1d1d1f; background:transparent; padding:2px 4px; }
@@ -726,8 +730,9 @@ async function loadFile(file, withDoc) {
   S.viewExt = CM.coreSetup ? new CM.Compartment() : null;
   const exts = [...(S.viewExt ? [CM.coreSetup(), S.viewExt.of(mode() === 'split' ? CM.viewSetup() : [])] : [CM.basicSetup]),
                 CM.keymap.of([CM.indentWithTab]), CM.EditorView.lineWrapping,
+                CM.EditorView.domEventHandlers({paste: e => FigurePaste.handle(e, false)}),
                 CM.EditorView.updateListener.of(u => {
-                  if (u.docChanged) changed(u);
+                  if (u.docChanged) { FigurePaste.mapped(u); changed(u); }
                   else if (u.selectionSet) cursorMoved();
                 })];
   // the LaTeX highlighting only while the source pane shows (in the page view it would be
@@ -1275,6 +1280,7 @@ window.addEventListener('load', start);
 <script src="/static/merge.js"></script>
 <script src="/static/templates.js"></script>
 <script src="/static/localproj.js"></script>
+<script src="/static/figures.js"></script>
 <script src="/static/references.js"></script>
 <script src="/static/localtex.js"></script>
 <script src="/static/conflicts.js"></script>

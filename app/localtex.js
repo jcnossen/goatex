@@ -69,6 +69,7 @@ const LT = {
     if (!this.enabled()) return;
     if (!fresh) this.restarts = 0;
     this.fetchedN = 0; this.diagnostic = '';
+    PV.aux = null;
     this.docFor = doc; this.held = []; this.workerVer = {}; this.vdelta = new URLSearchParams(location.search).get('vdelta') === '1';
     this.w = new Worker('/static/texworker.js', {type: 'module'});
     this.texts = {};
@@ -304,6 +305,11 @@ const LT = {
   },
 
   onMsg(m) {
+    if (m.type === 'labels') {
+      PV.aux = {of:S.repo + '\n' + S.doc,text:m.text};
+      PV.cb?.updateAux?.(m.text);
+      return;
+    }
     if (m.type === 'aux') { const q = this.auxQ || []; this.auxQ = []; for (const f of q) f(m.text || ''); return; }
     if (m.type === 'fetched' || m.type === 'missed' || m.type === 'stale') {   // (a project kept here: remembered for next time)
       // (pre: a file of the preamble's, fetched before TeX ran: texworker.js prefetchDeps)

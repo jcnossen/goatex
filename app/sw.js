@@ -9,7 +9,7 @@
 // Edits and saves are never answered from the cache (localtex.js retries saves itself).
 const CACHE = 'gtx-app-v1';
 const APP = '/__app';          // the page itself, whatever its query (navigations)
-const SHELL = ['/static/texlayout.js', '/static/preview.js', '/static/localtex.js', '/static/conflicts.js', '/static/agentview.js', '/static/merge.js', '/static/localproj.js', '/static/templates.js', '/static/references.js', '/static/cm.js',
+const SHELL = ['/static/texlayout.js', '/static/preview.js', '/static/localtex.js', '/static/conflicts.js', '/static/agentview.js', '/static/merge.js', '/static/localproj.js', '/static/templates.js', '/static/references.js', '/static/figures.js', '/static/cm.js',
                '/static/texworker.js', '/static/goat.svg', '/static/goat-180.png', '/static/site.webmanifest'];
 const IMMUTABLE = /^\/api\/(doc\/(dl|font|tfm|vf)|tex\/file)$/;
 const NETWORK_ONLY = /^\/(auth\/|oauth\/|mcp|\.well-known\/|api\/agent|api\/file\/version|api\/doc\/(views|edit|cursor|locate)|api\/git\/(commit|push|pull))/;   // (saves are POSTs: never cached)
