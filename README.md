@@ -76,6 +76,12 @@ This opens http://localhost:8080. On the start page:
 Projects stay in this browser (IndexedDB). Download one as a `.zip`, or its PDF, from the toolbar;
 drop files onto the file list to add them.
 
+While writing, choose **Add reference** to search Crossref by title, author or DOI.
+Select a match, review its BibTeX, and add it to the paper. Pasting BibTeX and entering
+details by hand also work offline in a local project. Place the cursor in a sentence
+before opening the dialog to insert a citation there. Crossref receives the search you
+submit. Searching and citing in a local project require no account.
+
 ## How it gets TeX Live
 
 TeX in the browser reads TeX Live's files: packages, fonts, the LaTeX format. `server.py` fetches

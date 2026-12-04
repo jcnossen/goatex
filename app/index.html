@@ -211,6 +211,19 @@
   #ghlink { display:inline-flex; color:var(--muted); opacity:.75; margin-left:-4px; }
   #ghlink:hover, #ghlink:focus-visible { color:var(--fg); opacity:1; }
   #ghlink svg { width:16px; height:16px; fill:currentColor; }
+  #refdialog { box-sizing:border-box; width:min(33rem,94vw); max-height:88vh; overflow:auto; padding:22px; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:12px; }
+  #refdialog::backdrop { background:rgba(0,0,0,.4); }
+  #refdialog h2 { margin:0 0 16px; }
+  #refdialog label { display:grid; gap:4px; margin:10px 0; }
+  #refdialog input:not([type=checkbox]), #refdialog select, #refdialog textarea { width:100%; box-sizing:border-box; font:inherit; padding:7px; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:5px; }
+  #refdialog textarea { font-family:monospace; resize:vertical; }
+  #refdialog .refcite { display:flex; align-items:center; gap:6px; }
+  #refdialog [hidden] { display:none; }
+  #refdialog [role=status] { color:var(--muted); font-size:14px; }
+  #refdialog .refactions { display:flex; justify-content:flex-end; gap:8px; }
+  .refresults button { display:block; text-align:left; width:100%; padding:8px 0; border:0; border-bottom:1px solid var(--line); background:transparent; color:var(--fg); cursor:pointer; }
+  .refresults button:hover, .refresults button:focus-visible { background:var(--hover); }
+  .refresults small { display:block; color:var(--muted); overflow-wrap:anywhere; }
 </style>
 </head>
 <body>
@@ -223,6 +236,29 @@
   <span id="who" class="muted"></span>
 </header>
 <main id="main"><div class="page"><p class="muted">Loading…</p></div></main>
+<dialog id="refdialog" aria-labelledby="reftitle">
+  <form>
+    <h2 id="reftitle">Add reference</h2>
+    <label>Reference source <select name="method">
+      <option value="search">Search Crossref</option><option value="bibtex">Paste BibTeX</option><option value="manual">Enter details</option>
+    </select></label>
+    <section data-ref-mode="search">
+      <label>Paper title, author, citation or DOI <input name="query" type="search" autocomplete="off"></label>
+      <button type="button" class="btn" name="search">Search</button>
+      <div class="refresults"></div>
+    </section>
+    <section data-ref-mode="bibtex" hidden><label>BibTeX entry <textarea name="record" rows="8" spellcheck="false"></textarea></label></section>
+    <section data-ref-mode="manual" hidden>
+      <label>Title <input name="title"></label><label>Authors <input name="author" placeholder="Jane Smith and Sam Lee"></label>
+      <label>Year <input name="year" inputmode="numeric"></label><label>Journal, publisher or URL <input name="source"></label>
+      <label>Citation key (optional) <input name="key" placeholder="smith2024"></label>
+    </section>
+    <label class="refcite"><input name="cite" type="checkbox"> Insert citation at cursor</label>
+    <p class="refplacement muted">The reference will appear in the bibliography. To cite it in a sentence, place the cursor there first.</p>
+    <p role="status" aria-live="polite"></p>
+    <div class="refactions"><button type="button" name="cancel" class="btn">Cancel</button><button type="submit" name="save" class="btn primary">Add reference</button></div>
+  </form>
+</dialog>
 <script src="/static/cm.js"></script>
 <script>
 const $ = (s) => document.querySelector(s);
@@ -532,6 +568,7 @@ function layout(file) {
     <span class="sep"></span>` : textOnly ? `<button class="vbtn" disabled title="Only for a LaTeX document: ${esc(file)} is shown as text">${ICON_DOC}Document</button>
     <button class="vbtn" disabled title="Only for a LaTeX document: ${esc(file)} is shown as text">${ICON_SPLIT}Split</button>
     <span class="sep"></span>` : ''}
+    ${(withDoc || /\.bib$/i.test(file || '')) ? '<button class="btn small" id="addref" type="button" disabled>Add reference</button>' : ''}
     <span class="stat basebar" id="pbase" style="display:none"></span>
     <span class="stat muted" id="pstat"></span>
     <span class="sp"></span>
@@ -711,6 +748,7 @@ async function loadFile(file, withDoc) {
     else { localStorage.removeItem(bkey); localStorage.removeItem(bbkey); }
   } else if (backup) { localStorage.removeItem(bkey); localStorage.removeItem(bbkey); }
   S.view = new CM.EditorView({state: CM.EditorState.create({doc: content, extensions: exts}), parent: $('#cm')});
+  if ($('#addref')) { $('#addref').disabled = false; $('#addref').onclick = References.open; }
   if (content !== r.d.content) S.lastSent = undefined;
   pvLoadHead();   // to underline what changed since the last commit
   if (!withDoc || mode() === 'split') S.view.focus();
@@ -1228,6 +1266,7 @@ window.addEventListener('load', start);
 <script src="/static/merge.js"></script>
 <script src="/static/templates.js"></script>
 <script src="/static/localproj.js"></script>
+<script src="/static/references.js"></script>
 <script src="/static/localtex.js"></script>
 <script src="/static/conflicts.js"></script>
 <script src="/static/agentview.js"></script>
