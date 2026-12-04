@@ -940,8 +940,16 @@ function startRun(id, from, refresh = 0, hint = null, prepareOnly = false, over 
       }
       // (the format into Cache Storage soon after: a little later than the first page's fonts)
       const srcb = R.spec ? undefined : srcbNow(R.pages);   // (a speculative run's positions: in its virtual text, which the page side does not have)
-      if (id === 0) { post({type: 'cold', hashes: hs, srcb, ms: Math.round(performance.now() - R.t0)}); if (fmtE) setTimeout(fmtKeep, 2000); }
-      else post({type: 'done', run: id, hashes: hs, srcb, ms: Math.round(performance.now() - R.t0), status: code});
+      let diagnostic;
+      if (code) {
+        try {
+          const log = M.FS.readFile(docDir + '/' + job + '.log', {encoding:'utf8'});
+          diagnostic = /^! (.+)$/m.exec(log)?.[1];
+        } catch { /* a failed startup may have no log */ }
+      }
+      post({type: id === 0 ? 'cold' : 'done', run: id, hashes: hs, srcb,
+        ms: Math.round(performance.now() - R.t0), status: code, diagnostic});
+      if (id === 0 && fmtE) setTimeout(fmtKeep, 2000);
       resolve();
       // (what follows, after TeX's exit has unwound)
       settling++;

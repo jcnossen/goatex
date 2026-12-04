@@ -418,10 +418,12 @@ function glyphInfo(fd, c) {
     const g = glyph(fd, c), text = g ? g[2] : '';
     const chars = [...text.normalize('NFKC')];
     // l, r: the ink's left and right (from the glyph's origin; r < l: no ink)
-    const bb = g && svgPathBounds(g[1]), k = fd && fd.font ? fd.font.m * fd.size * fd.xs : 0;
+    const bb = g && glyphBounds(fd, c), unit = fd?.font ? fd.font.m * fd.size : 0, k = unit * (fd?.xs || 1);
     const ink = bb && bb.length && Number.isFinite(bb[0]);
     gi = cache[c] = {text, chars, word: chars.map(isWordCh), space: /\s/.test(text), a: fd ? adv(fd, c) : 0,
-      l: ink ? bb[0] * k : 0, r: ink ? bb[2] * k : -1};
+      l: ink ? bb[0] * k + Math.min(bb[1] * fd.slant, bb[3] * fd.slant) * unit : 0,
+      r: ink ? bb[2] * k + Math.max(bb[1] * fd.slant, bb[3] * fd.slant) * unit : -1,
+      top: ink ? -bb[3] * unit : 0, bottom: ink ? -bb[1] * unit : 0};
   }
   return gi;
 }
@@ -510,6 +512,17 @@ function wordsOf(pg, feed) {
   // on the word (the accent no part of it, as the source's \"u or ü is its letter); else as it was.
   // (An accent set after its letter, \c{S} \d{a}: over the word's last letter, dropped; a second
   // accent over the first, \'{\^e}: held with it.)
+  const finishLine = () => {
+    flush();
+    if (lead.length) {
+      // A line made entirely of symbols still has a baseline and source-backed caret stops.
+      const first = lead[0], last = lead[lead.length - 1];
+      ws.push({t: '', x0: first.x0, x1: last.x1, y0: first.y0, y1: first.y1,
+        line: lines.length - 1, v: first.v, nx: [first.x0], ops: [], lead, f: first.op.f, m: !!first.op.m});
+      lead = [];
+    }
+    if (ws.length) ws[ws.length - 1].eol = true;
+  };
   let pend = null;
   const glyphAt = (op) => {
     if (op.t !== 'g') return;
@@ -541,7 +554,7 @@ function wordsOf(pg, feed) {
     // a new line: well below/above the line's baseline (sub- and superscripts are within
     // ~0.5em of it, the next line ~1.2em away)
     if (!line || Math.abs(Y - line.v) > 0.8 * Math.max(size, line.size)) {
-      flush(); if (ws.length) ws[ws.length - 1].eol = true;
+      finishLine();
       line = {v: Y, size}; lines.push(line); lead = [];
     } else {
       if (size > line.size * 1.05) { line.v = Y; line.size = size; }   // the line's main text
@@ -549,7 +562,19 @@ function wordsOf(pg, feed) {
       if (gap > size * 0.12 || gap < -size * 0.5 || Math.abs(Y - lastV) > size * 0.05) flush();
     }
     lastH = X; lastV = Y; lastA = a; any = true;
-    if (!gi || !gi.text || gi.space) { flush(); return; }
+    if (!gi || gi.space) { flush(); return; }
+    if (!gi.text) {
+      // Some TeX font slots have a visible outline but no Unicode mapping.
+      flush();
+      if (gi.r >= gi.l) {
+        const g = {t: '', x0: X + gi.l * op.sc, x1: X + gi.r * op.sc, v: Y,
+          y0: Y + gi.top * op.sc, y1: Y + gi.bottom * op.sc, op};
+        const w = ws[ws.length - 1];
+        if (w && w.line === lines.length - 1) (w.after || (w.after = [])).push(g);
+        else lead.push(g);
+      }
+      return;
+    }
     // the characters of this glyph (a ligature has several) share its advance
     const chars = gi.chars, nc = chars.length;
     const inkL = X + gi.l * op.sc, inkR = gi.r >= gi.l ? X + gi.r * op.sc : null;
@@ -583,8 +608,7 @@ function wordsOf(pg, feed) {
   };
   feed(glyphAt);
   if (pend) glyphIn(pend.op);
-  flush();
-  if (ws.length) ws[ws.length - 1].eol = true;
+  finishLine();
   for (const w of ws) {
     const n = /^[A-Za-z0-9]*$/.test(w.t) ? w.t.toLowerCase() : normW(w.t);   // (ASCII: no Unicode work)
     // (the glyphs' own boundaries; spread evenly only where normalizing changed the length)
@@ -1545,9 +1569,10 @@ function pageStops(pg) {
       list.push({o: q + 1, x: w.x1 + size, v: w.v, y0: w.y0, y1: w.y1, k: best, gap: true});   // (gap: a stop between tokens, gapStopAt)
     }
   }
-  if (sp) blockStops(text, ws, al, sp, list);
+  const elements = [], formulas = [];
+  if (sp) blockStops(pg, text, ws, al, sp, list, elements, formulas);
   list.sort((a, b) => a.o - b.o);
-  pg.stops = {text, list, st};
+  pg.stops = {text, list, st, elements, formulas};
   return list;
 }
 // Stops a word processor has and the words do not give: after a displayed formula (after its last
@@ -1555,21 +1580,146 @@ function pageStops(pg) {
 // disp: where a click puts it there, right of the formula), and in an empty list item (after its
 // bullet or number, where its text would start)
 const DISP_RE = /\\begin\{((?:equation|align|alignat|flalign|gather|multline|eqnarray|displaymath)\*?)\}|\\\[/g;
-function blockStops(text, ws, al, sp, list) {
+function blockStops(pg, text, ws, al, sp, list, elements, formulas) {
   const disp = /\\begin\{(?:equation|align|alignat|flalign|gather|multline|eqnarray|displaymath)|\\\[/.test(text);
   const item = /\\item(?:\[[^\]\n]*\])?[ \t]*\n[ \t]*(?:\\item|\\end|\n)/.test(text);
-  if (!disp && !item) return;
   // (the page's glyphs where TeX says they come from)
-  const G = [];
+  const G = [], wordOfOp = new Map();
   ws.forEach((w, k) => {
-    const add = (g) => { const so = srcOff(sp, g.op); if (so >= 0) G.push({so, x0: g.x0, x1: g.x1, v: g.v, y0: g.y0, y1: g.y1, k}); };
+    const add = (g) => { wordOfOp.set(g.op, k); const so = srcOff(sp, g.op); if (so >= 0) G.push({so, x0: g.x0, x1: g.x1, v: g.v, y0: g.y0, y1: g.y1, k}); };
     for (const g of w.lead || []) add(g);
     const cs = [...w.t];
     if (w.ops && w.ops.length === cs.length && w.nx && w.nx.length === cs.length + 1)
-      w.ops.forEach((op, i) => { const so = srcOff(sp, op); if (so >= 0) G.push({so, x0: w.nx[i], x1: w.nx[i + 1], v: w.v, y0: w.y0, y1: w.y1, k}); });
+      w.ops.forEach((op, i) => { wordOfOp.set(op, k); const so = srcOff(sp, op); if (so >= 0) G.push({so, x0: w.nx[i], x1: w.nx[i + 1], v: w.v, y0: w.y0, y1: w.y1, k}); });
     for (const g of w.after || []) add(g);
   });
-  if (!G.length) return;
+  // A command may produce several glyphs (the brackets and digits of a citation).
+  // Group their actual positions by command and rendered line.
+  const byFormula = new Map();
+  const addInk = (span, g, outline = false) => {
+    const line = ws[g.k].line;
+    let rows = byFormula.get(span);
+    if (!rows) byFormula.set(span, rows = new Map());
+    const row = rows.get(line);
+    if (!row) {
+      const first = {...g, span, x: g.x0, ink: []};
+      rows.set(line, first); formulas.push(first);
+    } else {
+      row.x0 = Math.min(row.x0, g.x0); row.x1 = Math.max(row.x1, g.x1);
+      row.y0 = Math.min(row.y0, g.y0); row.y1 = Math.max(row.y1, g.y1);
+    }
+    if (outline) rows.get(line).ink.push(g);
+  };
+  for (const g of G) {
+    const span = mathSpan(text, g.so);
+    if (span && g.so < span.e) addInk(span, g);
+  }
+  // TeX can emit a rule, accent or a whole math atom without source coordinates.
+  // Assign an unmapped run only when its two source neighbours enclose exactly one formula.
+  const spans = formulaIndex(text).spans;
+  const between = (left, right) => {
+    if (left < 0 || right <= left) return null;
+    let lo = 0, hi = spans.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid].b <= left) lo = mid + 1; else hi = mid;
+    }
+    const s = spans[lo];
+    if (!s?.closed || s.a >= right || left >= s.e) return null;
+    if (left < s.a && text.slice(left + 1, s.a).trim()) return null;
+    if (right > s.b && text.slice(s.b, right).trim()) return null;
+    return s;
+  };
+  const rawInk = (op, span, so) => {
+    let v, x0, x1, y0, y1;
+    if (op.t === 'r') {
+      v = op.v; x0 = op.h; x1 = x0 + op.w; y1 = v; y0 = v - op.ht;
+    } else {
+      const fd = pg.fonts[op.f], gi = fd && glyphInfo(fd, op.c);
+      if (!gi || gi.r < gi.l) return;
+      v = op.Y; x0 = op.X + gi.l * op.sc; x1 = op.X + gi.r * op.sc;
+      y0 = v + gi.top * op.sc; y1 = v + gi.bottom * op.sc;
+    }
+    const k = wordOfOp.get(op) ?? wordNear(pg, (x0 + x1) / 2, (y0 + y1) / 2);
+    if (k < 0) return;
+    const g = {k, v, x0, x1, y0, y1, so};
+    if (span) addInk(span, g, true);
+    else G.push(g);
+  };
+  {
+    let left = -1;
+    const pending = [];
+    for (const op of pg.ops) {
+      if (op.t !== 'g' && op.t !== 'r') continue;
+      const so = srcOff(sp, op);
+      if (so < 0) { if (left >= 0) pending.push(op); continue; }
+      if (pending.length) {
+        const span = between(left, so);
+        if (span) {
+          for (const u of pending) rawInk(u, span, span.s);
+        } else if (so > left && so - left <= 100) {
+          // A few text commands (e.g. \aa{}) generate only unmapped outlines.
+          const gap = text.slice(left + 1, so);
+          const m = /^\s*\\([A-Za-z]+)(?:\{\})?\s*$/.exec(gap);
+          const at = left + 1 + gap.indexOf('\\');
+          if (m && CMDS.get(m[1])?.[1] === 't' && !rangeAtOffset(formulaIndex(text).literals, at))
+            for (const u of pending) rawInk(u, null, at);
+        }
+        pending.length = 0;
+      }
+      const span = mathSpan(text, so);
+      if (span && so < span.e) rawInk(op, span, so);
+      else if (text[so] === '\\' && !wordOfOp.has(op)) rawInk(op, null, so);
+      left = so;
+    }
+    for (const [span, rows] of byFormula) {
+      const parts = [...rows.values()];
+      const first = parts[0], last = parts[parts.length - 1];
+      list.push({o: span.s, x: first.x0, k: first.k, v: first.v, y0: first.y0, y1: first.y1, gap: true},
+                {o: span.e, x: last.x1, k: last.k, v: last.v, y0: last.y0, y1: last.y1, gap: true});
+    }
+  }
+  const ranges = new Map(), command = /\\([A-Za-z@]+)\*?/y;
+  for (const g of G) {
+    if (text[g.so] !== '\\' || rangeAtOffset(formulaIndex(text).literals, g.so)) continue;
+    let range = ranges.get(g.so);
+    if (range === undefined) {
+      command.lastIndex = g.so;
+      const m = command.exec(text);
+      range = null;
+      if (m && (CMDS.has(m[1]) || (GEN_CMD.test(m[1]) && !/^(?:href|hyperref)$/.test(m[1])))) {
+        let end = command.lastIndex;
+        while (text[end] === '{' || text[end] === '[') {
+          const close = text[end] === '{' ? closeOf(text, end) : text.indexOf(']', end + 1);
+          if (close < 0) break;
+          end = close + 1;
+        }
+        range = {a: g.so, b: end, rows: new Map()};
+      }
+      ranges.set(g.so, range);
+    }
+    if (!range) continue;
+    const line = ws[g.k].line, row = range.rows.get(line);
+    if (row) {
+      row.x0 = Math.min(row.x0, g.x0); row.x1 = Math.max(row.x1, g.x1);
+      row.y0 = Math.min(row.y0, g.y0); row.y1 = Math.max(row.y1, g.y1);
+    } else range.rows.set(line, {...g, a: range.a, b: range.b});
+  }
+  for (const range of ranges.values()) {
+    if (!range) continue;
+    const rows = [...range.rows.values()];
+    elements.push(...rows);
+    const first = rows[0], last = rows[rows.length - 1];
+    const stop = (o, x, r) => list.push({o, x, k: r.k, v: r.v, y0: r.y0, y1: r.y1, gap: true});
+    stop(range.a, first.x0, first); stop(range.b, last.x1, last);
+    if (!ws[first.k].t) {
+      const math = mathSpan(text, range.a);
+      if (math && math.s === range.a && math.e === range.b) {
+        stop(math.a, first.x0, first); stop(math.b, last.x1, last);
+      }
+    }
+  }
+  if (!G.length || (!disp && !item)) return;
   // (by source offset: a display's or an item's glyphs found by bisection; only the source this
   // page shows is scanned -- a long document's other displays cost nothing)
   G.sort((u, w) => u.so - w.so);
@@ -2239,6 +2389,8 @@ function paintCaret() {
 function dropEcho() { PV.caretStale = false; }
 
 function setCaret(offset, p, keepAnchor) {
+  if (PV.fb?.hover) formulaHide();
+  clearTimeout(PV.tipT); PV.tipSeq = (PV.tipSeq || 0) + 1;
   endComp();
   PV.caret = {offset, p, file: S.file};
   PV.autoFmt = null;   // (the caret moved: Backspace no longer undoes an auto list -- autoList sets it after)
@@ -2498,6 +2650,24 @@ async function offsetAt(e, allowRemote) {
   for (const s of pageStops(h.pg)) {
     if (s.disp && h.y >= s.disp.y0 && h.y <= s.disp.y1 && h.x > s.disp.xc + SP_PER_BP && h.x <= s.disp.xr + 4 * SP_PER_BP) return {offset: s.o, p: h.p, near: {p: h.p, x: s.x, v: s.v}};
   }
+  const element = elementAt(h, true);
+  if (element) {
+    const right = h.x > (element.x0 + element.x1) / 2;
+    let offset = right ? element.b : element.a;
+    if (!ws[element.k].t && (h.x < element.x0 || h.x > element.x1)) {
+      const math = mathSpan(docText(), element.a);
+      if (math && math.s === element.a && math.e === element.b) offset = right ? math.b : math.a;
+    }
+    const field = fieldSpan(docText(), element.a, element.b);
+    return {offset: field ? field.b : offset, anchor: field?.a, p: h.p,
+      near: {p: h.p, x: right || field ? element.x1 : element.x0, v: element.v}};
+  }
+  const formula = formulaRowAt(h);
+  if (formula) {
+    const st = formulaAt(h)?.st;
+    const offset = st && st.o >= formula.span.s && st.o <= formula.span.e ? st.o : formula.so;
+    return {offset, p: h.p, near: {p: h.p, x: h.x, v: formula.v}};
+  }
   const el = emptyLineAt(h);
   if (el) return el;
   const k = wordNear(h.pg, h.x, h.y);
@@ -2607,7 +2777,8 @@ function showOld(H) {
 }
 
 async function hoverChange(e) {
-  if (PV.lastKey && performance.now() - PV.lastKey < 800) return;   // not while typing
+  if (PV.fb && PV.fb.editing) return;
+  if (e.target.closest('.fbox')) { clearTimeout(PV.tipT); PV.tipSeq++; return; }
   if (PV.dragging || e.buttons) return;
   clearTimeout(PV.tipT);
   const seq = PV.tipSeq = (PV.tipSeq || 0) + 1;   // (a later move: this one's answers not shown)
@@ -2615,6 +2786,25 @@ async function hoverChange(e) {
     const c = await changeAt(e);
     if (seq !== PV.tipSeq) return;
     if (c) { tip(c.range ? (c.mixed ? '<b>Changed in these commits</b>, and since' : showOld(c.hunk)) : showOld(c.hunk) + '<div class="hint">Right-click to undo this change</div>', e); return; }
+    const h = await hit(e);
+    if (seq !== PV.tipSeq || PV.dragging || PV.fb?.editing || PV.cb) return;
+    if (h && !h.gap) {
+      const row = elementAt(h), formula = formulaRowAt(h), text = docText();
+      const f = formula?.span || (row && {a: row.a, s: row.a, e: row.b, b: row.b});
+      const st = formula || (row && {...row, x: row.x0});
+      if (f && st) {
+        if (PV.fb?.a !== f.a || PV.fb.p !== h.p) {
+          formulaHide();
+          const box = PV.fb = formulaBox(h.p, f, st);
+          if (box) {
+            box.hover = true; box.field = f.s === f.a;
+            formulaView(box, text, 0);
+          }
+        }
+        tip(null); return;
+      }
+    }
+    leaveElement();
     // (else, after a moment more: the LaTeX of a title, a formula, a citation...)
     PV.tipT = setTimeout(async () => {
       const src = PV.fb && PV.fb.box.isConnected ? null : await latexAt(e);
@@ -2876,46 +3066,75 @@ async function dblClick(e) {
 // box until the caret leaves the formula.
 
 // the formula around offset o of text: {a, b: the whole (delimiters too), s, e: its LaTeX}, or null
-function mathSpan(text, o) {
-  const ps = text.lastIndexOf('\n\n', o - 1) + 1;
-  let open = -1, kind = null;
-  for (let i = ps; i < o; i++) {
-    const c = text[i];
-    if (c === '%') { const e = text.indexOf('\n', i); if (e < 0 || e >= o) break; i = e; continue; }
-    if (c === '\\') {
-      const d = text[i + 1];
-      if ((d === '(' || d === '[') && open < 0) { open = i; kind = d; }
-      else if ((d === ')' && kind === '(') || (d === ']' && kind === '[')) { open = -1; kind = null; }
-      i++;
+// Closed and unfinished formulas, indexed once per document revision. Literal regions
+// share the same scan so a printed command or dollar in verbatim cannot become an editor.
+let mathIndex;
+function formulaIndex(text) {
+  if (mathIndex?.text === text) return mathIndex;
+  const spans = [], literals = [];
+  const tokens = /%[^\n]*|\\(?:begin|end)\s*\{[^{}\n]+\}|\\verb\*?(?![A-Za-z@])|\\[A-Za-z@]+|\\[\s\S]|[{}$]|\n[ \t]*\n/g;
+  let active;
+  const finish = (e, b, closed) => {
+    spans.push({a: active.a, s: active.s, e, b, closed});
+    active = null;
+  };
+  for (let m; (m = tokens.exec(text));) {
+    const token = m[0], a = m.index;
+    if (token[0] === '%') { literals.push({s: a, e: tokens.lastIndex - 1}); continue; }
+    if (/^\\verb\*?$/.test(token)) {
+      const delim = text[tokens.lastIndex];
+      if (!delim || /\s/.test(delim)) continue;
+      const nl = text.indexOf('\n', tokens.lastIndex), z = text.indexOf(delim, tokens.lastIndex + 1);
+      tokens.lastIndex = z >= 0 && (nl < 0 || z < nl) ? z + 1 : nl < 0 ? text.length : nl;
+      literals.push({s: a, e: tokens.lastIndex - 1}); continue;
+    }
+    const env = /^\\(begin|end)\s*\{([^}]+)\}$/.exec(token);
+    if (env && env[1] === 'begin' && (VERB_ENV.test(env[2]) || env[2] === 'comment')) {
+      const close = '\\end{' + env[2] + '}', z = text.indexOf(close, tokens.lastIndex);
+      tokens.lastIndex = z < 0 ? text.length : z + close.length;
+      literals.push({s: a, e: tokens.lastIndex - 1}); continue;
+    }
+    if (token[0] === '\n') {
+      if (active && !active.env) finish(a, a, false);
       continue;
     }
-    if (c === '$') {
-      const dd = text[i + 1] === '$';
-      if (open < 0) { open = i; kind = dd ? '$$' : '$'; }
-      else if (kind === '$' || kind === '$$') { open = -1; kind = null; }
-      if (dd) i++;
+    if (active) {
+      if (token === '{') { active.depth++; continue; }
+      if (token === '}') { active.depth = Math.max(0, active.depth - 1); continue; }
+      // An inline formula inside a text argument belongs to the enclosing equation's source.
+      if (active.depth) continue;
+      if (token === '$' && active.close === '$$' && text[tokens.lastIndex] === '$') {
+        tokens.lastIndex++; finish(a, tokens.lastIndex, true);
+      } else if (active.env ? env?.[1] === 'end' && env[2] === active.env : token === active.close) {
+        finish(a, tokens.lastIndex, true);
+      }
+    } else {
+      let close, name;
+      if (env?.[1] === 'begin' && MATH_ENVS.test(env[2])) name = env[2];
+      else if (token === '$') { close = '$'; if (text[tokens.lastIndex] === '$') { close = '$$'; tokens.lastIndex++; } }
+      else if (token === '\\(') close = '\\)';
+      else if (token === '\\[') close = '\\]';
+      if (name || close) active = {a, s: tokens.lastIndex, env: name, close, depth: 0};
     }
   }
-  if (open >= 0) {
-    const close = {'$': '$', '$$': '$$', '(': '\\)', '[': '\\]'}[kind], s = open + (kind === '$' ? 1 : 2);
-    for (let e = s; e < text.length; e++) {
-      if (text.startsWith(close, e)) return {a: open, s, e, b: e + close.length};
-      if (text[e] === '\\') e++;
-      else if (text[e] === '\n' && text[e + 1] === '\n') return null;   // (not closed in its paragraph)
-    }
-    return null;
+  if (active) finish(text.length, text.length, false);
+  return mathIndex = {text, spans, literals};
+}
+
+function rangeAtOffset(ranges, o) {
+  let lo = 0, hi = ranges.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (ranges[mid].e < o) lo = mid + 1;
+    else hi = mid;
   }
-  // a math environment (equation, align, ...): the innermost open at o
-  const env = [], re = /\\(begin|end)\{([^}]*)\}/g;
-  re.lastIndex = Math.max(0, o - 20000);
-  for (let x; (x = re.exec(text)) && x.index < o;) {
-    if (x[1] === 'begin') env.push({name: x[2], a: x.index, s: x.index + x[0].length});
-    else { const k = env.map(v => v.name).lastIndexOf(x[2]); if (k >= 0) env.length = k; }
-  }
-  const top = env[env.length - 1];
-  if (!top || !MATH_ENVS.test(top.name)) return null;
-  const end = '\\end{' + top.name + '}', e = text.indexOf(end, o);
-  return e < 0 ? null : {a: top.a, s: top.s, e, b: e + end.length};
+  const r = ranges[lo];
+  return r && r.s <= o ? r : null;
+}
+
+function mathSpan(text, o) {
+  const r = rangeAtOffset(formulaIndex(text).spans, o);
+  return r?.closed ? r : null;
 }
 
 // a reference's or a citation's command, exactly text a..b (spaces around it aside): {a, s, e, b} as
@@ -2928,6 +3147,36 @@ function fieldSpan(text, a, b) {
   return m && FIELD_CMD.test(m[1]) && !/^(?:url|href|footnotemark)$/.test(m[1]) ? {a, s: a, e: b, b} : null;
 }
 // the formula under a mouse hit {p, pg, x, y}: its span (mathSpan) and the stop clicked, or null
+function elementAt(h, includeMargins = false) {
+  pageStops(h.pg);
+  const rows = h.pg.stops.elements.filter(r => h.y >= r.y0 && h.y <= r.y1);
+  const direct = rows.find(r => h.x >= r.x0 && h.x <= r.x1);
+  if (direct || !includeMargins) return direct;
+  const ws = pageWords(h.pg);
+  let nearest, distance = Infinity;
+  for (const r of rows) {
+    const dx = Math.max(r.x0 - h.x, h.x - r.x1);
+    if (!ws[r.k].t && dx < distance && dx <= r.y1 - r.y0) { nearest = r; distance = dx; }
+  }
+  return nearest;
+}
+function formulaRowAt(h) {
+  // Pointer events can report integer CSS pixels even for subpixel accent strokes.
+  const pad = 1 / pageScale(h.p);
+  const hits = h.pg.stops.formulas.filter(r => h.x >= r.x0 - pad && h.x <= r.x1 + pad && h.y >= r.y0 - pad && h.y <= r.y1 + pad);
+  if (hits.length <= 1) return hits[0];
+  // Tall fractions on adjacent lines can have overlapping line boxes. Prefer the actual ink.
+  let best, distance = Infinity, middle = Infinity;
+  for (const row of hits) {
+    for (const g of row.ink.length ? row.ink : [row]) {
+      const dx = Math.max(0, g.x0 - h.x, h.x - g.x1), dy = Math.max(0, g.y0 - h.y, h.y - g.y1);
+      const d = dx * dx + dy * dy;
+      const center = Math.abs(h.x - (g.x0 + g.x1) / 2) + Math.abs(h.y - (g.y0 + g.y1) / 2);
+      if (d < distance || (d === distance && center < middle)) { best = row; distance = d; middle = center; }
+    }
+  }
+  return best;
+}
 function formulaAt(h) {
   let best = null, bd = 30 * SP_PER_BP;
   for (const st of pageStops(h.pg)) {
@@ -2937,7 +3186,7 @@ function formulaAt(h) {
   }
   if (!best) return null;
   const sp = mathSpan(docText(), best.o);
-  return sp && Object.assign(sp, {st: best});
+  return sp && {...sp, st: best};
 }
 
 // the box for formula sp (mathSpan) on page p, under its stops near st ({x, y0, y1, v}): PV.fb
@@ -2991,6 +3240,17 @@ function formulaBox(p, sp, st) {
         add(line, op.h, op.h + op.w, op.v - op.ht, op.v, op.v);
       }
     }
+    // For atomic commands use their ink. Neighbouring words can share a source boundary.
+    const elementRows = pg2.stops.elements.filter(r => r.a === f.s && r.b === f.s + f.len && near(r.v));
+    if (elementRows.length) {
+      rows.clear();
+      for (const r of elementRows) add(ws[r.k].line, r.x0, r.x1, r.y0, r.y1, r.v);
+    }
+    const formulaRows = pg2.stops.formulas.filter(r => r.span.a === a && near(r.v));
+    if (formulaRows.length) {
+      rows.clear();
+      for (const row of formulaRows) add(lineOf(ws[row.k]), row.x0, row.x1, row.y0, row.y1, row.v);
+    }
     const real = rows.size > 0;
     if (!real) {
       if (!first) return;
@@ -3008,19 +3268,15 @@ function formulaBox(p, sp, st) {
     list.forEach((R, i) => Object.assign((i ? f.more[i - 1] : hl).style,
       {left: (R.x0 * k - 3) + 'px', top: (R.y0 * k - 3) + 'px', width: ((R.x1 - R.x0) * k + 6) + 'px', height: ((R.y1 - R.y0) * k + 6) + 'px'}));
     const last = list[list.length - 1];
-    // (the box under the formula's last line, from where that starts; kept on the page: f.keepIn)
-    // (at least 260 px of room: the view's width is its text's, wrapped at the page's edge)
-    // (a new formula's: under it once the page shows it -- till then under the caret's line)
-    if (first || (f.follow && real && PV.hashes[p] !== f.h0)) {
-      Object.assign(box.style, {left: Math.max(4, Math.min(el.clientWidth - 260, last.x0 * k - 6)) + 'px', top: (last.y1 * k + 8) + 'px'}); f.keepIn();
-      if (real && !first) f.follow = false;
-    }
+    f.center = (last.x0 + last.x1) * k / 2;
+    box.style.top = (last.y1 * k + 8) + 'px';
+    f.keepIn();
   };
   // (its right edge on the page as it grows -- the LaTeX box widens with the formula --: else the
   // pages scroll sideways and its end is cut off)
   f.keepIn = () => {
-    const w = box.offsetWidth || 260, l = parseFloat(box.style.left) || 0;
-    if (l + w > el.clientWidth - 4) box.style.left = Math.max(4, el.clientWidth - 4 - w) + 'px';
+    const w = box.offsetWidth;
+    box.style.left = Math.max(4, Math.min(f.center - w / 2, el.clientWidth - w - 4)) + 'px';
   };
   // (the box in the view: a formula near the view's bottom (or top) has its box under it out of sight
   // -- the pages scroll, by as little as shows it (the formula itself kept in view) --; only for a
@@ -3043,7 +3299,7 @@ function formulaBox(p, sp, st) {
   f.replace = () => { clearTimeout(f.again); f.again = setTimeout(() => { if (PV.fb === f) f.place(false); }, 700); };
   el.append(hl, box);
   f.place(true);
-  requestAnimationFrame(() => f.reveal());   // (once its view or LaTeX box is in it)
+  requestAnimationFrame(() => { if (!f.hover) f.reveal(); });   // (once its view or LaTeX box is in it)
   return f;
 }
 
@@ -3064,7 +3320,7 @@ function formulaView(f, text, c) {
   }
   const src = text.slice(f.s, f.s + f.len);
   f.c = Math.max(0, Math.min(src.length, c));
-  f.view.innerHTML = esc(src.slice(0, f.c)) + '<span class="fcar"></span>' + esc(src.slice(f.c));
+  f.view.textContent = src;
   if (f.keepIn) f.keepIn();
 }
 // the character offset in v's text at a mouse event (null: not known)
@@ -3082,11 +3338,11 @@ function viewOffset(v, e) {
 // the caret into the box: its LaTeX edited there, the caret at c
 function formulaEdit(f, c) {
   if (f.editing) return;
-  f.editing = true;
+  f.editing = true; f.hover = false; f.box.classList.add('editing');
   const text = docText(), ta = document.createElement('textarea'), hint = document.createElement('div');
   f.box.textContent = ''; f.view = null;
   ta.value = text.slice(f.s, f.s + f.len); ta.spellcheck = false;
-  ta.setAttribute('aria-label', 'The formula in LaTeX');
+  ta.setAttribute('aria-label', 'LaTeX source');
   hint.className = 'fhint';
   hint.textContent = 'Enter: done · Esc: back to the page · Shift+Enter: new line';
   f.box.append(ta, hint);
@@ -3173,7 +3429,7 @@ function closeFormula(to) {
   f.closing = true;
   formulaHide();
   focusKb();
-  if (f.field) { PV.anchor = null; setCaret(f.s + f.len + f.tail, f.p); return; }   // (a reference's box: after it)
+  if (f.field) { PV.fOff = f.a; PV.anchor = null; setCaret(f.s + f.len + f.tail, f.p); return; }   // (a reference's box: after it)
   // (a new formula left empty: none -- what was there before it back; a $ typed: that $, as text)
   if (f.fresh) { const back = freshDrop(f); if (back !== null) { PV.anchor = null; setCaret(back, f.p, true); return; } }
   if (to === 'page') { PV.fOff = f.a; setCaret(f.s + c, f.p); }
@@ -3181,7 +3437,11 @@ function closeFormula(to) {
 }
 
 // the caret painted: in a formula, its box shown (or brought up to date); else none
+function leaveElement() {
+  if (PV.fb?.hover) { formulaHide(); formulaPeek(); }
+}
 function formulaPeek() {
+  if (PV.fb?.hover && PV.fb.box.isConnected) return;
   if (PV.fb && PV.fb.editing) { if (PV.fb.box.isConnected) return; formulaHide(); }   // (the pages laid out again under it)
   if (PV.cb) { formulaHide(); return; }   // (a command's box open there: not this one too)
   // (a reference, a citation selected -- a click on it --: its LaTeX in the box, Enter to edit it)
@@ -3194,13 +3454,23 @@ function formulaPeek() {
   }
   const f = PV.fb;
   const o = PV.caret && PV.caret.file === S.file && PV.cd && !selRange() ? PV.caret.offset : -1;
-  const text = o >= 0 ? docText() : null, sp = o >= 0 ? mathSpan(text, o) : null;
+  const text = o >= 0 ? docText() : null;
+  let sp = o >= 0 ? mathSpan(text, o) : null;
+  if (!sp && o >= 0) {
+    const pg = pageNow(PV.hashes[PV.cd.p]);
+    if (pg) {
+      pageStops(pg);
+      const r = pg.stops.elements.find(row => row.a === o) || pg.stops.elements.find(row => row.b === o);
+      if (r) sp = {a: r.a, s: r.a, e: r.b, b: r.b};
+    }
+  }
   if (!sp || o < sp.s || o > sp.e) { PV.fOff = null; formulaHide(); return; }
   if (PV.fOff === sp.a) { formulaHide(); return; }
   if (f && (f.a !== sp.a || f.p !== PV.cd.p || !f.el.isConnected)) formulaHide();   // (another formula, page; the pages laid out again)
   let g = PV.fb;
   if (!g) { g = PV.fb = formulaBox(PV.cd.p, sp, {x: PV.cd.x, y0: PV.cd.y0, y1: PV.cd.y1, v: PV.cd.v}); if (!g) return; }
   else if (g.s !== sp.s || g.len !== sp.e - sp.s) { g.s = sp.s; g.len = sp.e - sp.s; g.tail = sp.b - sp.e; g.replace(); }
+  g.field = sp.s === sp.a;
   formulaView(g, text, o - sp.s);
 }
 
@@ -3869,7 +4139,7 @@ function newFormulaBox(cd, sp, fresh) {
   const f0 = PV.fb;
   if (f0 && f0.editing) closeFormula('after'); else if (f0) formulaHide();
   const f = PV.fb = formulaBox(cd.p, sp, {x: cd.x, y0: cd.y0, y1: cd.y1, v: cd.v}); if (!f) return;
-  f.follow = true; f.h0 = PV.hashes[cd.p]; f.fresh = fresh;
+  f.fresh = fresh;
   formulaEdit(f, sp.e - sp.s);
   if (fresh.dollar) { const h = f.box.querySelector('.fhint'); if (h) h.textContent = 'Enter or $: done · $$: a display · Esc with nothing typed: a $ sign'; }
 }
@@ -4354,6 +4624,11 @@ async function lineTarget(dir, edge) {
     return ei >= 0 ? ei : best.o;
   }
   if (edge) {
+    const place = await placeOf(PV.caret.offset, PV.cd && PV.cd.p);
+    if (place && !pageWords(place.pg)[place.k]?.t) {
+      const stops = pageStops(place.pg).filter(s => s.k === place.k);
+      if (stops.length) return (edge < 0 ? stops[0] : stops[stops.length - 1]).o;
+    }
     const pos = await posOf(PV.caret.offset, PV.cd && PV.cd.p); if (!pos) return null;
     const pg = pos.pg, ws = pageWords(pg), g = xyOf(pg, pos.k, pos.c);
     // (End on a displayed formula's line: after the display -- blockStops)
@@ -5309,7 +5584,7 @@ async function keyDown(e) {
     case 'Delete': e.preventDefault(); if (selRange()) deleteSel(); else pageDeleteKey(1); return;
     case 'Enter':
       e.preventDefault();
-      if (PV.fb && PV.fb.field && !PV.fb.editing && !e.shiftKey) { formulaEdit(PV.fb, PV.fb.len); return; }   // (a reference selected: its LaTeX edited in its box)
+      if (PV.fb && !PV.fb.editing && !e.shiftKey) { formulaEdit(PV.fb, PV.fb.c); return; }   // (a reference selected: its LaTeX edited in its box)
       if (pageEnterKey(e.shiftKey)) return;   // (a new paragraph, item, row: as a word processor)
       if (!selRange() && !e.shiftKey) formulaPeek();   // (the box for the formula the caret is in now)
       if (PV.fb && !PV.fb.editing && !selRange() && !e.shiftKey) {   // (into the formula's box: the formula as the text is now)
@@ -5397,29 +5672,7 @@ function extraSpace(text, o) { return /\s/.test(text.slice(o - 1, o)) || /[ \t]/
 // paragraph before it, outside comments; or inside a math environment)
 const MATH_ENVS = /^(equation|align|alignat|flalign|gather|multline|eqnarray|math|displaymath)\*?$/;
 function inMath(text, o) {
-  const ps = text.lastIndexOf('\n\n', o - 1) + 1;
-  let m = false;
-  for (let i = ps; i < o; i++) {
-    const c = text[i];
-    if (c === '%') { const e = text.indexOf('\n', i); if (e < 0 || e >= o) break; i = e; continue; }
-    if (c === '\\') {
-      const d = text[i + 1];
-      if (d === '(' || d === '[') m = true;
-      else if (d === ')' || d === ']') m = false;
-      i++;
-      continue;
-    }
-    if (c === '$') { m = !m; if (text[i + 1] === '$') i++; }
-  }
-  if (m) return true;
-  // (the innermost environment open at o, within the last 20000 characters)
-  const open = [], re = /\\(begin|end)\{([^}]*)\}/g;
-  re.lastIndex = Math.max(0, o - 20000);
-  for (let x; (x = re.exec(text)) && x.index < o;) {
-    if (x[1] === 'begin') open.push(x[2]);
-    else { const k = open.lastIndexOf(x[2]); if (k >= 0) open.length = k; }
-  }
-  return open.length > 0 && MATH_ENVS.test(open[open.length - 1]);
+  return !!rangeAtOffset(formulaIndex(text).spans, o);
 }
 
 // a formula at the caret: the selection made one (\(..\)); nothing selected, \(x\) with the x
@@ -5447,6 +5700,15 @@ function bindPages() {
   const kb = $('#pkb');
   if (!kb.dataset.bound) {
   kb.dataset.bound = '1';
+  // A pointer preview can be opened before the page has a text caret.
+  document.addEventListener('keydown', (e) => {
+    const f = PV.fb;
+    if (!f?.hover || !f.box.isConnected || (e.target !== document.body && e.target !== kb)) return;
+    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing) {
+      e.preventDefault(); e.stopPropagation(); formulaEdit(f, f.c);
+    } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); leaveElement(); }
+    else leaveElement();
+  }, true);
   kb.addEventListener('keydown', keyDown);
   kb.addEventListener('input', onInput);
   kb.addEventListener('compositionstart', () => { PV.composing = true; clearTimeout(PV.compT); PV.compT = null; });
@@ -5474,7 +5736,7 @@ function bindPages() {
   box.addEventListener('pointermove', touchMove, {passive: true});
   box.addEventListener('pointerup', touchUp); box.addEventListener('pointercancel', touchUp);
   box.addEventListener('scroll', () => { if (PV.lp) { clearTimeout(PV.lp.t); PV.lp = null; } }, {passive: true});
-  box.addEventListener('mouseleave', () => { clearTimeout(PV.tipT); tip(null); });
+  box.addEventListener('mouseleave', () => { clearTimeout(PV.tipT); PV.tipSeq++; leaveElement(); tip(null); });
   box.addEventListener('scroll', () => { tip(null); if (window.visualViewport && visualViewport.scale > 1.05) rezoom(); });
   if (window.visualViewport) {
     visualViewport.addEventListener('resize', rezoom); visualViewport.addEventListener('scroll', rezoom);

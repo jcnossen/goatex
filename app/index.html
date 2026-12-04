@@ -82,7 +82,9 @@
   .pg .fbox textarea { display:block; box-sizing:border-box; border:none; outline:none; resize:none; font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; color:#1d1d1f; background:transparent; padding:2px 4px; }
   .pg .fbox .fview { font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; color:#1d1d1f; padding:2px 4px; white-space:pre-wrap;
     min-width:120px; max-width:min(640px, 90vw); max-height:220px; overflow:auto; cursor:text; }
-  .pg .fbox .fcar { display:inline-block; width:0; height:1.2em; margin:0 -1px; border-left:2px solid #3b7ddd; vertical-align:-0.25em; }
+  .pg .fbox:not(.cbox) { width:max-content; max-width:calc(100% - 8px); box-sizing:border-box; }
+  .pg .fbox:not(.editing):not(.cbox) { background:#f1f2f4; border:0; box-shadow:none; }
+  .pg .fbox textarea { max-width:100%; }
   .pg .fbox .fhint { font:11px system-ui,sans-serif; color:#888; padding:2px 4px 0; }
   /* a LaTeX command typed on the pages: its name, the commands (or labels) that fit under it (preview.js, cmdBox) */
   .pg .cbox { min-width:260px; max-width:460px; }
@@ -518,6 +520,7 @@ async function showClaude() {
 const S = {repo: null, info: null, file: null, view: null, doc: null, sending: false, pending: false,
            poll: null, saveT: null, sendT: null, curT: null, lastPara: null, lastSeen: -1, afterLoad: null};
 const BIN = /\.(png|jpe?g|gif|pdf|eps|svg|zip|gz|tar|ico|webp|tiff?|ps|mp4|mov)$/i;
+const ICON_REFERENCE = `<svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 25V7a3 3 0 0 1 3-3h14v11M7 25a3 3 0 0 1 3-3h5M7 25a3 3 0 0 0 3 3h7M12 9h8M12 13h6M24 18v10M19 23h10"/></svg>`;
 const ICON_DOC = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="3" width="18" height="26" rx="2"/><path d="M11 9h10M11 13h10M11 17h10M11 21h6"/></svg>`;
 const ICON_FILES = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 8a2 2 0 0 1 2-2h7l3 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
 const narrow = () => window.matchMedia('(max-width: 700px)').matches;
@@ -568,7 +571,7 @@ function layout(file) {
     <span class="sep"></span>` : textOnly ? `<button class="vbtn" disabled title="Only for a LaTeX document: ${esc(file)} is shown as text">${ICON_DOC}Document</button>
     <button class="vbtn" disabled title="Only for a LaTeX document: ${esc(file)} is shown as text">${ICON_SPLIT}Split</button>
     <span class="sep"></span>` : ''}
-    ${(withDoc || /\.bib$/i.test(file || '')) ? '<button class="btn small" id="addref" type="button" disabled>Add reference</button>' : ''}
+    ${(withDoc || /\.bib$/i.test(file || '')) ? `<button class="vbtn" id="addref" type="button" title="Look up a paper and add it to the bibliography" disabled>${ICON_REFERENCE}Add reference</button>` : ''}
     <span class="stat basebar" id="pbase" style="display:none"></span>
     <span class="stat muted" id="pstat"></span>
     <span class="sp"></span>

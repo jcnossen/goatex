@@ -68,7 +68,7 @@ const LT = {
     this.stop(keepPdf);
     if (!this.enabled()) return;
     if (!fresh) this.restarts = 0;
-    this.fetchedN = 0;
+    this.fetchedN = 0; this.diagnostic = '';
     this.docFor = doc; this.held = []; this.workerVer = {}; this.vdelta = new URLSearchParams(location.search).get('vdelta') === '1';
     this.w = new Worker('/static/texworker.js', {type: 'module'});
     this.texts = {};
@@ -338,7 +338,7 @@ const LT = {
       // (the watchdog also for this first run: TeX may not finish on the text as it is)
       if (!this.coldDone && !this.dogT) { this.dogRun = 0; this.dogT = setTimeout(() => this.dogCheck(), 15000); }
       GTX.mark('local-ready', m);
-      $('#pstat').textContent = `TeX in the browser · ready`;
+      $('#pstat').textContent = this.diagnostic || 'TeX in the browser · ready';
       $('#pstat').title = `files ${m.load_ms} ms, first run ${m.run_ms} ms, ${m.checkpoints} checkpoints, ${m.mem_mb} MB`;
       this.warmCache();
       // edits made meanwhile went to the server: the worker typesets the text as it is now
@@ -356,7 +356,7 @@ const LT = {
     if (m.type === 'cold') {
       this.refetch();
       // (the first run's rerun for cross-references ends as 'cold' too: its status line done)
-      if (this.ready) $('#pstat').textContent = `TeX in the browser · ready`;
+      if (this.ready && !this.seq && !m.status) $('#pstat').textContent = 'TeX in the browser · ready';
     }
     if (m.type === 'page' || m.type === 'done' || m.type === 'cold') {
       const run = m.run || 0, text = this.texts[run];
@@ -369,7 +369,11 @@ const LT = {
         this.lastShown = run;
         $('#pstat').textContent = `page ${m.n} · ${Math.round(performance.now() - this.t0)} ms`;
       }
-      if (m.type === 'done') $('#pstat').textContent = `complete · ${m.ms} ms`;
+      if (run === this.seq && m.type !== 'page') {
+        this.diagnostic = m.status ? 'TeX error · ' + (m.diagnostic || 'Check the LaTeX source') : '';
+        if (this.diagnostic || m.type === 'done')
+          $('#pstat').textContent = this.diagnostic || `complete · ${m.ms} ms`;
+      }
       const kind = m.type === 'page' ? 'preview' : 'done';
       if (text === undefined && run) return;
       pvOnView({view: 0, kind, pages: m.n, hashes: m.hashes, srcb: m.srcb, status: m.status, srcPath: this.paths && this.paths[run], dl: m.dl || {}, text, at: this.textAt && this.textAt[run],
