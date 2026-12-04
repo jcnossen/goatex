@@ -48,6 +48,11 @@ Each expression below has its own pointer and keyboard test. The browser points 
 - The standalone `$\sim$` fixture checks four distinct horizontal stops and vertical entry from both neighboring paragraphs. It also checks two neighboring math symbols, whole-command selection for `\cite{ref}` and `\citep[see][p.~4]{ref,other}`, preview and edit styling, literal dollars in comments and verbatim text, and creation of a new inline fraction with Alt+=. [Element regressions](tests/element_workflows.cjs)
 - Add reference searches Crossref without signing in. The online smoke test performs a title search, looks up a known DOI and reads back the BibTeX record from the local project. Classic BibTeX rendering and resolved citations have a separate offline fixture. [Crossref lookup](tests/reference_lookup.cjs) · [BibTeX rendering](tests/latex_authoring.cjs)
 
+- Reopening a citation keeps one editing caret. The browser test adds an uncited BibTeX entry by title, completes a partial citation key, selects a live OpenAlex suggestion, and verifies that the original citation notes and the project bibliography survive the change. Add reference also suggests titles as you type. Recent public searches are cached for the life of the tab. [Citation re-entry](tests/citation_reentry.cjs)
+- The boundary suite traverses generated headings, numbering and cross-references, attempts edits on generated text, and checks that nearby source-backed text remains editable. [Caret boundaries](tests/caret_boundaries.cjs)
+
+- Typing `\includegraphics{` in Document or Split can temporarily stop TeX. The browser test checks that previously typeset pages stay visible, completing the filename renders the graphic, and a subsequent successful edit can shorten the document. [Incomplete image commands](tests/incomplete_graphics.cjs)
+
 ## Templates and limits
 
 Article, Two-column, Preprint, Beamer, Letter, Optica, Science, Springer and PNAS each go through New paper, a Split edit inserting `\textit{Quasar}`, rendering, saving and reopening. The templates also exercise `\address`, `\affil`, `\and`, `\bigskip`, `\closing`, `\columnwidth`, `\normalsize`, `\onehalfspacing`, `\opening`, `\parbox`, `\signature`, `\string`, `\textwidth`, `\thanks`, `\titlepage` and `\usetheme`, along with the `letter` environment. These checks cover each shipped template as a whole. [Template tests](tests/template_workflows.cjs)
@@ -56,7 +61,7 @@ The inventory covers the named commands, environments, templates and editing rou
 
 ## Reproducing the audit
 
-Point `GOATEX_URL` at a running editor with browser TeX assets, and make the Playwright package and its Chromium installation available to Node. Set `PLAYWRIGHT_MODULE` to an absolute module path if Playwright is installed outside the project. Each suite uses temporary browser storage. The Crossref suite also needs internet access.
+Point `GOATEX_URL` at a running editor with browser TeX assets, and make the Playwright package and its Chromium installation available to Node. Set `PLAYWRIGHT_MODULE` to an absolute module path if Playwright is installed outside the project. Each suite uses temporary browser storage. Paper lookup tests use the internet. Set `SKIP_ONLINE=1` to run the project-only portion of the citation re-entry suite.
 
 ```sh
 node tests/command_picker.cjs
@@ -66,4 +71,7 @@ node tests/text_symbol_workflows.cjs
 node tests/latex_authoring.cjs
 node tests/template_workflows.cjs
 node tests/reference_lookup.cjs
+node tests/citation_reentry.cjs
+node tests/caret_boundaries.cjs
+node tests/incomplete_graphics.cjs
 ```

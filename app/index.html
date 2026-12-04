@@ -86,6 +86,12 @@
   .pg .fbox:not(.editing):not(.cbox) { background:#f1f2f4; border:0; box-shadow:none; }
   .pg .fbox textarea { max-width:100%; }
   .pg .fbox .fhint { font:11px system-ui,sans-serif; color:#888; padding:2px 4px 0; }
+  .pg .citechoices { width: min(320px, 70vw); }
+  .pg .citechoices input { box-sizing:border-box; width:100%; margin-top:5px; padding:4px; }
+  .pg .citeresults { max-height:150px; overflow:auto; }
+  .pg .citeresults button { display:block; width:100%; padding:4px; border:0; background:transparent; color:inherit; text-align:left; cursor:pointer; }
+  .pg .citeresults button:is(:hover,:focus-visible) { background:#e3edfc; }
+  .pg .citeresults small { display:block; }
   /* a LaTeX command typed on the pages: its name, the commands (or labels) that fit under it (preview.js, cmdBox) */
   .pg .cbox { min-width:260px; max-width:460px; }
   .pg .cbox input { display:block; width:100%; box-sizing:border-box; border:none; outline:none; font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; color:#1d1d1f; background:transparent; padding:2px 4px; }
@@ -242,11 +248,11 @@
   <form>
     <h2 id="reftitle">Add reference</h2>
     <label>Reference source <select name="method">
-      <option value="search">Search Crossref</option><option value="bibtex">Paste BibTeX</option><option value="manual">Enter details</option>
+      <option value="search">Search online</option><option value="bibtex">Paste BibTeX</option><option value="manual">Enter details</option>
     </select></label>
     <section data-ref-mode="search">
       <label>Paper title, author, citation or DOI <input name="query" type="search" autocomplete="off"></label>
-      <button type="button" class="btn" name="search">Search</button>
+      <button type="button" class="btn" name="search">Search Crossref</button>
       <div class="refresults"></div>
     </section>
     <section data-ref-mode="bibtex" hidden><label>BibTeX entry <textarea name="record" rows="8" spellcheck="false"></textarea></label></section>

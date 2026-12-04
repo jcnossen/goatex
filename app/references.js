@@ -98,7 +98,85 @@ const References = (() => {
     }
     return text+(text && !text.endsWith('\n')?'\n':'')+(text.trim()?'\n':'')+ref.text+'\n';
   }
-  async function open() {
+  // Bibliographies linked by the active document, including papers that have not been cited yet.
+  async function projectEntries() {
+    const repo=S.repo, main=docs().includes(S.file)?S.file:S.doc, file=S.file;
+    if (!main) return [];
+    const active=docText(), root=main===file?active:(await read(repo,main)).content;
+    const entries=docCites(visible(root),''), paths=new Set();
+    for (const m of visible(root).matchAll(/\\(bibliography|addbibresource)\s*(?:\[[^\]]*\]\s*)?\{([^{}]*)\}/g)) {
+      for (const n of m[1]==='bibliography'?m[2].split(','):[m[2]]) paths.add(bibPath(main,n.trim()));
+    }
+    await Promise.all([...paths].map(async path=>{
+      const content=(await read(repo,path,true)).content, re=/^[ \t]*@(\w+)\s*[{(]\s*([^,\s]+)\s*,/gmi;
+      const headers=[...content.matchAll(re)];
+      for (const [i,m] of headers.entries()) {
+        if (!validKey.test(m[2]) || /^(comment|string|preamble)$/i.test(m[1])) continue;
+        const fields=bibFields(content.slice(m.index,headers[i+1]?.index ?? content.length));
+        entries.push({key:m[2],what:[fields.title,fields.author,fields.year].filter(Boolean).join(' · ').replace(/[{}]/g,'')});
+      }
+    }));
+    return entries;
+  }
+
+  // Cache public autocomplete responses in this tab. Existing suggestions filter locally
+  // on every keystroke while a quiet period coalesces requests for the latest prefix.
+  const queries=new Map();
+  let pausedUntil=0;
+  function typeahead(input, show) {
+    let timer, request;
+    const normalize=s=>s.trim().replace(/\s+/g,' ').toLowerCase();
+    function cancel() { clearTimeout(timer); request?.abort(); }
+    function update() {
+      cancel();
+      const q=normalize(input.value);
+      if (q.length<3 || q.length>200 || /^(?:https?:|doi:|10\.\d)/i.test(q)) {show([],'');return;}
+      if (queries.has(q)) {show(queries.get(q),'');return;}
+      const matches=new Map(), words=q.split(' ');
+      for (const papers of queries.values()) for (const p of papers) {
+        if (words.every(w=>(p.title+' '+p.detail).toLowerCase().includes(w))) matches.set(p.id,p);
+      }
+      const cached=[...matches.values()].slice(0,8);
+      show(cached,'');
+      timer=setTimeout(async()=>{
+        if (Date.now()<pausedUntil) {show(cached,'Paper suggestions are rate-limited. Try again shortly.');return;}
+        const active=request=new AbortController();
+        try {
+          const resp=await fetch('https://api.openalex.org/autocomplete/works?'+new URLSearchParams({q}),{signal:active.signal,credentials:'omit',referrerPolicy:'no-referrer'});
+          if (resp.status===429) {
+            pausedUntil=Date.now()+1000*(Number(resp.headers.get('Retry-After')) || 30);
+            throw Error('Paper suggestions are rate-limited. Try again shortly.');
+          }
+          if (!resp.ok) throw Error('Paper suggestions are unavailable.');
+          const data=await resp.json();
+          const papers=(data.results||[]).map(r=>({id:String(r.short_id || r.id).split('/').pop(),
+            title:r.display_name || '',detail:r.hint || ''})).filter(p=>/^W\d+$/.test(p.id) && p.title).slice(0,8);
+          if (active.signal.aborted) return;
+          queries.set(q,papers);
+          if (queries.size>128) queries.delete(queries.keys().next().value);
+          show(papers,papers.length?'':'No matching papers.');
+        } catch(e) {if (!active.signal.aborted) show(cached,e.message || 'Paper suggestions are unavailable.');}
+      },250);
+    }
+    input.addEventListener('input',update);
+    return {update,cancel,dispose(){cancel();input.removeEventListener('input',update);}};
+  }
+  function paperButton(p,choose) {
+    const b=document.createElement('button'), title=document.createElement('strong'), detail=document.createElement('small');
+    b.type='button'; title.textContent=p.title; detail.textContent=p.detail;
+    b.append(title,detail); b.onclick=()=>choose(p); return b;
+  }
+  async function openAlexRecord(p,signal) {
+    const r=await fetch('https://api.openalex.org/works/'+p.id,{signal,credentials:'omit',referrerPolicy:'no-referrer'});
+    if (!r.ok) throw Error('Could not retrieve this OpenAlex record.');
+    const w=await r.json(), authors=(w.authorships||[]).map(a=>a.author?.display_name).filter(Boolean);
+    const doi=(w.doi||'').replace(/^https?:\/\/doi\.org\//i,''), journal=w.primary_location?.source?.display_name;
+    const fields=[['title',String(w.display_name || p.title).replace(/<\/?(?:i|b|sub|sup)>/gi,'')],['author',authors.map(n=>literal(n)).join(' and ')],['year',w.publication_year],
+      ['journal',journal],['doi',doi],['url',w.doi || w.id]];
+    const key=p.id.toLowerCase(), type=w.type==='article' && journal?'article':'misc';
+    return '@'+type+'{'+key+',\n'+fields.filter(([,v])=>v).map(([k,v])=>'  '+k+' = {'+(k==='author'?v:literal(String(v)))+'}').join(',\n')+'\n}';
+  }
+  async function open({citation,paper}={}) {
     const d=$('#refdialog'), f=d.querySelector('form').elements;
     const repo=S.repo, file=S.file, view=S.view;
     if (!view || d.open || !file) return;
@@ -111,16 +189,31 @@ const References = (() => {
     const status=d.querySelector('[role=status]'), results=d.querySelector('.refresults');
     d.querySelector('.refplacement').hidden = canCite || bibOnly;
     f.cite.checked=!!canCite; f.cite.parentElement.hidden=!canCite;
+    if (citation) {f.cite.checked=true;f.cite.parentElement.hidden=true;d.querySelector('.refplacement').hidden=true;}
     let request,busy=false;
+    const suggestions=typeahead(f.query,(papers,statusText)=>{
+      request?.abort(); f.search.disabled=false;
+      results.replaceChildren(...papers.map(p=>paperButton(p,pickPaper)));
+      message(statusText || (papers.length?'Select a paper to review its BibTeX.':''));
+    });
+    async function pickPaper(p) {
+      suggestions.cancel(); request?.abort(); request=new AbortController();
+      const signal=request.signal;
+      results.replaceChildren(); message('Getting paper details…');
+      try {
+        const record=await openAlexRecord(p,signal);
+        if (!signal.aborted) {f.method.value='bibtex';panels();f.record.value=record;f.record.focus();}
+      } catch(e) {if (!signal.aborted) message(e.message);}
+    }
     const message=s=>{status.textContent=s;};
     function panels() {
-      request?.abort(); f.search.disabled=false;
+      suggestions.cancel(); request?.abort(); f.search.disabled=false;
       for (const el of d.querySelectorAll('[data-ref-mode]')) el.hidden=el.dataset.refMode!==f.method.value;
       f.save.hidden=f.method.value==='search';
       results.replaceChildren(); message('');
     }
     async function lookup(doi) {
-      request?.abort(); request=new AbortController();
+      suggestions.cancel(); request?.abort(); request=new AbortController();
       const signal=request.signal;
       f.search.disabled=true; results.replaceChildren(); message(doi?'Getting BibTeX…':'Searching Crossref…');
       try {
@@ -171,7 +264,7 @@ const References = (() => {
           if (!endDoc) throw Error('Open the main LaTeX document to set up its bibliography.');
           const inline=/\\end\s*\{thebibliography\}/.exec(tex);
           const bib=/\\bibliography\s*\{([^}]+)\}/.exec(tex), resource=/\\addbibresource(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}/.exec(tex);
-          const cite=f.cite.checked && canCite;
+          const cite=!!citation || (f.cite.checked && canCite);
           let block='', pos=(bib||endDoc).index;
           if (inline && !bib && !resource) {
             if (!ref.formatted) throw Error('This document uses an inline bibliography. Choose Enter details to add an item.');
@@ -198,7 +291,10 @@ const References = (() => {
             else await write(repo,main,root,root.content.slice(0,pos)+block+root.content.slice(pos));
           }
           current();
-          if (cite) changes.unshift({from:offset,insert:cmd});
+          if (citation) {
+            const insert=citation.withKey(ref.key);
+            if (insert!==null) changes.unshift({from:citation.from,to:citation.to,insert});
+          } else if (cite) changes.unshift({from:offset,insert:cmd});
           changes.sort((a,b)=>a.from-b.from);
           if (changes.length) view.dispatch({changes,userEvent:'input'});
           if (LT.w && S.doc) LT.start(S.doc,true);
@@ -212,8 +308,9 @@ const References = (() => {
     d.querySelector('form').onsubmit=e=>{e.preventDefault();add();};
     f.cancel.onclick=()=>{if(!busy)d.close();};
     d.oncancel=e=>{if(busy)e.preventDefault();};
-    d.onclose=()=>request?.abort();
+    d.onclose=()=>{suggestions.dispose();request?.abort();};
     panels(); d.showModal(); f.query.focus();
+    if (paper) pickPaper(paper);
   }
-  return {open};
+  return {open,projectEntries,typeahead,paperButton};
 })();

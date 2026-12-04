@@ -743,7 +743,7 @@ function srcWord(sp, w, text, toks) {
   if (text.charCodeAt(o) === 92) {
     let e = o + 1; while (e < text.length && /[A-Za-z@]/.test(text[e])) e++;
     const name = text.slice(o + 1, e);
-    if (name !== 'href' && name !== 'hyperref' && GEN_CMD.test(name)) return GEN;
+    if (generatedLabel(text,o) || (name !== 'href' && name !== 'hyperref' && GEN_CMD.test(name))) return GEN;
     if (name ? ACCENT.has(name) : /['`^"~=.]/.test(text[o + 1] || '')) return -1;   // (\'Ecole: its letters, by the text)
     srcWord.at = o;
     return CMD;
@@ -1145,13 +1145,10 @@ async function pvOnView(v) {
   await Promise.all(hs.map((h, i) => (PV.hashes[i + 1] !== h && need(i) ? getPage(h) : null)));
   // is it a view of the text as it is now? (decided after the wait: typing may have gone on)
   if (v.text !== undefined && S.view) v.stale = docText() !== v.text;
-  // (a run that failed before the page of the formula being typed in its box came out -- a brace not
-  // closed yet: TeX read on to the end and stopped, the pages from there never shipped --: the pages
-  // shown after its last stay, as while a run is under way, until one gets that far. Else the page,
-  // and the box, would go at such a key. Only while the box is open: a document that always has an
-  // error, shorter after a deletion, loses its last pages as it should)
-  const broken = v.kind === 'done' && v.status && PV.fb && PV.fb.editing && PV.fb.p > hs.length;
-  const n = v.kind === 'done' && !broken ? hs.length : Math.max(PV.pages, hs.length);
+  // An unfinished command can stop TeX before it ships even one page. Keep the
+  // previous pages past that point until a successful current run gives the final count.
+  const complete = v.kind === 'done' && !v.status && !v.stale;
+  const n = complete ? hs.length : Math.max(PV.pages, hs.length);
   const prevN = PV.pages, rebuild = n !== prevN;
   const changed = [], prevPg = {};
   for (let p = 1; p <= hs.length; p++) prevPg[p] = pageNow(PV.hashes[p]);
@@ -1569,18 +1566,95 @@ function pageStops(pg) {
       list.push({o: q + 1, x: w.x1 + size, v: w.v, y0: w.y0, y1: w.y1, k: best, gap: true});   // (gap: a stop between tokens, gapStopAt)
     }
   }
-  const elements = [], formulas = [];
-  if (sp) blockStops(pg, text, ws, al, sp, list, elements, formulas);
+  const elements = [], formulas = [], generated = [];
+  if (sp) blockStops(pg, text, ws, al, sp, list, elements, formulas, generated);
   list.sort((a, b) => a.o - b.o);
-  pg.stops = {text, list, st, elements, formulas};
+  pg.stops = {text, list, st, elements, formulas, generated};
   return list;
+}
+// A class can print several words from the same command or repeat a heading in
+// the contents. Only the glyphs mapped to that command are protected; the
+// user's text inside its arguments and environment retains its ordinary stops.
+const STRUCTURAL_LABEL = /\\(?:(begin|end)\s*\{([^}]+)\}|([A-Za-z]+))/y;
+let theoremText, theoremNames;
+function declaredTheorems(text) {
+  if (theoremText === text) return theoremNames;
+  theoremText = text; theoremNames = new Map();
+  const pre = text.split('\\begin{document}',1)[0].replace(/(^|[^\\])%[^\n]*/g,'$1');
+  for (const m of pre.matchAll(/\\newtheorem\*?\s*\{([^}]+)\}\s*(?:\[[^\]]*\]\s*)?\{([^{}]+)\}/g))
+    theoremNames.set(m[1],m[2]);
+  return theoremNames;
+}
+function generatedLabel(text, o) {
+  if (text[o] !== '\\') return '';
+  STRUCTURAL_LABEL.lastIndex = o;
+  const m = STRUCTURAL_LABEL.exec(text); if (!m) return '';
+  if (m[1] === 'begin') {
+    if (m[2] === 'abstract') return 'abstract heading';
+    if (m[2] === 'thebibliography') return 'bibliography heading';
+    if (/^(?:theorem|lemma|proposition|corollary|definition|remark|proof)$/.test(m[2]) || declaredTheorems(text).has(m[2])) return 'theorem label';
+  }
+  if (m[1] === 'end' && MATH_ENVS.test(m[2])) return 'equation number';
+  const name = m[3];
+  if (name === 'tableofcontents') return 'table of contents';
+  if (name === 'listoffigures' || name === 'listoftables') return 'list of captions';
+  if (name === 'bibliography' || name === 'printbibliography') return 'bibliography';
+  if (name === 'item') return 'list marker';
+  if (name === 'bibitem') return 'bibliography label';
+  if (name === 'footnote' || name === 'footnotemark' || name === 'footnotetext' || name === 'thanks') return 'footnote number';
+  if (name === 'caption' || name === 'captionof') return 'caption label';
+  if (name && SECT_CMD.test(name)) return 'section number';
+  return '';
+}
+function generatedRegions(text, pg, ws, glyphs, stops, out) {
+  const regions = new Map(), owners = new Map();
+  for (const g of glyphs) {
+    if (text[g.so] !== '\\') continue;
+    if (!owners.has(g.so)) owners.set(g.so, generatedLabel(text,g.so));
+    const label = owners.get(g.so);
+    if (!label || rangeAtOffset(formulaIndex(text).literals,g.so)) continue;
+    const key = g.k + ':' + g.so;
+    const region = regions.get(key);
+    if (region) {
+      region.x0 = Math.min(region.x0,g.x0); region.x1 = Math.max(region.x1,g.x1);
+      region.y0 = Math.min(region.y0,g.y0); region.y1 = Math.max(region.y1,g.y1);
+    } else regions.set(key,{...g, o:g.so, label});
+  }
+  for (const region of regions.values()) {
+    out.push(region);
+    if (region.label !== 'theorem label') continue;
+    // The title of a declared theorem sometimes has no source of its own.
+    // Its declared words directly precede the number on the very same line.
+    const env = /^\\begin\s*\{([^}]+)\}/.exec(text.slice(region.o,region.o+200))?.[1];
+    const title = declaredTheorems(text).get(env);
+    if (!title) continue;
+    const words = title.trim().split(/\s+/), first = region.k-words.length;
+    if (first < 0 || !words.every((t,i) => {
+      const w=ws[first+i];
+      return w.line===ws[region.k].line && w.t===t && w.ops.every(op=>op.fi==null);
+    })) continue;
+    for (let k=first;k<region.k;k++) out.push({...ws[k],k,o:region.o,label:region.label});
+  }
+  // Shipout can add a page numeral without reporting a source file at all.
+  // Limit this fallback to the header/footer band, never a body or foreign-file glyph.
+  ws.forEach((w,k) => {
+    if ((w.line !== 0 && !w.eol) || (w.v > pg.h * .15 && w.v < pg.h * .80) ||
+        !/^(?:\d+|[ivxlcdm]+)$/i.test(w.t) || !w.ops.length || w.ops.some(op => op.fi != null)) return;
+    if (ws[k-1]?.line === w.line || ws[k+1]?.line === w.line) return;
+    const offset = w.v < pg.h / 2 ? stops[0]?.o : stops[stops.length-1]?.o;
+    out.push({...w,k,o:offset ?? 0,label:'page number'});
+  });
+}
+function generatedAt(h) {
+  pageStops(h.pg);
+  return h.pg.stops.generated.find(r => h.x >= r.x0 && h.x <= r.x1 && h.y >= r.y0 && h.y <= r.y1);
 }
 // Stops a word processor has and the words do not give: after a displayed formula (after its last
 // line's last glyph, its number: the caret after the display -- Enter there starts a new paragraph;
 // disp: where a click puts it there, right of the formula), and in an empty list item (after its
 // bullet or number, where its text would start)
 const DISP_RE = /\\begin\{((?:equation|align|alignat|flalign|gather|multline|eqnarray|displaymath)\*?)\}|\\\[/g;
-function blockStops(pg, text, ws, al, sp, list, elements, formulas) {
+function blockStops(pg, text, ws, al, sp, list, elements, formulas, generated) {
   const disp = /\\begin\{(?:equation|align|alignat|flalign|gather|multline|eqnarray|displaymath)|\\\[/.test(text);
   const item = /\\item(?:\[[^\]\n]*\])?[ \t]*\n[ \t]*(?:\\item|\\end|\n)/.test(text);
   // (the page's glyphs where TeX says they come from)
@@ -1595,6 +1669,7 @@ function blockStops(pg, text, ws, al, sp, list, elements, formulas) {
   });
   // A command may produce several glyphs (the brackets and digits of a citation).
   // Group their actual positions by command and rendered line.
+  generatedRegions(text, pg, ws, G, list, generated);
   const byFormula = new Map();
   const addInk = (span, g, outline = false) => {
     const line = ws[g.k].line;
@@ -2206,6 +2281,23 @@ async function drawCaret(scroll) {
     return;
   }
   const want = PV.caret.offset, near = PV.caret.p || (PV.cd && PV.cd.p), text = docText();
+  if (PV.caret.generated) {
+    const pg = pageNow(PV.hashes[near]);
+    if (pg) {
+      pageStops(pg);
+      const old = PV.caret.generated;
+      const r = pg.stops.generated.find(row => row.k === old.k && row.o === want && row.label === old.label);
+      if (r) {
+        PV.caret.generated = r; setGap(null);
+        showVirtual({p:near,x:r.x0,v:r.v,y0:r.y0,y1:r.y1,h:PV.hashes[near],f:pageWords(pg)[r.k].f},scroll);
+        return;
+      }
+    }
+    // The page can be pending during a redraw. If a new layout removed this
+    // generated region, discard the caret instead of writing at its old owner.
+    if (pg) { PV.caret = null; PV.anchor = null; }
+    PV.cd = null; paintCaret(); return;
+  }
   const item = emptyItem(text, want);
   // (empty paragraphs -- Enter's, not typed in yet --, the caret in one or at the text after them: a
   // line for each opened on the page, the text after them moved down, as a word processor shows them)
@@ -2254,7 +2346,7 @@ async function drawCaret(scroll) {
   // say comes from \item --: where its text would start, on the line below the item before it)
   if (item) { const vp = virtualAt(want, near || 1, true); if (vp) { showVirtual(vp, scroll); return; } }
   const pos = posOfSync(at, near) || await posOf(at, near);
-  if (!PV.caret || PV.caret.offset !== want) return;   // moved meanwhile
+  if (!PV.caret || PV.caret.offset !== want || PV.caret.generated) return;   // moved meanwhile
   PV.nearHint = null;
   if (!pos) {   // not visible on the pages (math, a macro, ...): keep the last one if it is near
     if (PV.cd && PV.caret.p && PV.cd.p !== PV.caret.p) { PV.cd = null; paintCaret(); }
@@ -2383,16 +2475,16 @@ function paintCaret() {
   if (kb) Object.assign(kb.style, {left: (offL + x) + 'px', top: (offT + y) + 'px'});
   formulaPeek();
   // (a formula's box open: the caret is the one in its LaTeX -- not a second one on the page)
-  if (PV.fb && !PV.fb.field) caret.style.display = 'none';
+  if (PV.fb && (PV.fb.editing || !PV.fb.field)) caret.style.display = 'none';
 }
 
 function dropEcho() { PV.caretStale = false; }
 
-function setCaret(offset, p, keepAnchor) {
+function setCaret(offset, p, keepAnchor, generated) {
   if (PV.fb?.hover) formulaHide();
   clearTimeout(PV.tipT); PV.tipSeq = (PV.tipSeq || 0) + 1;
   endComp();
-  PV.caret = {offset, p, file: S.file};
+  PV.caret = {offset, p, file: S.file, generated};
   PV.autoFmt = null;   // (the caret moved: Backspace no longer undoes an auto list -- autoList sets it after)
   if (!keepAnchor) PV.anchor = null;
   dropEcho();
@@ -2646,7 +2738,9 @@ async function offsetAt(e, allowRemote) {
     const r = at(k);
     return r.loc ? r : null;
   };
-  // (right of a displayed formula, or on its number: the caret after the display -- blockStops)
+  const protectedWord = generatedAt(h);
+  if (protectedWord) return {offset:protectedWord.o, p:h.p, generated:protectedWord};
+  // Blank space beside a display leads to the ordinary insertion point after it.
   for (const s of pageStops(h.pg)) {
     if (s.disp && h.y >= s.disp.y0 && h.y <= s.disp.y1 && h.x > s.disp.xc + SP_PER_BP && h.x <= s.disp.xr + 4 * SP_PER_BP) return {offset: s.o, p: h.p, near: {p: h.p, x: s.x, v: s.v}};
   }
@@ -2737,10 +2831,10 @@ async function mouseDown(e) {
     withFile(r.path, () => setCaret(r.start + Math.min(at.c, r.end - r.start), at.p));
     return;
   }
-  if (e.shiftKey && PV.caret) { if (PV.anchor === null) PV.anchor = PV.caret.offset; PV.nearHint = at.near; setCaret(at.offset, at.p, true); return; }
+  if (e.shiftKey && PV.caret) { if (PV.anchor === null) PV.anchor = PV.caret.offset; PV.nearHint = at.near; setCaret(at.offset, at.p, true, at.generated); return; }
   PV.anchor = at.anchor !== undefined ? at.anchor : at.offset;   // (a reference clicked: it selected)
   PV.nearHint = at.near;   // (the word clicked, should its text be on the page twice)
-  setCaret(at.offset, at.p, true);
+  setCaret(at.offset, at.p, true, at.generated);
 }
 
 // the change under the mouse: {h: hunk, p, word box} or null
@@ -2825,12 +2919,39 @@ function closeMenu(refocus) {
 }
 
 // a short message by the mouse (or the caret), gone after a few seconds
-function note(text, e) {
+function generatedFeedback() {
+  const r = PV.caret?.generated; if (!r) return false;
+  const rect = PV.caretEl?.getBoundingClientRect() || pgEl(PV.caret.p)?.getBoundingClientRect();
+  const hint = {
+    'abstract heading':'Change \\abstractname in Split view.',
+    'bibliography heading':'Change the bibliography heading in the LaTeX preamble.',
+    'bibliography':'Edit the source bibliography entry.',
+    'bibliography label':'Edit the entry text beside the label.',
+    'table of contents':'Edit the original section title.',
+    'list of captions':'Edit the original figure or table caption.',
+    'footnote number':'Edit the text of the footnote.',
+    'page number':'Change the page numbering in Split view.',
+    'caption label':'Edit the caption text beside the label.',
+    'section number':'Edit the heading text beside the number.',
+    'list marker':'Edit the item text beside the marker.',
+    'equation number':'Edit the equation beside the number.',
+    'theorem label':'Edit the theorem declaration in Split view.'
+  };
+  if (rect) note('LaTeX generates this ' + r.label + '. ' + (hint[r.label] || 'Edit the surrounding text.'),
+    {clientX:rect.left,clientY:rect.bottom}, true);
+  return true;
+}
+function note(text, e, fade = false) {
   let n = $('#pvnote');
   if (!n) { n = document.createElement('div'); n.id = 'pvnote'; document.body.appendChild(n); }
+  clearTimeout(PV.noteT);
+  n.getAnimations().forEach(a => a.cancel());
+  n.setAttribute('role','status');
   n.textContent = text;
   Object.assign(n.style, {display: 'block', left: Math.max(4, Math.min(e.clientX, innerWidth - 440)) + 'px', top: (e.clientY + 8) + 'px'});
-  clearTimeout(PV.noteT); PV.noteT = setTimeout(() => { n.style.display = 'none'; }, 3500);
+  if (e.clientY+8+n.offsetHeight > innerHeight-4) n.style.top=Math.max(4,Math.min(e.clientY-n.offsetHeight-8,innerHeight-n.offsetHeight-4))+'px';
+  if (fade) n.animate([{opacity:1},{opacity:0}],{delay:1600,duration:350,fill:'forwards'});
+  PV.noteT = setTimeout(() => { n.style.display = 'none'; }, fade ? 1950 : 3500);
 }
 
 // Right-click on the pages: the editor's menu (Cut, Copy, Paste, selecting; over a change, undoing
@@ -2852,8 +2973,8 @@ async function contextMenu(e) {
   const seq = PV.menuSeq, r0 = selRange();
   const [c, at] = await Promise.all([changeAt(e), offsetAt(e, false)]);
   if (seq !== PV.menuSeq) return;
-  if (at && !e.keepSel && !(r0 && at.offset >= r0[0] && at.offset <= r0[1])) { PV.nearHint = at.near; setCaret(at.offset, at.p); }
-  const r = selRange(), H = c && !c.range && c.hunk, on = !!(PV.caret && S.view);   // (a range of commits: no undo -- it would put back the text from before the range, later edits too)
+  if (at && !e.keepSel && !(r0 && at.offset >= r0[0] && at.offset <= r0[1])) { PV.nearHint = at.near; setCaret(at.offset, at.p, false, at.generated); }
+  const r = selRange(), H = c && !c.range && c.hunk, on = !!(PV.caret && S.view && !PV.caret.generated);   // (a range of commits: no undo -- it would put back the text from before the range, later edits too)
   const item = (a, label, ok, key) => `<div class="it${ok ? '' : ' off'}" role="menuitem" data-a="${a}"${ok ? ' tabindex="-1"' : ' aria-disabled="true"'}>` +
                                       `${label}${key ? `<span class="k">${MODK}${key}</span>` : ''}</div>`;
   const m = document.createElement('div');
@@ -3001,7 +3122,7 @@ function handleDown(e) {
         const q = last; last = null;
         const x = q.clientX, y = q.clientY - 26, t = document.elementFromPoint(x, y);   // (above the finger: the handle hangs under the line)
         const at = t && t.closest('.pg') ? await offsetAt({target: t, clientX: x, clientY: y}, false) : null;
-        if (PV.hdrag === me && at && !at.remote && PV.caret && at.offset !== PV.caret.offset) setCaret(at.offset, at.p, true);
+        if (PV.hdrag === me && at && !at.remote && PV.caret && at.offset !== PV.caret.offset) setCaret(at.offset, at.p, true, at.generated);
       }
     } finally { busy = false; }
   };
@@ -3023,7 +3144,7 @@ async function mouseMove(e) {
   PV.moveBusy = true;
   try {
     const at = await offsetAt(e, false);
-    if (at && !at.remote && PV.caret && at.offset !== PV.caret.offset) setCaret(at.offset, at.p, true);
+    if (at && !at.remote && PV.caret && at.offset !== PV.caret.offset) setCaret(at.offset, at.p, true, at.generated);
   } finally { PV.moveBusy = false; }
 }
 
@@ -3038,6 +3159,8 @@ async function dblClick(e) {
   if (e.target.closest('.fbox')) return;
   e.preventDefault();
   const h = await hit(e); if (!h || h.gap) return;
+  const gr = generatedAt(h);
+  if (gr) { setCaret(gr.o,h.p,false,gr); return; }
   const f = formulaAt(h); if (f) { openFormula(h.p, f); return; }   // (a formula: its LaTeX in a box)
   const k = wordNear(h.pg, h.x, h.y); if (k < 0) return;
   if (alignPage(h.pg)[k] === GEN) {   // (a citation's text: its command selected)
@@ -3335,6 +3458,98 @@ function viewOffset(v, e) {
   return null;
 }
 
+// Attach the project's references to the source editor for a single citation.
+function citationChoices(f) {
+  const ta=f.ta;
+  const keysOf=source=>/^\\[A-Za-z]*cite[A-Za-z]*\*?\s*(?:\[[^\]]*\]\s*)*\{([^{}]*)\}$/i.exec(source);
+  const initial=keysOf(ta.value);
+  if (!initial) return;
+  const split=s=>s.split(',').map(k=>k.trim()).filter(Boolean);
+  const originalKeys=new Set(split(initial[1]));
+  const entries=new Map();
+  const panel=document.createElement('div'), filter=document.createElement('input');
+  const local=document.createElement('div'), online=document.createElement('div'), status=document.createElement('small');
+  panel.className='citechoices'; local.className=online.className='citeresults';
+  filter.type='search'; filter.placeholder='Find a reference by title, author or key';
+  filter.setAttribute('aria-label','Find a reference'); local.setAttribute('aria-label','Project references');
+  online.setAttribute('aria-label','Online papers');
+  panel.append(filter,local,online,status); f.box.append(panel);
+  const add=items=>{for (const item of items) {
+    if (!entries.has(item.key) || item.what) entries.set(item.key,item);
+  }};
+  add(docCites(docText(),auxNow()));
+  let fragment='', loadMessage='';
+  function withKey(source,key) {
+    const m=keysOf(source);
+    if (!m || split(m[1]).includes(key)) return null;
+    const tail=fragment && m[1].trimEnd().endsWith(fragment) ? /[^,]*$/.exec(m[1])[0] : '';
+    const existing=tail?m[1].slice(0,-tail.length):m[1];
+    const separator=!existing.trim() || /,\s*$/.test(existing)?'':',';
+    return source.slice(0,source.length-m[1].length-1)+existing+separator+key+'}';
+  }
+  function render() {
+    const m=keysOf(ta.value);
+    panel.hidden=!m;
+    if (!m) return;
+    const used=new Set(split(m[1])), q=filter.value.trim().toLowerCase(), words=q.split(/\s+/);
+    const options=[];
+    for (const {key,what} of entries.values()) {
+      const searchable=(key+' '+(what||'')).toLowerCase();
+      if (used.has(key) || !words.every(w=>searchable.includes(w))) continue;
+      const b=document.createElement('button'); b.type='button';
+      b.textContent=what?key+' · '+what:key;
+      b.onclick=()=>{
+        const value=withKey(ta.value,key);
+        if (!value) return;
+        fragment=''; filter.value=''; search.update();
+        ta.value=value; ta.setSelectionRange(value.length-1,value.length-1);
+        ta.dispatchEvent(new Event('input',{bubbles:true})); ta.focus({preventScroll:true});
+      };
+      options.push(b);
+      if (options.length===40) break;
+    }
+    local.replaceChildren(...options);
+    if (!options.length) local.textContent=loadMessage || (q?'No matching project references.':'No more project references.');
+    f.keepIn();
+  }
+  const search=References.typeahead(filter,(papers,msg)=>{
+    online.replaceChildren(...papers.map(p=>References.paperButton(p,()=>{
+      const from=f.s, source=ta.value, to=from+source.length;
+      closeFormula('after');
+      References.open({paper:p,citation:{from,to,withKey:key=>withKey(source,key)}});
+    })));
+    status.textContent=papers.length?'Online papers':msg; f.keepIn();
+  });
+  f.disposeChoices=search.dispose;
+  filter.addEventListener('input',render);
+  ta.addEventListener('input',()=>{
+    const m=keysOf(ta.value), tail=m?.[1].split(',').pop().trim() || '';
+    fragment=tail && !originalKeys.has(tail) && !entries.has(tail)?tail:'';
+    filter.value=fragment; search.cancel(); online.replaceChildren(); status.textContent=''; render();
+  });
+  ta.addEventListener('keydown',e=>{
+    if (e.key==='ArrowDown' && fragment) {
+      const first=local.querySelector('button');
+      if (first) {e.preventDefault();first.focus();}
+    }
+  });
+  panel.addEventListener('keydown',e=>{
+    if (e.key==='Escape') { e.preventDefault();e.stopPropagation();ta.focus(); }
+    else if (e.target===filter && (e.key==='ArrowDown' || e.key==='Enter')) {
+      const first=panel.querySelector('button');
+      if (first) {e.preventDefault();if (e.key==='Enter') first.click();else first.focus();}
+    }
+  });
+  render();
+  Promise.allSettled([References.projectEntries(),docAux()]).then(([bib,aux])=>{
+    if (PV.fb!==f) return;
+    if (aux.status==='fulfilled') add(docCites(docText(),aux.value));
+    if (bib.status==='fulfilled') add(bib.value);
+    else loadMessage='A project bibliography could not be read.';
+    render();
+  });
+}
+
 // the caret into the box: its LaTeX edited there, the caret at c
 function formulaEdit(f, c) {
   if (f.editing) return;
@@ -3383,7 +3598,10 @@ function formulaEdit(f, c) {
     if (e.key === 'Escape') { e.preventDefault(); closeFormula('page'); }
     else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); closeFormula('after'); }
   });
-  ta.addEventListener('blur', () => setTimeout(() => { if (PV.fb === f && document.activeElement !== ta) closeFormula('after'); }, 0));
+  if (f.field) citationChoices(f);
+  f.box.addEventListener('focusout', () => setTimeout(() => {
+    if (PV.fb === f && !f.box.contains(document.activeElement)) closeFormula('after');
+  }, 0));
   fit();
   ta.focus({preventScroll: true});
   c = Math.max(0, Math.min(ta.value.length, c));
@@ -3404,7 +3622,7 @@ function openFormula(p, sp) {
 // (a new formula left empty, the box gone: none -- freshDrop)
 function formulaHide() {
   const f = PV.fb; if (!f) return;
-  PV.fb = null; clearTimeout(f.again);
+  PV.fb = null; clearTimeout(f.again); f.disposeChoices?.();
   f.box.remove(); f.hl.remove(); for (const m of f.more || []) m.remove();
   if (PV.caretEl && PV.cd) PV.caretEl.style.display = 'block';
   if (f.fresh && f.editing && !f.closing) freshDrop(f);
@@ -3441,6 +3659,7 @@ function leaveElement() {
   if (PV.fb?.hover) { formulaHide(); formulaPeek(); }
 }
 function formulaPeek() {
+  if (PV.caret?.generated && !PV.fb?.editing && !PV.fb?.hover) { formulaHide(); return; }
   if (PV.fb?.hover && PV.fb.box.isConnected) return;
   if (PV.fb && PV.fb.editing) { if (PV.fb.box.isConnected) return; formulaHide(); }   // (the pages laid out again under it)
   if (PV.cb) { formulaHide(); return; }   // (a command's box open there: not this one too)
@@ -3924,8 +4143,25 @@ function cmdLabels(cb) {
   const text = docText(), cite = CMDS.get(cb.cmd) && CMDS.get(cb.cmd)[1] === 'c', of = S.repo + '\n' + S.doc;
   const make = (aux) => (cite ? docCites(text, aux).map((c) => ({key: c.key, n: c.n ? '[' + c.n + ']' : '', kind: '', what: c.what}))
                               : docLabels(text, aux).map((L) => Object.assign({}, L, {n: L.n ? (L.kind === 'Equation' ? '(' + L.n + ')' : L.n) : ''})));
-  cb.labels = make(auxNow());
-  docAux().then((aux) => { if (!aux || of !== S.repo + '\n' + S.doc) return; PV.aux = {of, text: aux}; if (PV.cb === cb) { cb.labels = make(aux); cmdFill(cb); } });
+  let project=[], aux=auxNow();
+  const refresh=()=>{
+    const combined=new Map(make(aux).map(l=>[l.key,l]));
+    for (const entry of project) {
+      const current=combined.get(entry.key);
+      if (current) {if (entry.what) current.what=entry.what;}
+      else combined.set(entry.key,entry);
+    }
+    cb.labels=[...combined.values()];
+  };
+  refresh();
+  if (cite) References.projectEntries().then(entries=>{
+    if (PV.cb===cb) {project=entries;refresh();cmdFill(cb);}
+  }).catch(()=>{});
+  docAux().then(value=>{
+    if (!value || of!==S.repo+'\n'+S.doc) return;
+    aux=value; PV.aux={of,text:aux};
+    if (PV.cb===cb) {refresh();cmdFill(cb);}
+  });
 }
 // the list for what is typed now; a character that ends a name (typed, pasted, a phone's keyboard):
 // the name taken, the rest typed after it
@@ -4281,7 +4517,7 @@ function cutCopied(lc) {
 // after a copy with the selection still there: replacing it would change nothing, so the second copy
 // goes after it (Copy + Paste: the text twice)
 function pasteText(t) {
-  if (!t || !PV.caret) return;
+  if (!t || !PV.caret || generatedFeedback()) return;
   t = t.replace(/\r\n?/g, '\n');
   const r = selRange(), text = docText();
   // (the selection's own copy -- with its command, \section{..}: pasted after what it stands for)
@@ -4293,6 +4529,12 @@ function pasteText(t) {
 }
 
 function edit(from, to, text) {
+  // A formula opened under the pointer owns its source independently of the
+  // page caret, which may have been parked on a generated heading elsewhere.
+  if (PV.caret?.generated && PV.fb?.editing) {
+    PV.caret = {offset:from,p:PV.fb.p,file:S.file}; PV.anchor = null; PV.cd = null;
+  }
+  if (generatedFeedback()) return;
   if (window.GTX) GTX.mark('key', {text});
   PV.lastKey = performance.now();
   // where the edit is on the page shown: found with the old text (the page's words are matched
@@ -4595,6 +4837,91 @@ function planFrom(p, pg, P, items, tex, groups, text, from, to, ins) {
   for (const m of nt.matchAll(/\S+/g)) { words.push(m[0]); spans.push([Sx + m.index, Sx + m.index + m[0].length]); }
   return {p, pg, P, items, tex, groups, g0, g1, spans, delta: ins.length - (to - from),
           at: {i0: groups[g0].i0, i1: groups[g1].i1, words, f: c0.f}};
+}
+
+// Keep page reading order separate from source order: TOC copies, floats,
+// footnotes and page numerals need a distinct focus even at the same offset.
+function visualStops(pg) {
+  const ordinary = pageStops(pg), cache = pg.stops;
+  if (cache.visual) return cache.visual;
+  const ws = pageWords(pg), regions = cache.generated;
+  const byWord = new Map();
+  for (const r of regions) {
+    if (!byWord.has(r.k)) byWord.set(r.k,[]);
+    byWord.get(r.k).push(r);
+  }
+  const visible = ordinary.filter(s => !byWord.get(s.k)?.some(r => s.x >= r.x0 && s.x <= r.x1));
+  for (const r of regions) visible.push({...r,x:(r.x0+r.x1)/2,generated:r});
+  cache.visual = visible.sort((a,b) => ws[a.k].line - ws[b.k].line || a.x-b.x || a.o-b.o);
+  return cache.visual;
+}
+function generatedMove(e) {
+  const keys = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Escape'];
+  if (!keys.includes(e.key) || !PV.cd || e.altKey || e.ctrlKey || e.metaKey) return false;
+  const cd = PV.cd, old = PV.caret.generated, pg=pageNow(PV.hashes[cd.p]);
+  if (!pg || (!old && e.key === 'Escape')) return false;
+  pageStops(pg);
+  const nav = visualStops(pg), ws = pageWords(pg), dir = ['ArrowLeft','ArrowUp','Home'].includes(e.key) ? -1 : 1;
+  let idx = -1, distance = Infinity;
+  for (let i=0;i<nav.length;i++) {
+    const s=nav[i];
+    if (old ? s.generated !== old : s.generated || s.o !== PV.caret.offset) continue;
+    const d = 4*Math.abs(s.v-cd.v)+Math.abs(s.x-cd.x);
+    if (d<distance) { idx=i; distance=d; }
+  }
+  if (idx<0) return false;
+  let target, p=cd.p;
+  const line = ws[nav[idx].k].line;
+  if (e.key === 'Escape') {
+    target = nav.slice(idx+1).find(s=>!s.generated) || nav.slice(0,idx).reverse().find(s=>!s.generated);
+  } else if (e.key === 'Home' || e.key === 'End') {
+    if (!old) return false;
+    const onLine=nav.filter(s=>ws[s.k].line===line);
+    target=dir<0 ? onLine[0] : onLine[onLine.length-1];
+  } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    let nextLine;
+    for (let i=idx+dir;i>=0 && i<nav.length;i+=dir) {
+      const row = ws[nav[i].k].line;
+      if (row === line) continue;
+      if (nextLine === undefined) nextLine=row;
+      if (nextLine !== row) break;
+      if (!target || Math.abs(nav[i].x-cd.x)<Math.abs(target.x-cd.x)) target=nav[i];
+    }
+  } else {
+    let j=idx+dir;
+    while (j>=0 && j<nav.length && !nav[j].generated && !old &&
+        Math.abs(nav[j].x-nav[idx].x)<.3*SP_PER_BP && ws[nav[j].k].line===line) j+=dir;
+    target=nav[j];
+  }
+  const land = (s,page) => {
+    PV.nearHint={p:page,x:s.x,v:s.v};
+    setCaret(s.o,page,false,s.generated);
+  };
+  if (!target && e.key.startsWith('Arrow')) {
+    const q = p+dir, hash = PV.hashes[q];
+    if (hash) {
+      const first = next => {
+        const list=visualStops(next);
+        return dir<0 ? list[list.length-1] : list[0];
+      };
+      const next = pageNow(hash);
+      if (next) { target=first(next); p=q; }
+      else {
+        const caret = PV.caret;
+        e.preventDefault();
+        getPage(hash).then(next => {
+          if (!next || PV.caret!==caret || PV.hashes[q]!==hash) return;
+          const s=first(next); if (s) land(s,q);
+        });
+        return true;
+      }
+    }
+  }
+  if (!target && old) { e.preventDefault(); return true; }   // document edge
+  if (!target || (!old && !target.generated)) return false;
+  e.preventDefault();
+  land(target,p);
+  return true;
 }
 
 function moveTo(offset, shift) {
@@ -5534,6 +5861,11 @@ async function keyDown(e) {
   if (e.isComposing || e.keyCode === 229) return;   // (a key of a composition: the keyboard's own)
   if (!PV.caret || !S.view || PV.caret.file !== S.file) return;
   const o = PV.caret.offset, mod = e.ctrlKey || e.metaKey, n = S.view.state.doc.length;
+  if (PV.caret.generated && (['Enter','Backspace','Delete'].includes(e.key) ||
+      (!mod && e.key.length === 1) || (mod && ['x','_','=','+','$','4'].includes(e.key.toLowerCase())))) {
+    e.preventDefault(); generatedFeedback(); return;
+  }
+  if (!selRange() && !e.shiftKey && generatedMove(e)) return;
   // a new formula: Alt+= (as in Word), or Ctrl+4 / Ctrl+$ (as $ in LaTeX)
   if ((e.altKey && !mod && e.key === '=') || (mod && !e.altKey && (e.code === 'Digit4' || e.key === '$'))) {
     e.preventDefault();
@@ -5642,6 +5974,7 @@ function onInput(e) {
   const kb = e.target;
   if ($('#pvmenu')) closeMenu();
   if (PV.compEnding) return;
+  if (PV.caret?.generated) { kb.value = ''; endComp(); generatedFeedback(); return; }
   if (e.type === 'compositionend') {
     PV.composing = false;
     compShow(kb.value);
@@ -5715,6 +6048,7 @@ function bindPages() {
   kb.addEventListener('compositionend', onInput);
   // (a phone's keyboard: Backspace with nothing in the field may come as an input event alone)
   kb.addEventListener('beforeinput', (e) => {
+    if (PV.caret?.generated) { e.preventDefault(); generatedFeedback(); return; }
     if (e.inputType === 'deleteContentBackward' && !kb.value && !e.isComposing) { e.preventDefault(); keyDown({key: 'Backspace', preventDefault() {}}); }
   });
   kb.addEventListener('copy', (e) => { const r = selRange(); if (!r) return; e.preventDefault(); e.clipboardData.setData('text/plain', latexCopy(docText(), r[0], r[1]).text); });
