@@ -106,6 +106,11 @@ self.onmessage = async (e) => {
     else if (m.type === 'files') whenIdle(() => post({type: 'files', repo: repoName, main: mainName, docDir, man, local: !!LOCAL, files: Object.entries(files), missing: [...missing],
                                          found: [...found.values()].filter((p) => !p.startsWith(docDir + '/')).map((p) => { try { return [p, M.FS.readFile(p)]; } catch (e) { return null; } }).filter(Boolean)}));
     else if (m.type === 'log') { let text = ''; try { text = M.FS.readFile(docDir + '/' + job + '.log', {encoding: 'utf8'}); } catch (err) { /* none yet */ } post({type: 'log', text}); }   // (TeX's .log of the last run)
+    else if (m.type === 'aux') whenIdle(() => {   // (the .aux files of the last run, once it is done: the labels' numbers, the citations' -- the page view's reference box)
+      let text = '';
+      try { for (const f of M.FS.readdir(docDir)) if (f.endsWith('.aux')) text += M.FS.readFile(docDir + '/' + f, {encoding: 'utf8'}) + '\n'; } catch (err) { /* none yet */ }
+      post({type: 'aux', text});
+    });
     else if (m.type === 'cks') wt('cks', {list: snaps.map((S) => S.pages + ':' + readPos(S, mainPath) + (S.spec ? 's' : '') + (valid(S) ? '' : '!')).join(' ')});   // (?wtrace=1: the checkpoints; s speculative, ! not valid)
   } catch (err) {
     post({type: 'error', error: String(err && err.stack || err)});

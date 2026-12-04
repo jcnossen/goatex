@@ -84,6 +84,14 @@
     min-width:120px; max-width:min(640px, 90vw); max-height:220px; overflow:auto; cursor:text; }
   .pg .fbox .fcar { display:inline-block; width:0; height:1.2em; margin:0 -1px; border-left:2px solid #3b7ddd; vertical-align:-0.25em; }
   .pg .fbox .fhint { font:11px system-ui,sans-serif; color:#888; padding:2px 4px 0; }
+  /* a LaTeX command typed on the pages: its name, the commands (or labels) that fit under it (preview.js, cmdBox) */
+  .pg .cbox { min-width:260px; max-width:460px; }
+  .pg .cbox input { display:block; width:100%; box-sizing:border-box; border:none; outline:none; font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; color:#1d1d1f; background:transparent; padding:2px 4px; }
+  .pg .cbox .ci { display:flex; gap:10px; align-items:baseline; padding:2px 6px; border-radius:4px; cursor:pointer; font:13px/1.5 system-ui,sans-serif; color:#1d1d1f; white-space:nowrap; overflow:hidden; }
+  .pg .cbox .ci.on { background:#e3edfc; }
+  .pg .cbox .cg { min-width:2.6em; text-align:center; font-family:'Latin Modern Math','STIX Two Math','Cambria Math',serif; }
+  .pg .cbox .cn { font:12.5px ui-monospace,SFMono-Regular,Consolas,monospace; }
+  .pg .cbox .cw { color:#888; overflow:hidden; text-overflow:ellipsis; }
   .pg canvas { width:100%; height:100%; display:block; }
   .pg .pnum { position:absolute; right:-34px; bottom:0; font-size:11px; color:var(--muted); }
   .pg .sel > div { position:absolute; background:rgba(47,111,235,.28); pointer-events:none; }

@@ -855,6 +855,7 @@ function pvBuild() {
   const W = pvWidth(); PV.builtW = W;
   // (a formula's box goes with its page: the keys back to the page's field, the box again at the next paint)
   if (PV.fb) { const ed = PV.fb.editing; formulaHide(); if (ed) setTimeout(focusKb, 0); }
+  if (PV.cb) { cmdClose(); setTimeout(focusKb, 0); }   // (a command's box: gone with the pages it was on)
   let html = '';
   for (let p = 1; p <= PV.pages; p++) {
     const [w, h] = pageSize(p);
@@ -2499,6 +2500,9 @@ async function offsetAt(e, allowRemote) {
   const k = wordNear(h.pg, h.x, h.y);
   if (k < 0) return nearest();
   if (alignPage(h.pg)[k] === GEN) {   // (text a command made, a citation's: the caret before or after the command)
+    // (a reference's, a citation's: the command selected, whole -- its box shows its LaTeX)
+    const fa = citeStop(h.pg, ws[k], ws[k].x0, -1), fb = citeStop(h.pg, ws[k], ws[k].x1, 1), fs = fa && fb && fa.o < fb.o ? fieldSpan(docText(), fa.o, fb.o) : null;
+    if (fs) return {offset: fs.b, anchor: fs.a, p: h.p, near: {p: h.p, x: fb.x, v: fb.v}};
     const s = citeStop(h.pg, ws[k], h.x);
     return s ? {offset: s.o, p: h.p, near: {p: h.p, x: s.x, v: s.v}} : nearest();
   }
@@ -2555,7 +2559,7 @@ async function mouseDown(e) {
     return;
   }
   if (e.shiftKey && PV.caret) { if (PV.anchor === null) PV.anchor = PV.caret.offset; PV.nearHint = at.near; setCaret(at.offset, at.p, true); return; }
-  PV.anchor = at.offset;
+  PV.anchor = at.anchor !== undefined ? at.anchor : at.offset;   // (a reference clicked: it selected)
   PV.nearHint = at.near;   // (the word clicked, should its text be on the page twice)
   setCaret(at.offset, at.p, true);
 }
@@ -2657,7 +2661,8 @@ async function contextMenu(e) {
   m.id = 'pvmenu'; m.tabIndex = -1; m.setAttribute('role', 'menu');
   m.innerHTML = (H ? item('revert', 'Undo this change', true) + `<div class="sub">${showOld(H)}</div><div class="sep"></div>` : '') +
     item('cut', 'Cut', !!r, 'X') + item('copy', 'Copy', !!r, 'C') + item('paste', 'Paste', on, 'V') + '<div class="sep"></div>' +
-    item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A') + styleItems(item, on);
+    item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A') +
+    '<div class="sep"></div>' + item('ref', 'Insert reference…', on && !!PV.cd) + styleItems(item, on);
   document.body.appendChild(m);
   const w = m.offsetWidth, h = m.offsetHeight, my = e.menuY != null ? e.menuY : e.clientY;   // (by touch: under the finger's word)
   Object.assign(m.style, {left: Math.max(4, Math.min(e.clientX, innerWidth - w - 4)) + 'px',
@@ -2716,6 +2721,8 @@ async function menuDo(a, e, c, at) {
     while (s < end && /\s/.test(t[s])) s++;
     while (end > s && /\s/.test(t[end - 1])) end--;
     PV.anchor = s; setCaret(end, PV.caret.p, true);
+  } else if (a === 'ref') {   // (a label chosen in a box at the caret: utoref{..}, or as the document can have it)
+    cmdBox('label', bestRef(docPackages(docText())));
   } else if (a.startsWith('style')) {
     applyStyle(a === 'style-slide' ? -1 : +a.slice(5));
   } else if (a === 'all') {   // (the view stays where it is)
@@ -2758,7 +2765,7 @@ async function touchSelect(x, y, target, id) {
   PV.longPress = performance.now();
   if (navigator.vibrate) try { navigator.vibrate(8); } catch (err) { /* */ }
   // (a formula: its box, no menu; a word of another file: that file opens, selected there)
-  if ((PV.fb && PV.fb.box && PV.fb.box.isConnected) || S.file !== file || S.afterLoad) return;
+  if ((PV.fb && !PV.fb.field && PV.fb.box && PV.fb.box.isConnected) || S.file !== file || S.afterLoad) return;
   if (selRange()) { PV.touchSel = true; drawSelection(); }
   contextMenu(Object.assign(ev, {touch: true, keepSel: !!selRange(), menuY: y + 34}));
 }
@@ -2893,6 +2900,15 @@ function mathSpan(text, o) {
   return e < 0 ? null : {a: top.a, s: top.s, e, b: e + end.length};
 }
 
+// a reference's or a citation's command, exactly text a..b (spaces around it aside): {a, s, e, b} as
+// mathSpan's (its LaTeX the whole command), or null
+function fieldSpan(text, a, b) {
+  // (word~\cite{..}: the tie's not its)
+  while (a < b && (/\s/.test(text[a]) || (text[a] === '~' && !escaped(text, a)))) a++;
+  while (b > a && (/\s/.test(text[b - 1]) || (text[b - 1] === '~' && !escaped(text, b - 1)))) b--;
+  const m = /^\\([A-Za-z]+)\*?(?:\[[^\]\n]*\])*\{[^{}\n]*\}$/.exec(text.slice(a, b));
+  return m && FIELD_CMD.test(m[1]) && !/^(?:url|href|footnotemark)$/.test(m[1]) ? {a, s: a, e: b, b} : null;
+}
 // the formula under a mouse hit {p, pg, x, y}: its span (mathSpan) and the stop clicked, or null
 function formulaAt(h) {
   let best = null, bd = 30 * SP_PER_BP;
@@ -3097,6 +3113,7 @@ function closeFormula(to) {
   const c = f.ta ? f.ta.selectionStart : f.c;
   formulaHide();
   focusKb();
+  if (f.field) { PV.anchor = null; setCaret(f.s + f.len + f.tail, f.p); return; }   // (a reference's box: after it)
   if (to === 'page') { PV.fOff = f.a; setCaret(f.s + c, f.p); }
   else setCaret(f.s + f.len + f.tail, f.p, true);
 }
@@ -3104,6 +3121,15 @@ function closeFormula(to) {
 // the caret painted: in a formula, its box shown (or brought up to date); else none
 function formulaPeek() {
   if (PV.fb && PV.fb.editing) { if (PV.fb.box.isConnected) return; formulaHide(); }   // (the pages laid out again under it)
+  if (PV.cb) { formulaHide(); return; }   // (a command's box open there: not this one too)
+  // (a reference, a citation selected -- a click on it --: its LaTeX in the box, Enter to edit it)
+  const r = PV.caret && PV.caret.file === S.file && PV.cd ? selRange() : null, fs = r && fieldSpan(docText(), r[0], r[1]);
+  if (fs) {
+    if (PV.fb && !(PV.fb.field && PV.fb.a === fs.a && PV.fb.len === fs.e - fs.s && PV.fb.el.isConnected)) formulaHide();
+    if (!PV.fb) { const g = PV.fb = formulaBox(PV.cd.p, fs, {x: PV.cd.x, y0: PV.cd.y0, y1: PV.cd.y1, v: PV.cd.v}); if (!g) return; g.field = true; }
+    formulaView(PV.fb, docText(), fs.e - fs.s);
+    return;
+  }
   const f = PV.fb;
   const o = PV.caret && PV.caret.file === S.file && PV.cd && !selRange() ? PV.caret.offset : -1;
   const text = o >= 0 ? docText() : null, sp = o >= 0 ? mathSpan(text, o) : null;
@@ -3358,6 +3384,313 @@ async function latexAt(e) {
   if (al[k] < 0) return null;
   const t = srcTokens()[al[k]], g = groupAround(text, t.s);
   return g ? text.slice(g.cs, g.z + 1) : null;
+}
+
+// ---------- a LaTeX command typed on the pages: \ opens a box ----------
+// A \ typed on the pages opens a small box at the caret: the command's name typed there, the commands
+// that start so listed under it (a symbol with what it shows: \sim ∼, \alpha α; \ldots, \S; the
+// references \autoref, \eqref, \ref, \cref; \cite). Enter, Tab or a click takes the one marked; a
+// space, a comma or another character that ends a name takes the name typed (if it is one listed,
+// that one) and goes on with the character. What goes into the text is what shows at once: a math
+// symbol in text as a formula ($\sim$; just after or before a $..$: into it), in a formula as itself;
+// a text symbol with {} (\ldots{}: the space after it kept). A reference's command then lists the
+// document's labels (their number from the last run's .aux, what they are, a piece of their text) to
+// choose from -- also the menu's Insert reference. Esc, or the name rubbed out: nothing.
+// CMDS: name -> [what it shows, kind] (m: math, t: text, r: a reference, c: a citation)
+const CMDS = (() => {
+  const out = new Map();
+  const add = (kind, list) => { for (const it of list.trim().split(/\s+/)) { const i = it.indexOf('='); out.set(it.slice(0, i), [it.slice(i + 1), kind]); } };
+  add('m', `alpha=α beta=β gamma=γ delta=δ epsilon=ϵ varepsilon=ε zeta=ζ eta=η theta=θ vartheta=ϑ iota=ι kappa=κ
+    lambda=λ mu=μ nu=ν xi=ξ pi=π varpi=ϖ rho=ρ varrho=ϱ sigma=σ varsigma=ς tau=τ upsilon=υ phi=ϕ varphi=φ chi=χ
+    psi=ψ omega=ω Gamma=Γ Delta=Δ Theta=Θ Lambda=Λ Xi=Ξ Pi=Π Sigma=Σ Upsilon=Υ Phi=Φ Psi=Ψ Omega=Ω
+    sim=∼ simeq=≃ approx=≈ cong=≅ equiv=≡ neq=≠ ne=≠ leq=≤ le=≤ geq=≥ ge=≥ ll=≪ gg=≫ propto=∝ subset=⊂
+    subseteq=⊆ supset=⊃ supseteq=⊇ in=∈ notin=∉ ni=∋ perp=⊥ parallel=∥ mid=∣ prec=≺ succ=≻ preceq=⪯ succeq=⪰
+    to=→ rightarrow=→ leftarrow=← gets=← leftrightarrow=↔ Rightarrow=⇒ Leftarrow=⇐ Leftrightarrow=⇔ implies=⟹
+    iff=⟺ mapsto=↦ uparrow=↑ downarrow=↓ longrightarrow=⟶ longleftarrow=⟵ hookrightarrow=↪
+    pm=± mp=∓ times=× div=÷ cdot=⋅ circ=∘ bullet=∙ ast=∗ star=⋆ oplus=⊕ ominus=⊖ otimes=⊗ odot=⊙ cup=∪ cap=∩
+    wedge=∧ vee=∨ setminus=∖ sum=∑ prod=∏ coprod=∐ int=∫ iint=∬ oint=∮ partial=∂ nabla=∇ infty=∞ emptyset=∅
+    varnothing=∅ forall=∀ exists=∃ nexists=∄ neg=¬ angle=∠ triangle=△ hbar=ℏ ell=ℓ Re=ℜ Im=ℑ aleph=ℵ wp=℘
+    prime=′ cdots=⋯ vdots=⋮ ddots=⋱ langle=⟨ rangle=⟩ lfloor=⌊ rfloor=⌋ lceil=⌈ rceil=⌉ dagger=† top=⊤ bot=⊥
+    vdash=⊢ models=⊨ square=□ Box=□ diamond=⋄ clubsuit=♣ heartsuit=♡ spadesuit=♠ flat=♭ sharp=♯ natural=♮`);
+  add('t', `ldots=… dots=… S=§ P=¶ dag=† ddag=‡ copyright=© textregistered=® texttrademark=™ pounds=£
+    textdegree=° textbullet=• textemdash=— textendash=– textasciitilde=~ textbackslash=\\ textbar=| textless=<
+    textgreater=> ss=ß ae=æ AE=Æ oe=œ OE=Œ o=ø O=Ø aa=å AA=Å l=ł L=Ł i=ı LaTeX=LaTeX TeX=TeX today=date
+    textperthousand=‰ textmu=µ checkmark=✓`);
+  add('r', `autoref=Equation·1 eqref=(1) ref=1 cref=eq.·(1) Cref=Equation·(1) pageref=page nameref=title`);
+  add('c', `cite=[1] citep=(A,·2020) citet=A·(2020)`);
+  return out;
+})();
+// (the packages a reference's command needs -- a document without them: written the way it shows)
+const CMD_PKG = {autoref: 'hyperref', nameref: 'hyperref', cref: 'cleveref', Cref: 'cleveref', eqref: 'amsmath', citep: 'natbib', citet: 'natbib'};
+// the packages the document loads: its preamble's (the open file's), and what the last run's .aux shows
+// (a chapter file has no preamble: hyperref, cleveref, natbib leave their marks there)
+function docPackages(text, aux) {
+  const out = new Set(), bd = text.indexOf('\\begin{document}'), pre = bd > 0 ? text.slice(0, bd) : '';
+  for (const m of pre.matchAll(/^[^%\n]*\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\{([^}]*)\}/gm)) for (const p of m[1].split(',')) out.add(p.trim());
+  if (/\\documentclass(?:\[[^\]]*\])?\{beamer\}/.test(pre)) { out.add('hyperref'); out.add('amsmath'); }
+  if (out.has('mathtools')) out.add('amsmath');
+  if (aux) {
+    if (/HyperFirstAtBeginDocument|\\hyper@newdestlabel/.test(aux)) out.add('hyperref');
+    if (/\\newlabel\{[^{}]*@cref\}/.test(aux)) out.add('cleveref');
+    if (/\\bibcite\{[^{}]*\}\{\{/.test(aux)) out.add('natbib');
+  }
+  return out;
+}
+const cmdOk = (name, pk) => !CMD_PKG[name] || pk.has(CMD_PKG[name]);
+
+// the labels of the document: [{key, kind (Equation, Figure, Section, ...; '' not known), what (a
+// piece of its text), n (its number, from the .aux), at (its offset in the open file, or -1)}] --
+// one pass over the text (the environments open at each label)
+const LABEL_KIND = {equation: 'Equation', figure: 'Figure', table: 'Table', wrapfigure: 'Figure', wraptable: 'Table', subfigure: 'Figure',
+                    part: 'Part', chapter: 'Chapter', section: 'Section', subsection: 'Section', subsubsection: 'Section', paragraph: 'Section'};
+function docLabels(text, aux) {
+  const nums = new Map();
+  for (const m of (aux || '').matchAll(/\\newlabel\{([^{}]+)\}\{\{([^{}]*)\}/g)) if (!/@cref$/.test(m[1])) nums.set(m[1], m[2]);
+  const out = [], seen = new Set(), st = [];
+  const R = /\\(begin|end)\{([^}]*)\}|\\label\{([^{}]+)\}|%[^\n]*/g;
+  for (let m; (m = R.exec(text));) {
+    if (m[0][0] === '%') { if (escaped(text, m.index)) R.lastIndex = m.index + 1; continue; }   // (a comment's)
+    if (escaped(text, m.index)) continue;
+    if (m[1] === 'begin') { st.push({name: m[2], s: m.index + m[0].length}); continue; }
+    if (m[1] === 'end') { const k = st.map((x) => x.name).lastIndexOf(m[2]); if (k >= 0) st.length = k; continue; }
+    const i = m.index, key = m[3];
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const top = st[st.length - 1], env = top ? top.name.replace(/\*$/, '') : '';
+    let kind = '', what = '';
+    // (a heading's: on the label's line, or the line before it with nothing else on the label's)
+    const ls = text.lastIndexOf('\n', i - 1) + 1, pl = ls > 0 ? text.lastIndexOf('\n', ls - 2) + 1 : 0;
+    const look = text.slice(ls, i).trim() ? text.slice(ls, i) : text.slice(pl, i);
+    const hm = /\\(part|chapter|section|subsection|subsubsection|paragraph)\*?(?:\[[^\]\n]*\])?\{/.exec(look);
+    if (hm) {
+      kind = LABEL_KIND[hm[1]];
+      const q = i - look.length + hm.index + hm[0].length - 1, z = closeOf(text, q);
+      if (z > q) what = text.slice(q + 1, z);
+    } else if (MATH_ENVS.test(env) || /^(?:aligned|gathered|split)$/.test(env)) {
+      kind = 'Equation';
+      const e = text.indexOf('\\end{' + (top ? top.name : env) + '}', i);
+      what = text.slice(top ? top.s : i, e > 0 ? e : i);
+    } else if (/^(?:figure|table|wrapfigure|wraptable|subfigure)$/.test(env)) {
+      kind = LABEL_KIND[env];
+      // (its own caption: the nearest before the label in its environment, else the first after it)
+      const e0 = text.indexOf('\\end{' + top.name + '}', i), e = e0 < 0 ? i + 2000 : e0, body = text.slice(top.s, e);
+      const caps = [...body.matchAll(/\\caption(?:\[[^\]]*\])?\{/g)].map((c) => top.s + c.index + c[0].length - 1);
+      const q = caps.filter((c) => c < i).pop() || caps.find((c) => c > i);
+      if (q) { const z = closeOf(text, q); if (z > q) what = text.slice(q + 1, z); }
+    } else if (LIST_ENV.test(env)) kind = 'Item';
+    else if (/^(?:theorem|lemma|proposition|corollary|definition|remark|example)$/.test(env)) kind = env[0].toUpperCase() + env.slice(1);
+    what = what.replace(/\\label\{[^}]*\}/g, '').replace(/\s+/g, ' ').trim();
+    out.push({key, kind, what: what.length > 48 ? what.slice(0, 46) + '…' : what, n: nums.get(key) || '', at: i});
+  }
+  for (const [key, n] of nums) if (!seen.has(key)) out.push({key, kind: /^eq/.test(key) ? 'Equation' : /^fig/.test(key) ? 'Figure' : /^tab/.test(key) ? 'Table' : /^(?:sec|ch)/.test(key) ? 'Section' : '', what: '', n, at: -1});
+  return out;
+}
+// the citation keys: \bibitem's of the open file; the .aux's \bibcite (BibTeX, natbib), biblatex's
+// and the keys cited (\citation)
+function docCites(text, aux) {
+  const out = new Map(), add = (key, n) => { const o = out.get(key); if (!o) out.set(key, {key, n: n || '', what: ''}); else if (n && !o.n) o.n = n; };
+  for (const m of (aux || '').matchAll(/\\bibcite\{([^{}]+)\}\{\{?([^{}]*)/g)) add(m[1], m[2]);
+  for (const m of (aux || '').matchAll(/\\(?:abx@aux@cite\{[^{}]*\}|citation)\{([^{}]+)\}/g)) for (const k of m[1].split(',')) if (k.trim() && k !== '*') add(k.trim());
+  for (const m of text.matchAll(/\\bibitem(?:\[[^\]]*\])?\{([^{}]+)\}\s*([^\n]*)/g)) {
+    add(m[1]); out.get(m[1]).what = m[2].replace(/\\[A-Za-z]+\*?|[{}]/g, '').trim().slice(0, 48);
+  }
+  return [...out.values()];
+}
+// the .aux of the last run (TeX in the browser), or '' (none, or not in time) -- kept for the
+// document it is of (PV.aux: {of, text})
+async function docAux() {
+  try { return typeof LT !== 'undefined' && LT.aux ? await LT.aux() : ''; } catch (err) { return ''; }
+}
+const auxNow = () => (PV.aux && PV.aux.of === S.repo + '\n' + S.doc ? PV.aux.text : '');
+
+// a reference to label L with command `name`, as the document can have it: the command, or the
+// words it would show (no hyperref: "Equation~\eqref{..}"; a label of a kind not known: \ref)
+function refLatex(name, L, pk) {
+  if (cmdOk(name, pk)) return `\\${name}{${L.key}}`;
+  if (name === 'eqref') return `(\\ref{${L.key}})`;
+  if (name === 'nameref' || !L.kind || L.kind === 'Item') return `\\ref{${L.key}}`;
+  if (L.kind === 'Equation') return pk.has('amsmath') ? `Equation~\\eqref{${L.key}}` : `Equation~(\\ref{${L.key}})`;
+  return `${L.kind}~\\ref{${L.key}}`;
+}
+// the reference command the menu's Insert reference writes: \autoref, else \cref, else words + \ref
+const bestRef = (pk) => pk.has('hyperref') ? 'autoref' : pk.has('cleveref') ? 'cref' : 'autoref';
+
+// command `name` (CMDS, or not) typed at offset o of text, `then` the character after it:
+// {a, b, ins, caret} -- a math symbol in text a formula ($\alpha$; into the $..$ just before or after
+// it; \alpha_ or \alpha^: its script in the formula, the caret in it); a text symbol \name{}; in a
+// formula, or a command not listed, itself (a space after it before a letter)
+function cmdEdit(text, o, name, then) {
+  const c = CMDS.get(name), math = inMath(text, o), cmd = '\\' + name;
+  const put = (a, ins, caret) => ({a, b: a, ins, caret: caret === undefined ? a + ins.length : caret});
+  if (c && c[1] === 'm' && !math) {
+    const scr = then === '^' || then === '_' ? then + '{}' : '';
+    // (a $ just before or after: \(..\) -- $\alpha$$\beta$ would be $$, a display)
+    const dollar = (i) => text[i] === '$' && !escaped(text, i);
+    const [l, r] = dollar(o - 1) || dollar(o) ? ['\\(', '\\)'] : ['$', '$'];
+    const ins = l + cmd + scr + r;
+    return put(o, ins, scr ? o + ins.length - r.length - 1 : o + ins.length);   // (after it; a script's: in its {})
+  }
+  if (c && c[1] === 't' && !math) return put(o, cmd + '{}');
+  return put(o, cmd + (/[A-Za-z@]/.test(text[o] || '') || (then && /[A-Za-z@]/.test(then)) ? ' ' : ''));
+}
+// may the box open at offset o (a \ typed there is LaTeX's)? Not in verbatim, a comment, a URL
+function cmdHere(text, o) {
+  if (VERB_ENV.test(envAt(text, o)) || inComment(text, o)) return false;
+  const ls = text.lastIndexOf('\n', o - 1) + 1, line = text.slice(ls, o);
+  return !/\\(?:url|path|nolinkurl|href)\{[^}]*$|\\verb\*?([^A-Za-z\s])(?:(?!\1).)*$/.test(line);
+}
+
+// the box: PV.cb = {box, input, list, items, i (marked; -1 none), stage: 'name' | 'label', cmd, el}
+// -> false when it could not open
+function cmdBox(stage, cmd) {
+  cmdClose();
+  if (!PV.caret || !PV.cd || PV.caret.file !== S.file) return false;
+  const el = pgEl(PV.cd.p); if (!el) return false;
+  if (PV.fb && !PV.fb.editing) formulaHide();   // (a reference's box: this one instead)
+  const box = document.createElement('div'), input = document.createElement('input'), list = document.createElement('div'), hint = document.createElement('div');
+  box.className = 'fbox cbox'; list.className = 'clist'; hint.className = 'fhint';
+  input.spellcheck = false; input.autocomplete = 'off';
+  input.setAttribute('autocapitalize', 'off'); input.setAttribute('autocorrect', 'off'); input.setAttribute('aria-label', 'A LaTeX command');
+  box.append(input, list, hint);
+  const k = pageScale(PV.cd.p), dy = PV.gap && !PV.cd.virt && inGap(PV.cd.p, PV.cd.x, PV.cd.y0) ? PV.gap.dy : 0;
+  Object.assign(box.style, {left: Math.max(4, Math.min(el.clientWidth - 300, PV.cd.x * k - 8)) + 'px', top: ((PV.cd.y1 + dy) * k + 6) + 'px',
+                            maxWidth: Math.max(240, el.clientWidth - 8) + 'px'});
+  el.append(box);
+  const cb = PV.cb = {box, input, list, hint, el, items: [], i: -1, stage, cmd, labels: null};
+  input.addEventListener('input', (e) => { if (!e.isComposing) cmdFill(cb); });
+  input.addEventListener('compositionend', () => cmdFill(cb));
+  input.addEventListener('keydown', (e) => cmdKey(cb, e));
+  input.addEventListener('blur', () => setTimeout(() => {
+    if (PV.cb !== cb || document.activeElement === input) return;
+    const a = document.activeElement;
+    cmdClose(!a || a === document.body);   // (the focus gone elsewhere -- the source editor --: left there)
+  }, 0));
+  list.addEventListener('mousedown', (e) => {   // (a click on one: it; the input keeps the focus)
+    e.preventDefault(); e.stopPropagation();
+    const it = e.target.closest('.ci'); if (it) { cb.i = +it.dataset.i; cmdTake(cb); }
+  });
+  box.addEventListener('mousedown', (e) => e.stopPropagation());
+  if (stage === 'label') { input.value = `\\${cmd}{`; cmdLabels(cb); }
+  else input.value = '\\';
+  input.focus({preventScroll: true});
+  input.setSelectionRange(input.value.length, input.value.length);
+  cmdFill(cb);
+  return true;
+}
+function cmdClose(refocus) {
+  const cb = PV.cb; if (!cb) return;
+  PV.cb = null; cb.box.remove();
+  if (refocus) focusKb();
+}
+// the labels (or citation keys) for the box, the .aux's numbers once they come
+function cmdLabels(cb) {
+  const text = docText(), cite = CMDS.get(cb.cmd) && CMDS.get(cb.cmd)[1] === 'c', of = S.repo + '\n' + S.doc;
+  const make = (aux) => (cite ? docCites(text, aux).map((c) => ({key: c.key, n: c.n ? '[' + c.n + ']' : '', kind: '', what: c.what}))
+                              : docLabels(text, aux).map((L) => Object.assign({}, L, {n: L.n ? (L.kind === 'Equation' ? '(' + L.n + ')' : L.n) : ''})));
+  cb.labels = make(auxNow());
+  docAux().then((aux) => { if (!aux || of !== S.repo + '\n' + S.doc) return; PV.aux = {of, text: aux}; if (PV.cb === cb) { cb.labels = make(aux); cmdFill(cb); } });
+}
+// the list for what is typed now; a character that ends a name (typed, pasted, a phone's keyboard):
+// the name taken, the rest typed after it
+function cmdFill(cb) {
+  if (PV.cb !== cb) return;
+  const v = cb.input.value, pk = docPackages(docText(), auxNow());
+  let items = [];
+  if (cb.stage === 'name') {
+    if (!v.startsWith('\\')) { cmdClose(true); return; }   // (its \ rubbed out: nothing)
+    const m = /^\\([A-Za-z@]*)([\s\S]*)$/.exec(v), q = m[1];
+    if (m[2]) {
+      if (!q) { cmdClose(true); cmdPut(() => ({ins: '\\' + m[2]})); return; }   // (\% \& \{ \\ ...: as typed)
+      cmdTake(cb, true, m[2]); return;
+    }
+    const all = [...CMDS.keys()].filter((n) => cmdOk(n, pk) || n === q);
+    const starts = all.filter((n) => n.startsWith(q)), lower = all.filter((n) => !n.startsWith(q) && n.toLowerCase().startsWith(q.toLowerCase()));
+    items = (q ? [...starts.filter((n) => n === q), ...starts.filter((n) => n !== q), ...lower] : all.filter((n) => /^(?:autoref|eqref|ref|cite|sim|approx|alpha|beta|pm|times|ldots|leq|geq|infty|to)$/.test(n)))
+      .slice(0, 8).map((n) => ({name: n, show: CMDS.get(n)[0].replace(/·/g, ' '), kind: CMDS.get(n)[1]}));
+    if (!q) cb.i = -1; else if (cb.i < 0) cb.i = 0;   // (nothing typed yet: none marked -- Enter takes none)
+    cb.hint.textContent = !q ? 'a command\'s name · ↓ to choose · Esc: none' : items.length ? 'Enter: this one · Esc: none' : 'Enter: \\' + q + ' as it is · Esc: none';
+  } else {
+    const m = /^\\([A-Za-z]+)\{([^{}]*)(\}[\s\S]*)?$/.exec(v);
+    if (!m) { cmdClose(true); return; }
+    if (m[3]) { cmdTake(cb, true, m[3].slice(1)); return; }   // (its } typed: the key as typed)
+    const q = m[2].toLowerCase(), all = cb.labels || [];
+    const hit = all.filter((L) => !q || L.key.toLowerCase().includes(q) || (L.what || '').toLowerCase().includes(q));
+    items = [...hit.filter((L) => L.key.toLowerCase() === q), ...hit.filter((L) => L.key.toLowerCase().startsWith(q) && L.key.toLowerCase() !== q),
+             ...hit.filter((L) => !L.key.toLowerCase().startsWith(q))].slice(0, 10);
+    if (cb.i < 0) cb.i = 0;
+    const cite = CMDS.get(cb.cmd) && CMDS.get(cb.cmd)[1] === 'c';
+    cb.hint.textContent = all.length ? 'Enter: this one · Esc: none' : cite ? 'no references found yet (a bibliography, once TeX ran)' : 'no labels in the document yet (\\label{..})';
+  }
+  cb.items = items; cb.i = Math.min(cb.i, items.length - 1);
+  cb.list.innerHTML = items.map((it, i) => `<div class="ci${i === cb.i ? ' on' : ''}" data-i="${i}">` + (cb.stage === 'name'
+    ? `<span class="cg">${esc(it.show)}</span><span class="cn">\\${esc(it.name)}</span>`
+    : `<span class="cg">${esc(it.n || '')}</span><span class="cn">${esc(it.key)}</span><span class="cw">${esc([it.kind, it.what].filter(Boolean).join(' · '))}</span>`) + '</div>').join('');
+  // (on the page: its right edge in, as it widens)
+  const w = cb.box.offsetWidth, l = parseFloat(cb.box.style.left) || 0;
+  if (l + w > cb.el.clientWidth - 4) cb.box.style.left = Math.max(4, cb.el.clientWidth - 4 - w) + 'px';
+}
+function cmdKey(cb, e) {
+  e.stopPropagation();
+  if (e.isComposing || e.keyCode === 229) return;
+  const n = cb.items.length;
+  if (e.key === 'Escape') { e.preventDefault(); cmdClose(true); }
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (n) { cb.i = cb.i < 0 ? (e.key === 'ArrowDown' ? 0 : n - 1) : (cb.i + (e.key === 'ArrowDown' ? 1 : n - 1)) % n; cmdFill(cb); } }
+  else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); cmdTake(cb); }
+  else if (e.key === 'Backspace' && cb.input.selectionStart === cb.input.value.length && cb.input.value === (cb.stage === 'name' ? '\\' : `\\${cb.cmd}{`)) { e.preventDefault(); cmdClose(true); }
+}
+// the one marked (exact: the name or key as typed) into the text; `then`: what was typed after it
+function cmdTake(cb, exact, then) {
+  if (PV.cb !== cb) return;
+  if (cb.stage === 'name') {
+    const q = (/^\\([A-Za-z@]*)/.exec(cb.input.value) || ['', ''])[1], it = exact || cb.i < 0 ? null : cb.items[cb.i];
+    const name = it ? it.name : q;
+    if (!name) { cmdClose(true); return; }
+    const c = CMDS.get(name);
+    if (c && (c[1] === 'r' || c[1] === 'c')) {   // (a reference: its label next, in the box -- what was typed after \ref{ kept)
+      cb.stage = 'label'; cb.cmd = name; cb.i = 0;
+      cb.input.value = `\\${name}{` + (then && then[0] === '{' ? then.slice(1) : '');
+      cmdLabels(cb); cmdFill(cb);
+      return;
+    }
+    cmdClose(true);
+    const first = then ? then[0] : '';
+    cmdPut((text, o) => cmdEdit(text, o, name, first));
+    let rest = then || '';
+    if (first === '^' || first === '_') rest = rest.slice(1);   // (the script's ^ or _ is in the formula already)
+    cmdType(rest);
+    return;
+  }
+  const m = /^\\([A-Za-z]+)\{([^{}]*)/.exec(cb.input.value), name = m ? m[1] : cb.cmd, typed = m ? m[2].trim() : '';
+  const L = exact ? (cb.labels || []).find((x) => x.key === typed) : cb.items[cb.i];
+  const key = L ? L.key : typed;
+  cmdClose(true);
+  if (!key) return;
+  const pk = docPackages(docText(), auxNow()), kind = CMDS.get(name);
+  // (right after a word: a ~ before it -- "metre~\cite{..}", not "metre\cite{..}" run together)
+  const tie = (text, o) => /[A-Za-z0-9.,;:)\]}]/.test(text[o - 1] || '') && !escaped(text, o - 1) ? '~' : '';
+  cmdPut((text, o) => ({ins: tie(text, o) + (kind && kind[1] === 'c' ? `\\${name}{${key}}` : refLatex(name, L || {key, kind: ''}, pk))}));
+  cmdType(then || '');
+}
+// what was typed after a command, as typing it on the page: a \ opens the box again
+function cmdType(s) {
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') {
+      if (cmdHere(docText(), PV.caret.offset) && cmdBox('name')) { PV.cb.input.value = '\\' + s.slice(i + 1); cmdFill(PV.cb); return; }
+      replaceSel('\\'); continue;
+    }
+    if (s[i] === ' ' && extraSpace(docText(), PV.caret.offset)) replaceSel('~');
+    else { let j = i; while (j + 1 < s.length && s[j + 1] !== '\\' && s[j + 1] !== ' ') j++; replaceSel(s.slice(i, j + 1)); i = j; }
+  }
+}
+// an edit at the caret -- over the selection --: f(text, o) -> {a?, b?, ins, caret?}
+function cmdPut(f) {
+  if (!PV.caret) return;
+  if (selRange()) deleteSel();
+  const text = docText(), o = PV.caret.offset, r = f(text, o);
+  const a = r.a === undefined ? o : r.a, b = r.b === undefined ? a : r.b;
+  const d = sepName(text, {a, b, ins: r.ins, caret: r.caret === undefined ? a + r.ins.length : r.caret});
+  edit(d.a, d.b, d.ins);
+  if (d.caret !== d.a + d.ins.length || d.a !== o) { PV.anchor = null; setCaret(d.caret, PV.caret.p, true); }
 }
 
 // ---------- keyboard and clipboard ----------
@@ -4689,6 +5022,7 @@ async function keyDown(e) {
     case 'Delete': e.preventDefault(); if (selRange()) deleteSel(); else pageDeleteKey(1); return;
     case 'Enter':
       e.preventDefault();
+      if (PV.fb && PV.fb.field && !PV.fb.editing && !e.shiftKey) { formulaEdit(PV.fb, PV.fb.len); return; }   // (a reference selected: its LaTeX edited in its box)
       if (pageEnterKey(e.shiftKey)) return;   // (a new paragraph, item, row: as a word processor)
       if (!selRange() && !e.shiftKey) formulaPeek();   // (the box for the formula the caret is in now)
       if (PV.fb && !PV.fb.editing && !selRange() && !e.shiftKey) {   // (into the formula's box: the formula as the text is now)
@@ -4757,6 +5091,7 @@ function onInput(e) {
   if (PV.comp) { if (e.inputType !== 'deleteCompositionText') compDone(kb); return; }
   const t = kb.value; kb.value = '';
   if (!t || !PV.caret) return;
+  if (t === '\\' && PV.cd && !selRange() && cmdHere(docText(), PV.caret.offset) && cmdBox('name')) return;   // (a LaTeX command: its name in a box -- cmdBox)
   // LaTeX collapses spaces: a space next to a space would change nothing on the page. As in a word
   // processor it is shown: typed as ~ (a space TeX keeps; one character, one Backspace)
   if (t === ' ' && !selRange() && extraSpace(docText(), PV.caret.offset)) { replaceSel('~'); return; }

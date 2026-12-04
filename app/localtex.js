@@ -292,7 +292,19 @@ const LT = {
     return this.pdfBusy;
   },
 
+  // the .aux files of the last run (a promise of their text; '' when TeX does not answer in time)
+  aux() {
+    if (!this.w || !this.ready) return Promise.resolve('');
+    return new Promise((res) => {
+      const q = this.auxQ = this.auxQ || [];
+      q.push(res);
+      if (q.length === 1) this.w.postMessage({type: 'aux'});
+      setTimeout(() => { const i = q.indexOf(res); if (i >= 0) { q.splice(i, 1); res(''); } }, 6000);   // (TeX busy: its run finished first -- texworker whenIdle)
+    });
+  },
+
   onMsg(m) {
+    if (m.type === 'aux') { const q = this.auxQ || []; this.auxQ = []; for (const f of q) f(m.text || ''); return; }
     if (m.type === 'fetched' || m.type === 'missed' || m.type === 'stale') {   // (a project kept here: remembered for next time)
       // (pre: a file of the preamble's, fetched before TeX ran: texworker.js prefetchDeps)
       if (LP.is(S.repo)) { LP.noteTree(S.repo, m); if (m.type === 'fetched' && m.tree && !m.pre) { this.fetchedN++; if (this.coldDone) this.refetch(); } }
