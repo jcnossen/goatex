@@ -132,3 +132,109 @@ const FigurePaste = (() => {
   }
   return {handle, mapped, insert, report};
 })();
+
+// Keep source offsets so editing the metadata leaves the image and layout intact.
+function figureFields(text) {
+  const figures = [], literals = formulaIndex(text).literals;
+  const tokens = /\\(begin|end)\s*\{([^{}\n]+)\}|\\(caption|label)(?![A-Za-z@])|\\[a-zA-Z@]+|\\[\s\S]|[{}]/g;
+  let figure, depth = 0;
+  for (let m; (m = tokens.exec(text));) {
+    const literal = rangeAtOffset(literals, m.index);
+    if (literal) { tokens.lastIndex = literal.e + 1; continue; }
+    if (m[1] === 'begin') {
+      if (!figure && /^figure\*?$/.test(m[2])) {
+        figure = {start:m.index, env:m[2], nested:[], complex:false};
+        depth = 0;
+      } else if (figure) figure.nested.push(m[2]);
+    } else if (m[1] === 'end' && figure) {
+      if (figure.nested.length) {
+        if (figure.nested.pop() !== m[2]) figure.complex = true;
+      } else if (m[2] === figure.env) {
+        if (depth !== 0) figure.complex = true;
+        figure.end = m.index;
+        figures.push(figure);
+        figure = null;
+      }
+    } else if (figure && m[3] && figure.nested.length) {
+      // A subfigure owns its metadata. Other nested captions can number the parent.
+      if (!figure.nested.includes('subfigure')) figure.complex = true;
+    } else if (figure && !figure.nested.length) {
+      if (m[0] === '{') depth++;
+      if (m[0] === '}') depth--;
+      if (!m[3]) continue;
+      const name = m[3];
+      const arg = /^\s*(?:\[[^\]\n]*\]\s*)?\{/.exec(text.slice(tokens.lastIndex));
+      if (depth !== 0 || !arg || figure[name]) { figure.complex = true; continue; }
+      const from = tokens.lastIndex + arg[0].length;
+      const to = closeOf(text, from - 1);
+      if (to < from) { figure.complex = true; continue; }
+      const value = text.slice(from, to);
+      if (/\\(?:end\s*\{figure\*?\}|label\s*\{)|(^|[^\\])%/.test(value)) figure.complex = true;
+      figure[name] = {start:m.index, from, to, value};
+      tokens.lastIndex = to + 1;
+    }
+  }
+  return figures;
+}
+
+function editFigure() {
+  const view = S.view, file = S.file, repo = S.repo, doc = view.state.doc;
+  const text = doc.toString(), figures = figureFields(text);
+  const dialog = $('#figdialog'), form = dialog.querySelector('form');
+  const {figure:select, caption, label, cancel} = form.elements;
+  const save = form.querySelector('[type=submit]'), status = form.querySelector('[role=status]');
+  const caret = view.state.selection.main.head;
+  select.replaceChildren(...figures.map((f, i) => new Option((i + 1) + '. ' +
+    (f.caption?.value || f.label?.value || 'Untitled figure'), i)));
+  select.parentElement.hidden = figures.length < 2;
+  if (figures.length) select.selectedIndex = Math.max(0, figures.findLastIndex(f => f.start <= caret));
+  function display() {
+    const f = figures[select.selectedIndex];
+    caption.value = f?.caption?.value || '';
+    label.value = f?.label?.value || '';
+    caption.disabled = label.disabled = save.disabled = !f || f.complex;
+    status.textContent = !f ? 'This file has no figures.' : f.complex ?
+      'Edit this figure’s nested or nonstandard caption and label in the Split source pane.' : '';
+  }
+  select.onchange = display;
+  cancel.onclick = () => dialog.close();
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    if (S.view !== view || S.repo !== repo || S.file !== file || view.state.doc !== doc) {
+      status.textContent = 'The source changed. Reopen Edit figure to use the latest version.';
+      return;
+    }
+    const f = figures[select.selectedIndex], key = label.value.trim(), value = caption.value;
+    if (!key || /[\s\\{}%#,]/.test(key)) {
+      status.textContent = 'Use a label without spaces, backslashes, braces, %, # or commas.';
+      label.focus(); return;
+    }
+    if (key !== f.label?.value && docLabels(text, '').some(item => item.key === key)) {
+      status.textContent = 'This label already exists in this file.'; label.focus(); return;
+    }
+    if (closeOf('{' + value + '}', 0) !== value.length + 1 ||
+        [...value.matchAll(/%/g)].some(m => !escaped(value, m.index))) {
+      status.textContent = 'Balance the caption braces and escape a literal percent sign as \\%.';
+      caption.focus(); return;
+    }
+    const changes = [];
+    let append = '';
+    for (const [name, content] of [['caption', value], ['label', key]]) {
+      const field = f[name];
+      if (!field) {
+        if (name === 'caption' && f.label) {
+          changes.push({from:f.label.start, insert:'\\caption{' + content + '}\n'});
+        } else append += '\\' + name + '{' + content + '}\n';
+      } else if (field.value !== content) changes.push({from:field.from, to:field.to, insert:content});
+    }
+    if (append) changes.push({from:f.end, insert:'\n' + append});
+    if (changes.length) view.dispatch({changes:changes.sort((a,b) => a.from - b.from), userEvent:'input.figure'});
+    dialog.close();
+    if (mode() === 'doc' && PV.caret?.file === file) setCaret(view.state.selection.main.head, PV.caret.p);
+    else if (mode() === 'split') view.focus();
+  };
+  display();
+  dialog.showModal();
+  (caption.disabled ? (figures.length > 1 ? select : cancel) : caption).focus();
+}
