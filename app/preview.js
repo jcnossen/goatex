@@ -2024,13 +2024,47 @@ async function placeOf(o, near) {
   return {p: pos.p, pg: pos.pg, k: g.w === ws[pos.k] ? pos.k : pos.k + 1, x: g.x, v: g.v, y0: g.y0, y1: g.y1, pos};
 }
 
+// During a repaint, the old page has no stops for a newly inserted reference
+// or the text just typed beside it. Use the current source for those stops only.
+function pendingReferenceStop(text, o, page, dir = 0) {
+  const st = PV.srct?.[page];
+  if (!st || typeof st.text !== 'string' || st.path !== LT.rel(S.file)) return null;
+  const change = textShift(st.text, text);
+  if (!change) return null;
+  const start = o > 0 ? text.lastIndexOf('\n', o-1) + 1 : 0;
+  const newline = text.indexOf('\n', o), end = newline < 0 ? text.length : newline;
+  const changedEnd = change.E + change.d;
+  if (end < change.P || start > changedEnd) return null;
+  const refs = /\\(?:eqref|ref)\*?[ \t]*\{[^{}\\%\n]+\}/g;
+  for (const m of text.slice(start,end).matchAll(refs)) {
+    const a = start+m.index, b = a+m[0].length;
+    if (escaped(text,a) || inComment(text,a) || rangeAtOffset(formulaIndex(text).literals,a)) continue;
+    if (a <= changedEnd && b >= change.P) {
+      if (!dir && (a === o || b === o)) return {a,s:a,e:b,b};
+      if (dir > 0 && a === o) return b;
+      if (dir < 0 && b === o) return a;
+    }
+    const ch = dir < 0 ? o-1 : o;
+    if (!dir || ch < change.P || ch >= changedEnd) continue;
+    const edge = ch < a ? a : b;
+    if (ch >= a && ch < b) continue;
+    const between = text.slice(Math.min(edge,ch),Math.max(edge,ch+1));
+    if (/[\\{}$%&#^_~\n]/.test(between)) continue;
+    const step = dir < 0 ? /[\uDC00-\uDFFF]/.test(text[ch]) : text.codePointAt(ch)>0xffff;
+    return o + dir*(step ? 2 : 1);
+  }
+  return null;
+}
+
 // Left/Right: the next stop (dir 1) or the one before (-1) that shows somewhere else than the
 // caret now -- on its page, else the pages after (before) it: the pages in between may show
 // another file's text (\input{authors}); without stops, a character (as before)
 async function arrowTarget(dir) {
-  const o = PV.caret.offset, cd = PV.cd, pt = 65536;
+  const o = PV.caret.offset, cd = PV.cd, pt = 65536, text = docText();
+  const pending = pendingReferenceStop(text,o,PV.caret.p,dir);
+  if (pending !== null) return pending;
   if (!cd) return o + dir;
-  const text = docText(), m0 = inMath(text, o);
+  const m0 = inMath(text, o);
   // (empty paragraphs -- paraGap --: Right from the text before into the first, on to the next; Left
   // from the text after into the last, back to the one before -- past the edge ones: the next stop)
   const gp = paraGap(text, o);
@@ -3808,17 +3842,22 @@ function freshDrop(f) {
 }
 
 // out of the box: 'after' the formula (done), or back on the 'page' where the caret was in the box
-// (the box closed until the caret leaves the formula)
+// A dismissed math preview stays closed inside its formula. For a reference, the
+// two edges are distinct caret stops: crossing to the other edge permits reentry.
 function closeFormula(to) {
   const f = PV.fb; if (!f) return;
   const c = f.ta ? f.ta.selectionStart : f.c;
   f.closing = true;
   formulaHide();
   focusKb();
-  if (f.field) { PV.fOff = f.a; PV.anchor = null; setCaret(f.s + f.len + f.tail, f.p); return; }   // (a reference's box: after it)
+  if (f.field) {
+    const after = f.s + f.len + f.tail;
+    PV.fOff = {start:f.a, offset:after};
+    PV.anchor = null; setCaret(after, f.p); return;
+  }
   // (a new formula left empty: none -- what was there before it back; a $ typed: that $, as text)
   if (f.fresh) { const back = freshDrop(f); if (back !== null) { PV.anchor = null; setCaret(back, f.p, true); return; } }
-  if (to === 'page') { PV.fOff = f.a; setCaret(f.s + c, f.p); }
+  if (to === 'page') { PV.fOff = {start:f.a}; setCaret(f.s + c, f.p); }
   else setCaret(f.s + f.len + f.tail, f.p, true);
 }
 
@@ -3844,15 +3883,17 @@ function formulaPeek() {
   const text = o >= 0 ? docText() : null;
   let sp = o >= 0 ? mathSpan(text, o) : null;
   if (!sp && o >= 0) {
+    sp = pendingReferenceStop(text,o,PV.cd.p);
     const pg = pageNow(PV.hashes[PV.cd.p]);
-    if (pg) {
+    if (!sp && pg) {
       pageStops(pg);
       const r = pg.stops.elements.find(row => row.a === o) || pg.stops.elements.find(row => row.b === o);
       if (r) sp = {a: r.a, s: r.a, e: r.b, b: r.b};
     }
   }
   if (!sp || o < sp.s || o > sp.e) { PV.fOff = null; formulaHide(); return; }
-  if (PV.fOff === sp.a) { formulaHide(); return; }
+  if (PV.fOff?.start === sp.a && (PV.fOff.offset === undefined || PV.fOff.offset === o)) { formulaHide(); return; }
+  PV.fOff = null;
   if (f && (f.a !== sp.a || f.p !== PV.cd.p || !f.el.isConnected)) formulaHide();   // (another formula, page; the pages laid out again)
   let g = PV.fb;
   if (!g) { g = PV.fb = formulaBox(PV.cd.p, sp, {x: PV.cd.x, y0: PV.cd.y0, y1: PV.cd.y1, v: PV.cd.v}); if (!g) return; }
@@ -6170,7 +6211,7 @@ async function keyDown(e) {
       return;   // (a table's cell, a caption: nothing)
     case 'Escape':
       e.preventDefault();
-      if (PV.fb && !PV.fb.editing) { PV.fOff = PV.fb.a; formulaHide(); }   // (the formula's box closed)
+      if (PV.fb && !PV.fb.editing) { PV.fOff = {start:PV.fb.a, offset:PV.fb.field ? o : undefined}; formulaHide(); }   // (the formula's box closed)
       PV.anchor = null; drawSelection(); return;
     case 'Tab': e.preventDefault(); return;
   }
