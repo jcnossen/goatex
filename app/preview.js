@@ -3289,7 +3289,7 @@ function formulaIndex(text) {
   if (mathIndex?.text === text) return mathIndex;
   const spans = [], literals = [];
   const tokens = /%[^\n]*|\\(?:begin|end)\s*\{[^{}\n]+\}|\\verb\*?(?![A-Za-z@])|\\[A-Za-z@]+|\\[\s\S]|[{}$]|\n[ \t]*\n/g;
-  let active;
+  let active, bodyStart = -1;
   const finish = (e, b, closed) => {
     spans.push({a: active.a, s: active.s, e, b, closed});
     active = null;
@@ -3305,6 +3305,7 @@ function formulaIndex(text) {
       literals.push({s: a, e: tokens.lastIndex - 1}); continue;
     }
     const env = /^\\(begin|end)\s*\{([^}]+)\}$/.exec(token);
+    if (env && env[1] === 'begin' && env[2] === 'document' && bodyStart < 0) bodyStart = tokens.lastIndex;
     if (env && env[1] === 'begin' && (VERB_ENV.test(env[2]) || env[2] === 'comment')) {
       const close = '\\end{' + env[2] + '}', z = text.indexOf(close, tokens.lastIndex);
       tokens.lastIndex = z < 0 ? text.length : z + close.length;
@@ -3334,7 +3335,7 @@ function formulaIndex(text) {
     }
   }
   if (active) finish(text.length, text.length, false);
-  return mathIndex = {text, spans, literals};
+  return mathIndex = {text, spans, literals, bodyStart};
 }
 
 function rangeAtOffset(ranges, o) {
@@ -4699,8 +4700,20 @@ function docEnvs(text, pk) {
 }
 // may an environment be made at offset o (the document's text, not a formula, a comment, verbatim)?
 function envHere(text, o) {
-  const bd = text.indexOf('\\begin{document}');
-  return bd >= 0 && o > bd + 16 && !inMath(text, o) && cmdHere(text, o);
+  const {bodyStart, literals} = formulaIndex(text);
+  if (bodyStart >= 0) {
+    if (o < bodyStart) return false;
+  } else {
+    // A linked chapter has no document wrapper of its own. Only accept a file that
+    // contributed ink to the current TeX page, at an editable caret in that file.
+    if (!S.doc || S.file === S.doc || !/\.(?:tex|ltx)$/i.test(S.file) ||
+        PV.caret?.file !== S.file || PV.caret.generated || !PV.cd) return false;
+    const pg = pageOf(PV.cd.p), path = LT.rel(S.file);
+    if (!pg || !Object.values(pg.srcFiles || {}).some(name => name.replace(/^\.\//, '') === path)) return false;
+    // The title page may carry provenance for arguments defined in an included preamble.
+    if (groupsAround(text, o).some(g => g.c && /^(?:title|author|date|thanks|affil|affiliation|address|institute|newcommand|renewcommand|providecommand|DeclareRobustCommand)$/.test(g.c.name))) return false;
+  }
+  return !inMath(text, o) && cmdHere(text, o) && !rangeAtOffset(literals, o);
 }
 // may a display, a list, a block be made there: as envHere, and not in a command's argument (a
 // heading's title, a caption, \textbf{..}), a table's cell, a float

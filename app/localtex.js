@@ -86,9 +86,11 @@ const LT = {
     const curText = cur && cur.text;
     this.texSent = {}; this.masked = {};
     if (cur) { cur.text = ltTex(cur.text); this.texSent[cur.path] = cur.text; this.masked[cur.path] = cur.text !== curText; this.workerVer[cur.path] = ltVer(cur.text); }
-    this.texts[0] = cur && S.file === doc ? curText : undefined;
-    this.texRun = {0: cur && S.file === doc && cur.text !== curText ? cur.text : undefined};
-    this.paths = {0: cur && S.file === doc ? cur.path : undefined};   // (the file each text is of, as TeX names it)
+    // The opening run installs cur.path's exact text, including when it is a chapter.
+    // Its first painted glyphs therefore already map to this file's editor.
+    this.texts[0] = cur ? curText : undefined;
+    this.texRun = {0: cur && cur.text !== curText ? cur.text : undefined};
+    this.paths = {0: cur?.path};
     const open = {type: 'open', repo, main: doc, cur, defer: new URLSearchParams(location.search).get('defer'),
                   wtrace: new URLSearchParams(location.search).get('wtrace') === '1',
                   verify: new URLSearchParams(location.search).get('verify') === '1', fresh: !!fresh};
@@ -349,8 +351,7 @@ const LT = {
       $('#pstat').title = `files ${m.load_ms} ms, first run ${m.run_ms} ms, ${m.checkpoints} checkpoints, ${m.mem_mb} MB`;
       this.warmCache();
       // edits made meanwhile went to the server: the worker typesets the text as it is now
-      if (S.view && S.file === S.doc && S.view.state.doc.toString() !== this.texts[0]) this.edit();
-      else if (S.view && S.file !== S.doc) this.edit();
+      if (S.view && S.file && (this.rel(S.file) !== this.paths[0] || S.view.state.doc.toString() !== this.texts[0])) this.edit();
       return;
     }
     if (m.type === 'cold' || (m.type === 'done' && !m.run)) this.coldDone = true;
