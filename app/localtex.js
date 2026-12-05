@@ -308,6 +308,7 @@ const LT = {
     if (m.type === 'labels') {
       PV.aux = {of:S.repo + '\n' + S.doc,text:m.text};
       PV.cb?.updateAux?.(m.text);
+      PV.fb?.updateAux?.(m.text);
       return;
     }
     if (m.type === 'aux') { const q = this.auxQ || []; this.auxQ = []; for (const f of q) f(m.text || ''); return; }

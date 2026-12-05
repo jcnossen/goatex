@@ -74,6 +74,8 @@
   #cm { flex:1; min-height:0; }
   #cm .cm-editor { height:100%; }
   #cm .cm-scroller { font: 13.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #cm .cm-tooltip-autocomplete { color:#000; background:#fff; }
+  #cm .cm-tooltip-autocomplete ul li[aria-selected="true"] { color:#000; background:#e3edfc; }
   .pv { display:flex; flex-direction:column; min-width:0; background:var(--desk); position:relative; }
   #pages { flex:1; overflow:auto; padding:20px; display:flex; flex-direction:column; align-items:center; gap:18px; outline:none; position:relative; }
   .pg { position:relative; background:#fff; box-shadow: 0 1px 6px rgba(0,0,0,.2); flex:none; cursor:text; user-select:none; }
@@ -738,6 +740,7 @@ async function loadFile(file, withDoc) {
   // the LaTeX highlighting only while the source pane shows (in the page view it would be
   // worked on for every keystroke for nothing)
   S.texLang = tex ? CM.StreamLanguage.define(CM.stex) : null;
+  if (/\.(tex|ltx)$/i.test(file)) exts.push(CM.EditorState.languageData.of(() => [{autocomplete:completeDocumentLabel}]));
   S.lang = new CM.Compartment();
   exts.push(S.lang.of(S.texLang && mode() === 'split' ? S.texLang : []));
   // text edited in this browser and not saved yet (the server was unreachable): that is the newer text

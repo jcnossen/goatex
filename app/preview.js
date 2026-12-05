@@ -3473,25 +3473,45 @@ function citationArgument(source) {
   return /^(\\[A-Za-z]*cite[A-Za-z]*\*?\s*(?:\[[^\]\n]*\]\s*)*\{)([^{}]*)(\})?$/i.exec(source);
 }
 
-function citationPicker({box,input,isNew,accept,importPaper,close,reveal}) {
+function labelArgument(source) {
+  return /^(\\(?:eqref|ref)\*?\s*\{)([^{}]*)(\})?$/.exec(source);
+}
+
+// The two pickers share their layout, filtering and keyboard navigation. A document
+// reference replaces one label. A citation can complete one slot in a list of papers.
+function referencePicker({box,input,isNew,accept,importPaper,close,reveal,labelCommand}) {
+  const argument = labelCommand ? labelArgument : citationArgument;
   const panel=document.createElement('div'), filter=document.createElement('input');
   const results=document.createElement('div'), local=document.createElement('div'), online=document.createElement('div');
   const message=document.createElement('small');
   box.classList.add('citationbox');
   panel.className='citechoices'; results.className='citescroll'; local.className=online.className='citeresults';
-  filter.type='search'; filter.placeholder='Find a reference by title, author or key';
-  filter.setAttribute('aria-label','Find a reference');
-  local.setAttribute('aria-label','Project references'); online.setAttribute('aria-label','Online papers');
+  filter.type='search'; filter.placeholder=labelCommand ? 'Find a label by key, caption or equation' : 'Find a reference by title, author or key';
+  filter.setAttribute('aria-label',labelCommand ? 'Find a document label' : 'Find a reference');
+  local.setAttribute('aria-label',labelCommand ? 'Document labels' : 'Project references'); online.setAttribute('aria-label','Online papers');
   message.setAttribute('role','status');
   results.append(local,online,message); panel.append(filter,results); box.append(panel);
-  const original=new Set(isNew ? [] : (citationArgument(input.value)?.[2] || '').split(',').map(s=>s.trim()));
+  const original=new Set(isNew ? [] : (argument(input.value)?.[2] || '').split(',').map(s=>s.trim()));
   const entries=new Map();
   let selected='', papers=[], status='', loadMessage='Loading project references…', fragment='', edited=false, applying=false;
   let disposed=false, frame;
   const add=items=>{for(const entry of items) {
     if (!entries.has(entry.key) || entry.what || entry.alias) entries.set(entry.key,{...entries.get(entry.key),...entry});
   }};
-  add(docCites(docText(),auxNow()));
+  const sourceLabels = labelCommand ? docLabels(docText(),'') : [];
+  function updateAux(aux) {
+    if (!labelCommand || disposed) return;
+    entries.clear();
+    const numbers = new Map(docLabels('',aux).map(l => [l.key,l]));
+    for (const l of sourceLabels) {
+      if (entries.has(l.key)) continue;
+      entries.set(l.key,{...l,n:numbers.get(l.key)?.n || ''});
+      numbers.delete(l.key);
+    }
+    for (const l of numbers.values()) entries.set(l.key,l);
+    render();
+  }
+  if (!labelCommand) add(docCites(docText(),auxNow()));
 
   function layout() {
     cancelAnimationFrame(frame);
@@ -3515,8 +3535,9 @@ function citationPicker({box,input,isNew,accept,importPaper,close,reveal}) {
   resize.observe($('#pages'));
   window.visualViewport?.addEventListener('resize',layout);
   function activeSlot() {
-    const m=citationArgument(input.value);
+    const m=argument(input.value);
     if (!m) return null;
+    if (labelCommand) return {m,keys:m[2],token:m[2].trim(),replace:true};
     const keys=m[2], pos=Math.max(0,Math.min(keys.length,(input.selectionStart ?? input.value.length)-m[1].length));
     const a=keys.lastIndexOf(',',pos-1)+1, next=keys.indexOf(',',pos), b=next<0 ? keys.length : next;
     const token=keys.slice(a,b).trim();
@@ -3525,6 +3546,7 @@ function citationPicker({box,input,isNew,accept,importPaper,close,reveal}) {
     return {m,keys,a,b,token,replace};
   }
   function choosing(slot,key) {
+    if (labelCommand) return slot.m[1]+key+'}';
     const {m,keys,a,b,replace}=slot;
     if (replace) {
       const current=keys.slice(a,b), leading=current.match(/^\s*/)[0];
@@ -3565,13 +3587,17 @@ function citationPicker({box,input,isNew,accept,importPaper,close,reveal}) {
     if (slot.replace) used.delete(slot.token);
     const q=filter.value.trim(), matches=[];
     for (const entry of entries.values()) if (!used.has(entry.key) && References.matches(entry,q)) matches.push(entry);
+    if (labelCommand) {
+      const term=q.toLowerCase(), rank=l=>l.key.toLowerCase()===term ? 0 : l.key.toLowerCase().startsWith(term) ? 1 : 2;
+      matches.sort((a,b)=>rank(a)-rank(b) || (labelCommand==='eqref' ? Number(b.kind==='Equation')-Number(a.kind==='Equation') : 0));
+    }
     const selectedFocus=results.contains(document.activeElement);
     local.replaceChildren(...matches.map(entry=>{
       const b=document.createElement('button'); b.type='button'; b.dataset.id='local:'+entry.key;
-      b.textContent=entry.what ? entry.key+' · '+entry.what : entry.key;
+      b.textContent=[entry.key, labelCommand && [entry.kind,entry.n].filter(Boolean).join(' '), entry.what].filter(Boolean).join(' · ');
       b.onclick=()=>choose(entry.key); return b;
     }));
-    if(!matches.length) local.textContent=loadMessage || (q ? 'No matching project references.' : 'No more project references.');
+    if(!matches.length) local.textContent=loadMessage || (labelCommand ? (q ? 'No matching labels.' : 'No labels in this document.') : q ? 'No matching project references.' : 'No more project references.');
     online.replaceChildren(...papers.map(p=>{
       const b=References.paperButton(p,()=>{
         const slot=activeSlot(); if(slot)importPaper(p,key=>choosing(slot,key));
@@ -3587,7 +3613,7 @@ function citationPicker({box,input,isNew,accept,importPaper,close,reveal}) {
     }
     layout();
   }
-  const search=References.typeahead(filter,(items,msg)=>{papers=items;status=msg;render();});
+  const search=labelCommand ? {update:render,dispose(){}} : References.typeahead(filter,(items,msg)=>{papers=items;status=msg;render();});
   function sync() {
     if (applying || disposed) return;
     edited=true; selected='';
@@ -3597,7 +3623,7 @@ function citationPicker({box,input,isNew,accept,importPaper,close,reveal}) {
   input.addEventListener('input',sync);
   filter.addEventListener('input',()=>{selected='';render();});
   function keydown(e) {
-    if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey || !citationArgument(input.value))return;
+    if(e.isComposing || e.ctrlKey || e.metaKey || e.altKey || !argument(input.value))return;
     const list=buttons(), active=list.findIndex(b=>b.dataset.id===selected);
     const inRow=results.contains(e.target);
     if(e.key==='Escape') {
@@ -3627,48 +3653,65 @@ function citationPicker({box,input,isNew,accept,importPaper,close,reveal}) {
     }
   }
   function finish() {
-    const m=citationArgument(input.value);
+    const m=argument(input.value);
     if(m?.[2].trim()) accept(m[1]+m[2]+'}');
     else close();
   }
   box.addEventListener('keydown',keydown,true);
   results.addEventListener('focusin',e=>{if(e.target.dataset.id)mark(e.target.dataset.id,true);});
-  References.projectEntries().then(items=>{
-    if(!disposed){add(items);loadMessage='';render();}
-  }).catch(()=>{if(!disposed){loadMessage='A project bibliography could not be read.';render();}});
-  docAux().then(aux=>{if(!disposed && aux){add(docCites(docText(),aux));render();}}).catch(()=>{});
+  if (labelCommand) {
+    loadMessage='Looking for document labels…';
+    updateAux(auxNow());
+    includedLabels().then(items=>{
+      if (disposed) return;
+      sourceLabels.push(...items); loadMessage=''; updateAux(auxNow());
+    }).catch(()=>{if (!disposed) { loadMessage='Some document labels could not be read.'; render(); }});
+  } else {
+    References.projectEntries().then(items=>{
+      if(!disposed){add(items);loadMessage='';render();}
+    }).catch(()=>{if(!disposed){loadMessage='A project bibliography could not be read.';render();}});
+    docAux().then(aux=>{if(!disposed && aux){add(docCites(docText(),aux));render();}}).catch(()=>{});
+  }
   if(isNew)sync();else render();
-  return {finish,dispose(){
+  return {finish,argument,updateAux,dispose(){
     disposed=true;search.dispose();resize.disconnect();cancelAnimationFrame(frame);
     window.visualViewport?.removeEventListener('resize',layout);
     input.removeEventListener('input',sync);box.removeEventListener('keydown',keydown,true);
   }};
 }
 
-function citationChoices(f) {
-  if (!citationArgument(f.ta.value)) return;
-  const picker=citationPicker({box:f.box,input:f.ta,isNew:false,reveal:f.reveal,
+function referenceChoices(f) {
+  const label=labelArgument(f.ta.value);
+  if (!label && !citationArgument(f.ta.value)) return;
+  const picker=referencePicker({box:f.box,input:f.ta,isNew:false,reveal:f.reveal,labelCommand:label && /^\\(\w+)/.exec(label[1])[1],
     close:()=>closeFormula('page'),accept:value=>{
       f.ta.value=value; f.ta.setSelectionRange(value.length-1,value.length-1);
       f.ta.dispatchEvent(new Event('input',{bubbles:true}));
+      if (label) closeFormula('after');
     },importPaper:(paper,withKey)=>{
       const from=f.s,to=from+f.len;
       closeFormula('after'); References.open({paper,citation:{from,to,withKey}});
     }});
   f.disposeChoices=picker.dispose;
+  if (label) f.updateAux=picker.updateAux;
 }
 
-function newCitationPicker(cb) {
+function newReferencePicker(cb,labelCommand) {
   const range=selRange() || [PV.caret.offset,PV.caret.offset];
   const tie=/[A-Za-z0-9.,;:)\]}]/.test(docText()[range[0]-1]||'') && !escaped(docText(),range[0]-1) ? '~' : '';
   cb.list.hidden=true;
   cb.hint.textContent='↓ or ↑ to choose · Enter to insert · Esc to cancel';
-  cb.cites=citationPicker({box:cb.box,input:cb.input,isNew:true,close:()=>cmdClose(true),
-    accept:value=>{cmdClose(true);cmdPut(()=>({ins:tie+value}));},
+  cb.picker=referencePicker({box:cb.box,input:cb.input,isNew:true,labelCommand,close:()=>cmdClose(true),
+    accept:value=>{
+      if (labelCommand==='eqref' && docs().includes(S.file) && !docPackages(docText(),auxNow()).has('amsmath'))
+        value=refLatex('eqref',{key:labelArgument(value)[2]},new Set());
+      cmdClose(true);cmdPut(()=>({ins:tie+value}));
+    },
     importPaper:(paper,make)=>{
       cmdClose(true);
       References.open({paper,citation:{from:range[0],to:range[1],withKey:key=>tie+make(key)}});
     }});
+  if (labelCommand) cb.updateAux=cb.picker.updateAux;
 }
 
 // the caret into the box: its LaTeX edited there, the caret at c
@@ -3720,7 +3763,7 @@ function formulaEdit(f, c, sourceClick = false) {
     else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); closeFormula('after'); }
   });
   if (f.field) {
-    citationChoices(f);
+    referenceChoices(f);
     if (f.disposeChoices && !sourceClick) c=ta.value.length-(ta.value.endsWith('}')?1:0);
   }
   f.box.addEventListener('focusout', () => setTimeout(() => {
@@ -3729,7 +3772,8 @@ function formulaEdit(f, c, sourceClick = false) {
   fit();
   ta.focus({preventScroll: true});
   c = Math.max(0, Math.min(ta.value.length, c));
-  ta.setSelectionRange(c, c);
+  const label = !sourceClick && f.field && labelArgument(ta.value);
+  ta.setSelectionRange(label ? label[1].length : c, c);
   if (PV.caretEl) PV.caretEl.style.display = 'none';   // (the caret is the box's now -- not one on the page too)
 }
 
@@ -4143,7 +4187,8 @@ function docLabels(text, aux) {
     const i = m.index, key = m[3];
     if (seen.has(key)) continue;
     seen.add(key);
-    const top = st[st.length - 1], env = top ? top.name.replace(/\*$/, '') : '';
+    const top = [...st].reverse().find(x=>LABEL_KIND[x.name.replace(/\*$/, '')] || MATH_ENVS.test(x.name) || LIST_ENV.test(x.name)) || st[st.length-1];
+    const env = top ? top.name.replace(/\*$/, '') : '';
     let kind = '', what = '';
     // (a heading's: on the label's line, or the line before it with nothing else on the label's)
     const ls = text.lastIndexOf('\n', i - 1) + 1, pl = ls > 0 ? text.lastIndexOf('\n', ls - 2) + 1 : 0;
@@ -4167,10 +4212,74 @@ function docLabels(text, aux) {
     } else if (LIST_ENV.test(env)) kind = 'Item';
     else if (/^(?:theorem|lemma|proposition|corollary|definition|remark|example)$/.test(env)) kind = env[0].toUpperCase() + env.slice(1);
     what = what.replace(/\\label\{[^}]*\}/g, '').replace(/\s+/g, ' ').trim();
-    out.push({key, kind, what: what.length > 48 ? what.slice(0, 46) + '…' : what, n: nums.get(key) || '', at: i});
+    out.push({key, kind, what, n: nums.get(key) || '', at: i});
   }
   for (const [key, n] of nums) if (!seen.has(key)) out.push({key, kind: /^eq/.test(key) ? 'Equation' : /^fig/.test(key) ? 'Figure' : /^tab/.test(key) ? 'Table' : /^(?:sec|ch)/.test(key) ? 'Section' : '', what: '', n, at: -1});
   return out;
+}
+// Read the other sources linked by this document once per picker. Typing then
+// filters its in-memory labels, including matches near the end of long captions.
+async function includedLabels() {
+  const repo=S.repo, activeFile=S.file, main=S.doc || activeFile, activeText=docText();
+  const known=new Set(S.info.files), visited=new Set(), labels=[];
+  function resolve(base,name) {
+    if (name.startsWith('/') || /[\\{}]/.test(name)) return null;
+    const parts=base.split('/').slice(0,-1);
+    for (const part of name.split('/')) {
+      if (part==='..') { if (!parts.length) return null; parts.pop(); }
+      else if (part && part!=='.') parts.push(part);
+    }
+    const path=parts.join('/');
+    return known.has(path) ? path : known.has(path+'.tex') ? path+'.tex' : null;
+  }
+  async function visit(file) {
+    if (!file || visited.has(file)) return;
+    visited.add(file);
+    let source=activeText;
+    if (file!==activeFile) {
+      const r=await api('/api/file?'+new URLSearchParams({repo,path:file}));
+      if (!r.ok) return;
+      source=r.d.content;
+      labels.push(...docLabels(source,''));
+    }
+    const children=[];
+    for (const m of source.matchAll(/\\[%\\]|%[^\n]*|\\(?:input|include|subfile)\s*(?:\{([^{}]+)\}|([^\s%{}\\]+))/g)) {
+      if (!(m[1] || m[2]) || escaped(source,m.index)) continue;
+      const name=(m[1] || m[2]).trim();
+      children.push(resolve(main,name) || resolve(file,name));
+    }
+    await Promise.all(children.map(visit));
+  }
+  await Promise.all([visit(main),visit(activeFile)]);
+  return labels;
+}
+// CodeMirror uses the same label and caption data in the Split source pane.
+async function completeDocumentLabel(context) {
+  const {state,pos}=context, line=state.doc.lineAt(pos);
+  const before=line.text.slice(0,pos-line.from);
+  const m=/\\(eqref|ref)\*?\s*\{([^{}\n]*)$/.exec(before);
+  if (!m || escaped(before,m.index) || /(^|[^\\])(?:\\\\)*%/.test(before.slice(0,m.index))) return null;
+  const from=pos-m[2].length, entries=new Map();
+  for (const label of docLabels(state.doc.toString(),auxNow())) entries.set(label.key,label);
+  for (const label of await includedLabels()) {
+    const current=entries.get(label.key);
+    if (!current || current.at<0) entries.set(label.key,{...label,n:current?.n || ''});
+  }
+  if (context.aborted) return null;
+  const options=[...entries.values()].map(l=>({
+    label:[l.key,l.what].filter(Boolean).join(' · '),
+    detail:[l.kind,l.n].filter(Boolean).join(' '),
+    boost:m[1]==='eqref' && l.kind==='Equation' ? 5 : 0,
+    apply(view,option,start,end) {
+      // Consume the remainder of an existing key and its closing brace when editing it.
+      const tail=view.state.doc.lineAt(end).text.slice(end-view.state.doc.lineAt(end).from);
+      const closing=/^[^\s{}\\%]*\}/.exec(tail);
+      const insert=l.key+'}';
+      view.dispatch({changes:{from:start,to:end+(closing?.[0].length || 0),insert},
+        selection:{anchor:start+insert.length},userEvent:'input.complete'});
+    }
+  }));
+  return {from,options,validFor:/^[^{}\n\\]*$/};
 }
 // the citation keys: \bibitem's of the open file; the .aux's \bibcite (BibTeX, natbib), biblatex's
 // and the keys cited (\citation)
@@ -4271,12 +4380,13 @@ function cmdEnvs(cb) {
 }
 function cmdClose(refocus) {
   const cb = PV.cb; if (!cb) return;
-  PV.cb = null; cb.cites?.dispose(); cb.box.remove();
+  PV.cb = null; cb.picker?.dispose(); cb.box.remove();
   if (refocus) focusKb();
 }
 // the labels (or citation keys) for the box, the .aux's numbers once they come
 function cmdLabels(cb) {
-  if (CMDS.get(cb.cmd)?.[1]==='c') { newCitationPicker(cb); return; }
+  if (/^(eqref|ref)$/.test(cb.cmd)) { newReferencePicker(cb,cb.cmd); return; }
+  if (CMDS.get(cb.cmd)?.[1]==='c') { newReferencePicker(cb); return; }
   const of=S.repo+'\n'+S.doc;
   const make=aux=>docLabels(docText(),aux).map(L=>({...L,n:L.n ? (L.kind==='Equation'?'('+L.n+')':L.n) : ''}));
   cb.updateAux=aux=>{cb.labels=make(aux);cmdFill(cb);};
@@ -4292,12 +4402,12 @@ function cmdLabels(cb) {
 // the name taken, the rest typed after it
 function cmdFill(cb) {
   if (PV.cb !== cb) return;
-  if (cb.cites) {
+  if (cb.picker) {
     const v=cb.input.value, end=v.indexOf('}',v.indexOf('{')+1);
-    if(end>=0 && citationArgument(v.slice(0,end+1))) {
-      cb.input.value=v.slice(0,end+1); cb.cites.finish();
+    if(end>=0 && cb.picker.argument(v.slice(0,end+1))) {
+      cb.input.value=v.slice(0,end+1); cb.picker.finish();
       if(end+1<v.length)cmdType(v.slice(end+1));
-    } else if (!citationArgument(v)) cmdClose(true);
+    } else if (!cb.picker.argument(v)) cmdClose(true);
     return;
   }
   const v = cb.input.value, pk = docPackages(docText(), auxNow());
@@ -4354,7 +4464,7 @@ function cmdFill(cb) {
 }
 function cmdKey(cb, e) {
   e.stopPropagation();
-  if (cb.cites) return;
+  if (cb.picker) return;
   if (e.isComposing || e.keyCode === 229) return;
   const n = cb.items.length;
   if (e.key === 'Escape') { e.preventDefault(); cmdClose(true); }

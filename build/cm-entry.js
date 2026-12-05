@@ -7,7 +7,7 @@ import { keymap, lineNumbers, highlightActiveLineGutter, highlightSpecialChars, 
          rectangularSelection, crosshairCursor, highlightActiveLine } from '@codemirror/view';
 import { indentWithTab, undo, redo, history, defaultKeymap, historyKeymap } from '@codemirror/commands';
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
-import { closeBrackets, autocompletion, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete';
+import { closeBrackets, autocompletion, acceptCompletion, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete';
 import { lintKeymap } from '@codemirror/lint';
 
 // basicSetup (codemirror 6.0.2) in two parts: what the editor's state needs whether it shows or not
@@ -17,13 +17,13 @@ import { lintKeymap } from '@codemirror/lint';
 const coreSetup = () => [
   history(),
   EditorState.allowMultipleSelections.of(true),
-  keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap,
+  keymap.of([{key: 'Tab', run: acceptCompletion}, ...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap,
              ...foldKeymap, ...completionKeymap, ...lintKeymap]),
 ];
 const viewSetup = () => [
   lineNumbers(), highlightActiveLineGutter(), highlightSpecialChars(), foldGutter(), drawSelection(),
   dropCursor(), indentOnInput(), syntaxHighlighting(defaultHighlightStyle, {fallback: true}),
-  bracketMatching(), closeBrackets(), autocompletion(), rectangularSelection(), crosshairCursor(),
+  bracketMatching(), closeBrackets(), autocompletion({activateOnTypingDelay: 30, interactionDelay: 0}), rectangularSelection(), crosshairCursor(),
   highlightActiveLine(), highlightSelectionMatches(),
 ];
 
