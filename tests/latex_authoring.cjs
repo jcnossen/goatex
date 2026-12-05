@@ -166,9 +166,10 @@ async function visibleDocument(page, spec) {
 }
 
 async function persisted(page,id,expected) {
-  await until(page, async ({id,expected}) =>
-    new TextDecoder().decode(await LP.readFile(id,'main.tex')) === expected,
-  {id,expected},'IndexedDB to contain the exact edited source');
+  await until(page, async ({id,expected}) => {
+    const file=await LP.readFile(id,'main.tex'), bytes=new TextEncoder().encode(expected);
+    return file?.length===bytes.length && bytes.every((b,i)=>file[i]===b);
+  },{id,expected},'IndexedDB to contain the exact edited source');
 }
 
 async function markedWord(page, word) {
@@ -281,6 +282,7 @@ async function runCase(browser,c) {
       await page.reload();
       await visibleDocument(page,{words:['1Headingword','1Listword','2Newitem','Tailword']});
       assert.equal(await page.evaluate(()=>docText()),saved);
+      await persisted(page,id,saved);
     } else if(c.visual) {
       await markedWord(page,c.visual);
       const start=source.indexOf(c.visual);
@@ -295,11 +297,13 @@ async function runCase(browser,c) {
       await page.reload();
       await visibleDocument(page,{words:[token]});
       assert.equal(await page.evaluate(()=>docText()),changed,'visual edit kept its surrounding LaTeX across reload');
+      await persisted(page,id,changed);
     } else {
       phase='reload'; await page.reload();
       await visibleDocument(page,c);
       phase='inspect reloaded source';
       assert.equal(await page.evaluate(()=>docText()),source,'source edit survived reload');
+      await persisted(page,id,source);
     }
     assert.deepEqual(errors,[],'browser errors');
   } catch(e) {

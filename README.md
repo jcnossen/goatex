@@ -82,6 +82,10 @@ details by hand also work offline in a local project. Place the cursor in a sent
 before opening the dialog to insert a citation there. Crossref receives the search you
 submit. Searching and citing in a local project require no account.
 
+Paste an image into Document or Split to insert a figure. Choose **Edit figure** to change its
+caption or label. Saving a new label updates existing references in the open file and its linked
+chapters. To insert a reference, type `\ref{`, search by caption or label, and press Enter.
+
 ## How it gets TeX Live
 
 TeX in the browser reads TeX Live's files: packages, fonts, the LaTeX format. `server.py` fetches

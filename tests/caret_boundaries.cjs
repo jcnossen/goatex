@@ -1,5 +1,6 @@
 // Check navigation and actual editing around source-backed and generated page text.
 const assert = require('node:assert/strict');
+const {waitForBrowserCheck}=require('./browser_check.cjs');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const url = process.env.GOATEX_URL || 'http://localhost:8080';
 const source = String.raw`\documentclass{article}
@@ -233,10 +234,24 @@ async function externalBibliography(context) {
         {path:'main.tex',data:enc.encode(tex)},{path:'refs.bib',data:enc.encode(bib)}]);
       go('local:'+id,'main.tex'); return id;
     },{tex,bib});
-    await page.waitForFunction(()=>LT.ready && LT.coldDone && PV.pages===2 && pageNow(PV.hashes[1]) &&
-      pageWords(pageNow(PV.hashes[1])).some(w=>w.t==='Measured'),null,{timeout:120000});
+    // BibTeX first publishes a bibliography and then resolves citation numbers in a later pass.
+    // Wait for that complete layout before measuring words for a real, single pointer click.
+    await page.waitForFunction(tex=>{
+      const pg=pageNow(PV.hashes[1]),sp=pg&&srcPg(pg);
+      if(!LT.ready || !LT.coldDone || !sp || pg.pred || PV.pages!==2 || PV.glide ||
+         PV.srct[1]?.text!==tex || !/ready|complete/.test(document.querySelector('#pstat').textContent))return false;
+      const at=tex.indexOf('\\cite{atlas}'),citation=pg.ops.filter(o=>o.t==='g'&&srcOff(sp,o)===at)
+        .map(o=>glyphInfo(pg.fonts[o.f],o.c).text).join('');
+      return citation.includes('1') && pageWords(pg).some(w=>w.t==='Measured');
+    },tex,{timeout:120000});
     for(const word of ['References','Ada','Measured']) {
       const r=await clickWord(page,{word});
+      // Hit resolution can finish after the pointer event when source data was loaded on demand.
+      await page.waitForFunction(r=>{
+        const c=PV.cd,g=PV.caret?.generated;
+        return c?.p===r.p && c.v>=r.y0-65536 && c.v<=r.y1+65536 &&
+          ((c.x>=r.x0-65536 && c.x<=r.x1+65536) || (g&&g.x1>=r.x0&&g.x0<=r.x1));
+      },r,{timeout});
       const c=await state(page);
       assert(onWord(c,r),'generated external bibliography '+word+': '+JSON.stringify({caret:c,target:r}));
       await page.keyboard.insertText('Q');
@@ -271,10 +286,11 @@ async function normalEdit(page,id,spec) {
   assert(c.o>at && c.o<at+spec.word.length,'caret should be inside source '+spec.word+' at '+c.o);
   const expected=source.slice(0,c.o)+'Q'+source.slice(c.o);
   await page.keyboard.insertText('Q');
-  await page.waitForFunction(async ({id,expected})=>{
+  await waitForBrowserCheck(page,async ({id,expected})=>{
     if(docText()!==expected)return false;
     const bytes=await LP.readFile(id,'main.tex');
-    return bytes&&new TextDecoder().decode(bytes)===expected;
+    const wanted=new TextEncoder().encode(expected);
+    return bytes&&bytes.length===wanted.length&&wanted.every((v,i)=>bytes[i]===v);
   },{id,expected},{timeout});
   await page.keyboard.press('Control+z');
   await page.waitForFunction(text=>docText()===text,source,{timeout});

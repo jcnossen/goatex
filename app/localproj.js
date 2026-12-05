@@ -19,6 +19,11 @@ const LP = {
   idOf(repo) { return repo.slice(6); },
 };
 const LP_TE = new TextEncoder(), LP_TD = new TextDecoder();
+// TextDecoder strips the UTF-8 BOM from imported sources. Restore it on save.
+function lpTextBytes(text, previous) {
+  const hasBOM = previous?.[0] === 0xef && previous[1] === 0xbb && previous[2] === 0xbf;
+  return LP_TE.encode(hasBOM ? '\uFEFF' + text : text);
+}
 
 // ---------- storage (IndexedDB) ----------
 LP.db = function () {
@@ -75,12 +80,14 @@ const lpGone = () => Object.assign(new Error('This project is no longer in this 
 const lpSame = (a, b) => { if (!a || !b) return !a && !b; if (a.length !== b.length) return false; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true; };
 // write files (path -> Uint8Array; null: delete) into project id
 // (expect: [path, the bytes it had when read]: false, nothing written, when it has other bytes now)
-LP.write = async function (id, changes, expect) {
+LP.write = async function (id, changes, expect, checks = []) {
   const db = await LP.db();
   const tx = db.transaction(['projects', 'files'], 'readwrite');
   const rec = await lpReq(tx.objectStore('projects').get(id));
   if (!rec) throw lpGone();
-  if (expect && !lpSame(await lpReq(tx.objectStore('files').get([id, expect[0]])), expect[1])) { tx.abort(); return false; }
+  for (const [path, bytes] of expect ? [expect, ...checks] : checks) {
+    if (!lpSame(await lpReq(tx.objectStore('files').get([id, path])), bytes)) { tx.abort(); return false; }
+  }
   for (const [path, data] of changes) {
     if (data === null) { tx.objectStore('files').delete([id, path]); delete rec.files[path]; }
     else { tx.objectStore('files').put(data, [id, path]); rec.files[path] = data.length; }
@@ -171,11 +178,23 @@ LP.api = async function (url, body) {
       const content = LP_TD.decode(d);
       return ok({content, hash: await sha1hex(content)});
     }
+    if (path === '/api/file/batch' && body) {
+      const checks = [], changes = [], hashes = {};
+      for (const {path, base, content} of body.files) {
+        const bytes = await LP.readFile(id, path);
+        const current = bytes && LP_TD.decode(bytes);
+        if (!bytes || (current !== content && await sha1hex(current) !== base))
+          return no(409, path + ' changed. Reopen Edit figure to retry.');
+        checks.push([path, bytes]); changes.push([path, lpTextBytes(content, bytes)]);
+        hashes[path] = await sha1hex(content);
+      }
+      if (!await LP.write(id, changes, null, checks)) return no(409, 'A linked file changed. Reopen Edit figure to retry.');
+      return ok({hashes});
+    }
     if (path === '/api/file' && body) {
       // (as the server's save_text: refused with the stored text when it is no longer the one the edits
       // started from -- another tab saved it meanwhile --, unless force: the editor merges, LT.conflict)
       // (the hash: sha1 of the text's UTF-8, as /api/file gives it here and app.py text_hash)
-      const data = LP_TE.encode(body.content);
       for (let k = 0; ; k++) {
         const was = await LP.readFile(id, body.path);
         if (body.base && !body.force && was) {
@@ -186,7 +205,7 @@ LP.api = async function (url, body) {
           }
         }
         // (written only if it still has those bytes: a save from another tab in between is checked again)
-        if (await LP.write(id, [[body.path, data]], [body.path, was])) break;
+        if (await LP.write(id, [[body.path, lpTextBytes(body.content, was)]], [body.path, was])) break;
         if (k >= 5) return no(503, 'the file kept changing (another tab?)');
       }
       return ok({hash: await sha1hex(body.content)});

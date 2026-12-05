@@ -7,13 +7,20 @@ const main=String.raw`\documentclass{article}
 Start here. Already Figure~\ref{fig:old} and Eq.~\eqref{eq:old}.
 \begin{figure}[h]\caption{Old observation}\label{fig:old}\end{figure}
 \begin{equation}x=0\label{eq:old}\end{equation}
+\begin{verbatim}
+\begin{equation}\label{fig:phantom-block}
+\end{verbatim}
+\verb|\label{fig:phantom-inline}|
 \input{chapters/results}
 \end{document}`;
 const chapter=String.raw`\begin{figure}[h]
 \caption{A study of phase transitions at several temperatures including a distinctive ultraviolet plateau}
 \label{fig:sample}
 \end{figure}
-\begin{equation}y=1\label{eq:momentum-transfer}\end{equation}`;
+\begin{equation}y=1\label{eq:momentum-transfer}\end{equation}
+\begin{figure}[h]
+\verb|%|\caption{Control figure}\label{fig:phantom-real}
+\end{figure}`;
 (async()=>{
   const browser=await chromium.launch();
   try {
@@ -37,6 +44,14 @@ const chapter=String.raw`\begin{figure}[h]
       await cmd.press('ArrowDown');await page.keyboard.press('Enter');
       await page.waitForFunction(s=>docText().includes(s+' here'), '\\'+command+'{'+key+'}');
     }
+    // The only real matching label is in a linked chapter, after a literal percent.
+    await page.evaluate(()=>setCaret(docText().indexOf(' here'),1));
+    await page.waitForFunction(()=>PV.cd && document.activeElement?.id==='pkb');
+    await page.keyboard.insertText('\\');await cmd.pressSequentially('ref{phantom');
+    const real=row('fig:phantom-real');await real.waitFor();
+    assert.match(await real.innerText(),/Figure/);
+    assert.deepEqual(await page.locator('.citeresults button').evaluateAll(bs=>bs.map(b=>b.dataset.id)),['local:fig:phantom-real']);
+    await cmd.press('Escape');
     await typeCommand('ref','ultraviolet plat','fig:sample');
     await typeCommand('eqref','mentum','eq:momentum-transfer');
     async function reopen(command,oldKey,newKey,q) {

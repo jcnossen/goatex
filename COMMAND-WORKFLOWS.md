@@ -53,6 +53,13 @@ Each expression below has its own pointer and keyboard test. The browser points 
 
 - Typing `\includegraphics{` in Document or Split can temporarily stop TeX. The browser test checks that previously typeset pages stay visible, completing the filename renders the graphic, and a subsequent successful edit can shorten the document. [Incomplete image commands](tests/incomplete_graphics.cjs)
 
+## Editing a paper across files and packages
+
+- The figure tests paste a clipboard PNG, edit its caption and label, then select the figure by a word that occurs only in the caption. Rename tests start with two numbered figures and existing references. They compare the source and rendered numbers in Document and Split, repeat after reload, and exercise undo and redo across linked source files. [Clipboard and caption search](tests/figure_authoring.cjs) · [Existing references](tests/figure_rename.cjs) · [Linked-source rename](tests/figure_rename_project.cjs)
+- The mixed-paper test edits prose outside a formula, changes the formula, selects an included chapter by title, completes a multi-key citation and edits the chapter in Split. It reloads the project and checks the rendered paper and bibliography. [Mixed manuscript](tests/mixed_authoring.cjs)
+- Package tests edit actual settings and content and measure their effect on the page or exported PDF. They cover margins and baseline spacing with geometry and setspace, table rules and column widths with booktabs and tabularx, image dimensions with graphicx, PDF link destinations with hyperref, glyph color with xcolor, affiliations with authblk, list markers with enumitem, and rounded quantities with siunitx. [Package editing](tests/package_authoring.cjs)
+- Fresh math entry tests exercise closing dollar delimiters while typing, including inline math inside a text argument and prose following a display. The long-list reference and citation tests use keyboard selection and wheel scrolling. [Dollar entry](tests/formula_dollars.cjs) · [Reference navigation](tests/label_navigation.cjs) · [Citation navigation](tests/citation_keyboard.cjs)
+
 ## Templates and limits
 
 Article, Two-column, Preprint, Beamer, Letter, Optica, Science, Springer and PNAS each go through New paper, a Split edit inserting `\textit{Quasar}`, rendering, saving and reopening. The templates also exercise `\address`, `\affil`, `\and`, `\bigskip`, `\closing`, `\columnwidth`, `\normalsize`, `\onehalfspacing`, `\opening`, `\parbox`, `\signature`, `\string`, `\textwidth`, `\thanks`, `\titlepage` and `\usetheme`, along with the `letter` environment. These checks cover each shipped template as a whole. [Template tests](tests/template_workflows.cjs)
@@ -74,4 +81,17 @@ node tests/reference_lookup.cjs
 node tests/citation_reentry.cjs
 node tests/caret_boundaries.cjs
 node tests/incomplete_graphics.cjs
+node tests/formula_dollars.cjs
+node tests/package_authoring.cjs
+node tests/mixed_authoring.cjs
+node tests/figure_paste.cjs
+node tests/figure_authoring.cjs
+node tests/figure_rename.cjs
+node tests/figure_rename_project.cjs
+node tests/live_references.cjs
+node tests/label_keyboard.cjs
+node tests/label_navigation.cjs
+node tests/reference_keys.cjs
+node tests/citation_keyboard.cjs
+node tests/cut_delimiters.cjs
 ```

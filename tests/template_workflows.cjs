@@ -1,6 +1,7 @@
 // Run against a local GOATeX instance with Playwright and its Chromium browser installed.
 // Usage: GOATEX_URL=http://127.0.0.1:8080 node tests/template_workflows.cjs
 const assert = require('node:assert/strict');
+const {waitForBrowserCheck} = require('./browser_check.cjs');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const url = new URL(process.env.GOATEX_URL || 'http://127.0.0.1:8080/');
@@ -13,7 +14,7 @@ async function rendered(page) {
     pageWords(pageNow(PV.hashes[1])).some(w => w.n.length > 1), null, {timeout});
 }
 async function renderedMarker(page) {
-  await page.waitForFunction(async mark => {
+  await waitForBrowserCheck(page, async mark => {
     for (const hash of PV.hashes.slice(1)) {
       if (!hash) continue;
       const pg = pageNow(hash) || await getPage(hash);
@@ -50,7 +51,7 @@ async function run(context, template) {
     assert.equal(await page.evaluate(() => docText()), expected);
     step = 'render and save';
     await renderedMarker(page);
-    await page.waitForFunction(async expected => {
+    await waitForBrowserCheck(page, async expected => {
       const file = await LP.readFile(LP.cur.id, 'main.tex');
       return file && new TextDecoder().decode(file) === expected;
     }, expected, {timeout});

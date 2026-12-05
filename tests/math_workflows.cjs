@@ -2,6 +2,7 @@
 // GOATEX_URL=http://localhost:8000 PLAYWRIGHT_MODULE=playwright node tests/math_workflows.cjs
 // MATH_FILTER matches a case ID. --list prints the inventory without starting a browser.
 const assert = require('node:assert/strict');
+const {waitForBrowserCheck} = require('./browser_check.cjs');
 
 const cases = [];
 function add(id, body, open = '$', close = '$') {
@@ -175,9 +176,9 @@ async function verifyCase(page, test, source, i, project) {
   }, {p:target.p, offset:pos + 1}, {timeout});
   await page.waitForFunction(() => window.mathAuditDone?.run === LT.seq, undefined, {timeout});
   assert.equal(await page.evaluate(() => window.mathAuditDone.status), 0, 'TeX compiler exit status');
-  await page.waitForFunction(async ({project, expected}) => {
+  await waitForBrowserCheck(page, async ({project, expected}) => {
     const bytes = await LP.readFile(project, 'main.tex');
-    return bytes && new TextDecoder().decode(bytes) === expected;
+    return bytes != null && new TextDecoder().decode(bytes) === expected;
   }, {project, expected}, {timeout});
   return expected;
 }

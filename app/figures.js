@@ -177,10 +177,149 @@ function figureFields(text) {
   return figures;
 }
 
+function figureKeyCount(text, key) {
+  const literals = formulaIndex(text).literals;
+  let count = 0;
+  for (const m of text.matchAll(/\\label\s*\{([^{}]*)\}/g)) {
+    if (m[1].trim() === key && !escaped(text, m.index) && !rangeAtOffset(literals, m.index)) count++;
+  }
+  return count;
+}
+
+// Collect literal cross-reference arguments. Examples in comments, \verb, and
+// verbatim environments are source text the author may want to keep unchanged.
+function renamedFigureRefs(text, oldKey, newKey) {
+  const changes = [], literals = formulaIndex(text).literals;
+  const refs = /\\(ref|eqref|pageref|autoref|nameref|hyperref|[cC](?:page)?ref(?:range)?|string|detokenize|nolinkurl|url)(?![a-zA-Z@])\*?/g;
+  for (let m; (m = refs.exec(text));) {
+    const literal = rangeAtOffset(literals, m.index);
+    if (literal) { refs.lastIndex = literal.e + 1; continue; }
+    if (escaped(text, m.index)) continue;
+    if (m[1] === 'string') {
+      const token = /^\s*(?:\\[A-Za-z@]+|\\[\s\S]|[^\s])/.exec(text.slice(refs.lastIndex));
+      if (token) refs.lastIndex += token[0].length;
+      continue;
+    }
+    if (/^(?:detokenize|nolinkurl|url)$/.test(m[1])) {
+      const opening = /^\s*\{/.exec(text.slice(refs.lastIndex));
+      if (opening) {
+        const end = closeOf(text, refs.lastIndex + opening[0].length - 1);
+        if (end >= 0) refs.lastIndex = end + 1;
+      }
+      continue;
+    }
+    if (m[1] === 'hyperref') {
+      const arg = /^\s*\[([^\][\\%]*)\]/.exec(text.slice(refs.lastIndex));
+      if (arg && arg[1].trim() === oldKey) {
+        const from = refs.lastIndex + arg[0].indexOf('[') + 1 + arg[1].indexOf(oldKey);
+        changes.push({from, to:from + oldKey.length, insert:newKey});
+      }
+      continue;
+    }
+    const multi = /^[cC]/.test(m[1]);
+    let at = refs.lastIndex;
+    for (let n = 0; n < (m[1].endsWith('range') ? 2 : 1); n++) {
+      while (at < text.length && /\s/.test(text[at])) at++;
+      if (text[at] !== '{') break;
+      const end = closeOf(text, at);
+      if (end < 0) break;
+      const contents = text.slice(at + 1, end);
+      if (/[\\{}%]/.test(contents)) break;
+      for (const part of contents.matchAll(multi ? /[^,]+/g : /.+/gs)) {
+        if (part[0].trim() !== oldKey) continue;
+        const from = at + 1 + part.index + part[0].indexOf(oldKey);
+        changes.push({from, to:from + oldKey.length, insert:newKey});
+      }
+      at = end + 1;
+    }
+  }
+  return changes;
+}
+
+// CodeMirror history belongs to the open file. Keep its linked-file snapshots with
+// that view so undo and redo use the same version-checked project write as Save.
+const figureEdits = new WeakMap();
+let figureSaving = false;
+
+async function saveFigureSources(view, files) {
+  const repo = S.repo, active = S.file, progress = $('#figprogress');
+  if (figureSaving) throw Error('A figure edit is already being saved.');
+  figureSaving = true;
+  progress.showModal();
+  try {
+    while (LT.saving || S.sending) await new Promise(resolve => setTimeout(resolve, 30));
+    if (LT.unsaved?.repo === repo && LT.unsaved.path === active) await LT.save();
+    if (S.view !== view) throw Error('The active document changed.');
+    const activeChange = files.find(item => item.path === active);
+    if (!activeChange || view.state.doc.toString() !== activeChange.before) throw Error('The source changed. Reopen Edit figure.');
+    // The active file may have unsaved typing. Its stored version is the save base.
+    const expected = LT.base[repo + ':' + active];
+    if (!expected) throw Error('The current file is still opening. Try the rename again.');
+    const writes = files.map(item => ({
+      path:item.path, base:item.path === active ? expected : item.base, content:item.after
+    }));
+    const response = await api('/api/file/batch', {repo, files:writes});
+    if (!response.ok) throw Error(response.d?.error || 'Could not save the linked figure references.');
+    for (const item of files) {
+      const hash = response.d.hashes[item.path], slot = repo + ':' + item.path;
+      LT.base[slot] = hash;
+      LT.baseText[slot] = item.after;
+      item.saved = hash;
+      if (typeof caches !== 'undefined') caches.open('gtx-app-v1').then(cache =>
+        cache.put('/api/file?' + new URLSearchParams({repo,path:item.path}),
+          new Response(JSON.stringify({content:item.after, hash}), {headers:{'Content-Type':'application/json'}}))).catch(() => {});
+    }
+    if (S.view !== view) return false;
+    if (LT.unsaved?.repo === repo && LT.unsaved.path === active) LT.dropUnsaved(LT.unsaved);
+    if (LT.ready && LT.w) {
+      const inputs = [];
+      for (const item of files) if (item.path !== active) {
+        const path = LT.rel(item.path);
+        inputs.push([path,new TextEncoder().encode(item.after)]);
+        delete LT.workerVer[path]; delete LT.texSent[path];
+      }
+      LT.w.postMessage({type:'projectFiles',inputs});
+    } else if (LT.w) {
+      // A starting worker may already have read the former chapter sources.
+      const warming = LT.w;
+      setTimeout(() => { if (S.view === view && LT.w === warming && S.doc) LT.start(S.doc, true); }, 0);
+    }
+    return true;
+  } finally { progress.close(); figureSaving = false; }
+}
+
+function dispatchFigureHistory(transactions, view) {
+  const history = figureEdits.get(view);
+  const tr = transactions[0];
+  const undo = tr?.isUserEvent('undo');
+  if (!history || transactions.length !== 1 || !(undo || tr.isUserEvent('redo'))) {
+    view.update(transactions); return;
+  }
+  const record = history.findLast(item => item.applied === undo && tr.startState.doc.eq(undo ? item.after : item.before) &&
+    tr.newDoc.eq(undo ? item.before : item.after));
+  if (!record) { view.update(transactions); return; }
+  const files = record.files.map(item => ({path:item.path, base:item.saved,
+    before:undo ? item.after : item.before, after:undo ? item.before : item.after}));
+  saveFigureSources(view, files).then(current => {
+    record.applied = !undo;
+    files.forEach((item, i) => { record.files[i].saved = item.saved; });
+    if (!current) return;
+    if (view.state === tr.startState) view.update(transactions);
+    else if (view.state.doc.eq(tr.startState.doc)) {
+      // Focus and selection effects can occur while awaiting the save. Retain the
+      // history transaction's own effects so the inverse remains available.
+      view.update([view.state.update({changes:tr.changes, selection:tr.newSelection,
+        annotations:tr.annotations, effects:tr.effects, filter:false})]);
+    }
+    if (mode() === 'doc' && PV.caret?.file === S.file) setCaret(view.state.selection.main.head, PV.caret.p);
+  }).catch(err => { if ($('#estat')) $('#estat').textContent = err.message; });
+}
+
 function editFigure() {
   const view = S.view, file = S.file, repo = S.repo, doc = view.state.doc;
   const text = doc.toString(), figures = figureFields(text);
   const dialog = $('#figdialog'), form = dialog.querySelector('form');
+  const session = dialog.figureSession = Symbol();
   const {figure:select, caption, label, cancel} = form.elements;
   const save = form.querySelector('[type=submit]'), status = form.querySelector('[role=status]');
   const caret = view.state.selection.main.head;
@@ -196,9 +335,10 @@ function editFigure() {
     status.textContent = !f ? 'This file has no figures.' : f.complex ?
       'Edit this figure’s nested or nonstandard caption and label in the Split source pane.' : '';
   }
+  select.disabled = false;
   select.onchange = display;
   cancel.onclick = () => dialog.close();
-  form.onsubmit = event => {
+  form.onsubmit = async event => {
     event.preventDefault();
     if (save.disabled) return;
     if (S.view !== view || S.repo !== repo || S.file !== file || view.state.doc !== doc) {
@@ -210,7 +350,10 @@ function editFigure() {
       status.textContent = 'Use a label without spaces, backslashes, braces, %, # or commas.';
       label.focus(); return;
     }
-    if (key !== f.label?.value && docLabels(text, '').some(item => item.key === key)) {
+    if (key !== f.label?.value && f.label && figureKeyCount(text, f.label.value) !== 1) {
+      status.textContent = 'This label has multiple definitions. Resolve them in Split before renaming.'; label.focus(); return;
+    }
+    if (key !== f.label?.value && figureKeyCount(text, key)) {
       status.textContent = 'This label already exists in this file.'; label.focus(); return;
     }
     if (closeOf('{' + value + '}', 0) !== value.length + 1 ||
@@ -229,7 +372,49 @@ function editFigure() {
       } else if (field.value !== content) changes.push({from:field.from, to:field.to, insert:content});
     }
     if (append) changes.push({from:f.end, insert:'\n' + append});
-    if (changes.length) view.dispatch({changes:changes.sort((a,b) => a.from - b.from), userEvent:'input.figure'});
+    if (changes.length) {
+      // Scan the edited caption too. Compose both steps into a single undoable edit.
+      let edit = view.state.changes(changes.sort((a,b) => a.from - b.from));
+      if (f.label?.value && f.label.value !== key) {
+        const updated = edit.apply(doc);
+        const refs = renamedFigureRefs(updated.toString(), f.label.value, key);
+        edit = edit.compose(CM.EditorState.create({doc:updated}).changes(refs));
+      }
+      const files = [];
+      if (f.label?.value && f.label.value !== key && S.info.files.length > 1) {
+        save.disabled = caption.disabled = label.disabled = select.disabled = true;
+        try {
+          await includedLabels((path, source, base) => {
+            if (figureKeyCount(source, key) || figureKeyCount(source, f.label.value))
+              throw Error('A linked file already defines one of these labels: ' + path);
+            const refs = renamedFigureRefs(source, f.label.value, key);
+            if (refs.length) {
+              // These offsets refer to the raw file. CodeMirror normalizes CRLF in
+              // an open editor, which would shift offsets in a closed Windows file.
+              let at = 0;
+              const parts = [];
+              for (const ref of refs) {
+                parts.push(source.slice(at, ref.from), ref.insert);
+                at = ref.to;
+              }
+              files.push({path, base, before:source, after:parts.join('') + source.slice(at)});
+            }
+          });
+          if (!dialog.open || dialog.figureSession !== session) return;
+          if (S.view !== view || view.state.doc !== doc) throw Error('The active source changed. Reopen Edit figure.');
+          if (files.length) {
+            const after = edit.apply(doc);
+            files.push({path:file, before:text, after:after.toString()});
+            if (!await saveFigureSources(view, files)) return;
+            let history = figureEdits.get(view);
+            if (!history) figureEdits.set(view, history = []);
+            history.push({before:doc, after, files, applied:true});
+          }
+        } catch (err) { if (dialog.figureSession === session) status.textContent = err.message; return; }
+        finally { if (dialog.figureSession === session) save.disabled = caption.disabled = label.disabled = select.disabled = false; }
+      }
+      view.dispatch({changes:edit, userEvent:'figure.edit'});
+    }
     dialog.close();
     if (mode() === 'doc' && PV.caret?.file === file) setCaret(view.state.selection.main.head, PV.caret.p);
     else if (mode() === 'split') view.focus();

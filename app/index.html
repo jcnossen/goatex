@@ -250,6 +250,7 @@
   <span id="who" class="muted"></span>
 </header>
 <main id="main"><div class="page"><p class="muted">Loading…</p></div></main>
+<dialog id="figprogress" class="editdialog" aria-label="Saving linked references" oncancel="event.preventDefault()">Saving linked figure references…</dialog>
 <dialog id="figdialog" class="editdialog" aria-labelledby="figtitle">
   <form>
     <h2 id="figtitle">Edit figure</h2>
@@ -338,6 +339,10 @@ function route() {
 }
 function go(repo, file, keepBase) {
   const q = new URLSearchParams({repo}); if (file) q.set('file', file);
+  if (repo === S.repo && file && /\.(tex|ltx)$/i.test(file) && !docs().includes(file)) {
+    const main = docs().includes(S.file) ? S.file : S.doc;
+    if (docs().includes(main)) q.set('doc', main);
+  }
   if (S.base && (keepBase || repo === S.repo)) { q.set('base', S.base); if (S.baseTo) q.set('to', S.baseTo); }   // (a diff stays one, file to file)
   location.hash = q.toString();
 }
@@ -576,7 +581,10 @@ function layout(file) {
   const isMain = file && docs().includes(file);
   // the document stays visible while another .tex file of it is edited (its text is on the pages);
   // any other file (.bib, .cls, .sty, ...) is shown as text alone -- Document and Split greyed out
-  const withDoc = isMain || (file && S.doc && /\.(tex|ltx)$/i.test(file));
+  const savedDoc = params().doc;
+  const parentDoc = docs().includes(savedDoc) ? savedDoc : S.doc;
+  const mainDoc = isMain ? file : (file && /\.(tex|ltx)$/i.test(file) && docs().includes(parentDoc) ? parentDoc : null);
+  const withDoc = !!mainDoc;
   const textOnly = !!(file && !withDoc && !BIN.test(file));
   // (a project kept in this browser, localproj.js: no git -- no right panel; .zip and PDF in the
   // ribbon, its files' tools and drops in the file list, its name renamed in the header)
@@ -658,7 +666,7 @@ function layout(file) {
   $('.ws').addEventListener('pointerdown', (e) => { if (narrow() && !e.target.closest('.side, .git')) $('.ws').classList.remove('showside', 'showgit'); });
   applyCols();
   bindSide();
-  if (file) loadFile(file, withDoc);
+  if (file) loadFile(file, mainDoc);
 }
 
 // the file list: the documents, then the other files (file: the open one)
@@ -733,7 +741,8 @@ function bindGutter() {
 }
 
 // ---------- editor ----------
-async function loadFile(file, withDoc) {
+async function loadFile(file, mainDoc) {
+  const withDoc = !!mainDoc;
   S.file = file;
   const r = await api('/api/file?' + new URLSearchParams({repo: S.repo, path: file}));
   if (!r.ok) { $('#cm').innerHTML = `<div class="empty err">${esc((r.d && r.d.error) || 'Cannot open this file.')}</div>`; return; }
@@ -776,13 +785,13 @@ async function loadFile(file, withDoc) {
     if (mine) { content = backup.t; LT.base[S.repo + ':' + file] = r.d.hash; LT.queueSave(S.repo, file, backup.t); }
     else { localStorage.removeItem(bkey); localStorage.removeItem(bbkey); }
   } else if (backup) { localStorage.removeItem(bkey); localStorage.removeItem(bbkey); }
-  S.view = new CM.EditorView({state: CM.EditorState.create({doc: content, extensions: exts}), parent: $('#cm')});
+  S.view = new CM.EditorView({state: CM.EditorState.create({doc: content, extensions: exts}), dispatchTransactions:dispatchFigureHistory, parent: $('#cm')});
   if ($('#editfig')) { $('#editfig').disabled = false; $('#editfig').onclick = editFigure; }
   if ($('#addref')) { $('#addref').disabled = false; $('#addref').onclick = References.open; }
   if (content !== r.d.content) S.lastSent = undefined;
   pvLoadHead();   // to underline what changed since the last commit
   if (!withDoc || mode() === 'split') S.view.focus();
-  if (withDoc && docs().includes(file) && file !== S.doc) startDoc(file);
+  if (mainDoc && mainDoc !== S.doc) startDoc(mainDoc);
   else if (withDoc && S.doc) attachDoc();
   else $('#estat').textContent = 'saved';
   if (S.afterLoad) { const f = S.afterLoad; S.afterLoad = null; f(); }
@@ -815,9 +824,10 @@ async function saveFile() {
 // (unsaved text here: its save merges both)
 let watchBusy = false;
 async function watchFile() {
-  if (watchBusy || document.hidden || !S.repo || !S.file || !S.view || BIN.test(S.file)) return;
+  if (watchBusy || document.hidden || !S.repo || !S.file || !S.view || figureSaving || BIN.test(S.file)) return;
   const repo = S.repo, file = S.file, k = repo + ':' + file;
-  const clean = () => S.repo === repo && S.file === file && S.view && !LT.saving && !(LT.unsaved && LT.unsaved.repo === repo && LT.unsaved.path === file)
+  const previousBase = LT.base[k];
+  const clean = () => !figureSaving && LT.base[k] === previousBase && S.repo === repo && S.file === file && S.view && !LT.saving && !(LT.unsaved && LT.unsaved.repo === repo && LT.unsaved.path === file)
     && LT.baseText[k] != null && S.view.state.doc.toString() === LT.baseText[k];
   if (!clean() || !LT.base[k]) return;
   watchBusy = true;

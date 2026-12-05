@@ -1,5 +1,6 @@
 // Check the command picker's text-mode symbols where a writer actually sees them.
 const assert = require('node:assert/strict');
+const {waitForBrowserCheck} = require('./browser_check.cjs');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const url = process.env.GOATEX_URL || 'http://localhost:8080';
 const timeout = Number(process.env.GOATEX_TEST_TIMEOUT || 12000);
@@ -66,7 +67,7 @@ async function verify(page, c, id) {
   await input.press('Enter');
   const expected = before.slice(0,to) + 'Q' + before.slice(to);
   assert.equal(await page.evaluate(() => docText()), expected);
-  await page.waitForFunction(async ({id,expected,to}) => {
+  await waitForBrowserCheck(page, async ({id,expected,to}) => {
     const bytes = await LP.readFile(id, 'main.tex');
     if (!bytes || new TextDecoder().decode(bytes) !== expected) return false;
     for (let p = 1; p <= PV.pages; p++) {

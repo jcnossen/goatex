@@ -734,6 +734,32 @@ function srcOff(sp, op) {
 const GEN = -3;   // (a word's alignment: made by a command; never looked for in the text)
 const CMD = -4;   // (srcWord: made by the command at srcWord.at, not a citation's or reference's)
 const GEN_CMD = /^(?:[a-zA-Z]*cite[a-zA-Z]*|[a-zA-Z]*[rR]ef|[a-zA-Z]*[rR]efrange|url|nolinkurl)$/;
+// siunitx can round, group and convert its input to unit symbols. The printed
+// digits and units are one source field. Its argument count keeps a following
+// ordinary group outside the editor (for example \qty{2}{\metre}{suffix}).
+const QUANTITY_ARGS = new Map([
+  ['num',1], ['ang',1], ['unit',1], ['si',1], ['numlist',1],
+  ['numrange',2], ['qty',2], ['SI',2], ['qtylist',2], ['SIlist',2],
+  ['qtyrange',3], ['SIrange',3],
+]);
+function quantityEnd(text, end, groups) {
+  while (groups > 0) {
+    while (/\s/.test(text[end] || '')) end++;
+    if (text[end] === '[') {
+      // An option value may contain a literal closing bracket inside braces.
+      for (end++;end<text.length && text[end]!==']';end++) {
+        if (text[end]==='\\') end++;
+        else if (text[end]==='{') { end=closeOf(text,end); if (end<0) return -1; }
+      }
+      if (text[end]!==']') return -1;
+      end++; continue;
+    }
+    if (text[end]!=='{') return -1;
+    end=closeOf(text,end); if (end<0) return -1;
+    end++; groups--;
+  }
+  return end;
+}
 const ACCENT = new Set(['u', 'v', 'H', 'c', 'd', 'b', 'r', 't', 'k', 'i', 'j', 'o', 'O', 'ae', 'AE', 'oe', 'OE', 'aa', 'AA', 'ss', 'l', 'L']);
 const CMD_REACH = 6000;   // (how far from its command such a word is looked for)
 // word w's place by where TeX says its first glyph comes from: a token index, GEN, CMD, or -1 (not known)
@@ -743,7 +769,7 @@ function srcWord(sp, w, text, toks) {
   if (text.charCodeAt(o) === 92) {
     let e = o + 1; while (e < text.length && /[A-Za-z@]/.test(text[e])) e++;
     const name = text.slice(o + 1, e);
-    if (generatedLabel(text,o) || (name !== 'href' && name !== 'hyperref' && GEN_CMD.test(name))) return GEN;
+    if (generatedLabel(text,o) || (QUANTITY_ARGS.has(name) && quantityEnd(text,e,QUANTITY_ARGS.get(name))>=0) || (name !== 'href' && name !== 'hyperref' && GEN_CMD.test(name))) return GEN;
     if (name ? ACCENT.has(name) : /['`^"~=.]/.test(text[o + 1] || '')) return -1;   // (\'Ecole: its letters, by the text)
     srcWord.at = o;
     return CMD;
@@ -1705,6 +1731,23 @@ function blockStops(pg, text, ws, al, sp, list, elements, formulas, generated) {
     if (right > s.b && text.slice(s.b, right).trim()) return null;
     return s;
   };
+  // siunitx builds some unit glyphs without source coordinates at all. Assign
+  // a run only if its immediate source neighbours delimit a single complete
+  // quantity or belong to that same quantity's mapped numeric component.
+  const quantityOwner = (left,right) => {
+    if (right < left || right-left > 2000) return -1;
+    let a=left;
+    if (text[a] !== '\\') {
+      a++;
+      while (a<right && /[\s{}~]/.test(text[a])) a++;
+    }
+    const match = /^\\([A-Za-z]+)/.exec(text.slice(a,a+30));
+    const args = match && QUANTITY_ARGS.get(match[1]);
+    if (!args || rangeAtOffset(formulaIndex(text).literals,a)) return -1;
+    const end=quantityEnd(text,a+match[0].length,args);
+    if (end<0) return -1;
+    return right===a || (right>=end && /^[\s{}~]*$/.test(text.slice(end,right))) ? a : -1;
+  };
   const rawInk = (op, span, so) => {
     let v, x0, x1, y0, y1;
     if (op.t === 'r') {
@@ -1730,8 +1773,11 @@ function blockStops(pg, text, ws, al, sp, list, elements, formulas, generated) {
       if (so < 0) { if (left >= 0) pending.push(op); continue; }
       if (pending.length) {
         const span = between(left, so);
+        const quantity = span ? -1 : quantityOwner(left,so);
         if (span) {
           for (const u of pending) rawInk(u, span, span.s);
+        } else if (quantity>=0) {
+          for (const u of pending) if (u.fi==null) rawInk(u,null,quantity);
         } else if (so > left && so - left <= 100) {
           // A few text commands (e.g. \aa{}) generate only unmapped outlines.
           const gap = text.slice(left + 1, so);
@@ -1762,7 +1808,10 @@ function blockStops(pg, text, ws, al, sp, list, elements, formulas, generated) {
       command.lastIndex = g.so;
       const m = command.exec(text);
       range = null;
-      if (m && (CMDS.has(m[1]) || (GEN_CMD.test(m[1]) && !/^(?:href|hyperref)$/.test(m[1])))) {
+      if (m && QUANTITY_ARGS.has(m[1])) {
+        const end=quantityEnd(text,command.lastIndex,QUANTITY_ARGS.get(m[1]));
+        if (end>=0) range={a:g.so,b:end,rows:new Map()};
+      } else if (m && (CMDS.has(m[1]) || (GEN_CMD.test(m[1]) && !/^(?:href|hyperref)$/.test(m[1])))) {
         let end = command.lastIndex;
         while (text[end] === '{' || text[end] === '[') {
           const close = text[end] === '{' ? closeOf(text, end) : text.indexOf(']', end + 1);
@@ -3773,21 +3822,46 @@ function formulaEdit(f, c, sourceClick = false) {
   };
   // (a formula a $ began: $ again ends it, as in LaTeX -- the caret after it; $$ at once: a display.
   // Not \$ -- a dollar sign in it --, nor over a selection)
-  const endsDollar = (i) => f.fresh && f.fresh.dollar && ta.selectionStart === ta.selectionEnd && !escaped(ta.value, i);
+  const endsDollar = (i) => {
+    const mode = f.fresh?.dollar, value = ta.value;
+    if (!mode || ta.selectionStart !== ta.selectionEnd || escaped(value, i)) return false;
+    if (mode === 'display' && (value[i - 1] !== '$' || escaped(value, i - 1))) return false;
+    // A dollar in a text argument or comment is part of the formula being written.
+    let depth = 0;
+    for (let j = 0; j < i; j++) {
+      const ch = value[j];
+      if (ch === '\\') j++;
+      else if (ch === '{') depth++;
+      else if (ch === '}') depth = Math.max(0, depth - 1);
+      else if (ch === '%') {
+        const nl = value.indexOf('\n', j);
+        if (nl < 0 || nl >= i) return false;
+        j = nl;
+      }
+    }
+    return depth === 0;
+  };
   const dollar = () => {
-    if (ta.value.trim()) { closeFormula('after'); return; }
     const u = f.fresh;
+    if (u.dollar === 'display') {
+      // The first closing dollar was ordinary textarea input until the second completed the pair.
+      const i = ta.selectionStart - 1;
+      ta.value = ta.value.slice(0, i) + ta.value.slice(i + 1);
+      f.put(ta.value);
+      closeFormula('after'); return;
+    }
+    if (ta.value.trim()) { closeFormula('after'); return; }
     if (docText().slice(f.a, f.s) === '\\(' && docText().slice(f.s + f.len, f.s + f.len + 2) === '\\)') {
       edit(f.a, f.s, '\\['); edit(f.s + f.len, f.s + f.len + 2, '\\]');
-      u.ins = '\\[' + u.ins.slice(2, -2) + '\\]'; u.empty = '\\$\\$'; u.back = u.a + 4; u.dollar = false;
-      const h = f.box.querySelector('.fhint'); if (h) h.textContent = 'a displayed formula · Enter: done · Esc with nothing typed: $$';
+      u.ins = '\\[' + u.ins.slice(2, -2) + '\\]'; u.empty = '\\$\\$'; u.back = u.a + 4; u.dollar = 'display';
+      const h = f.box.querySelector('.fhint'); if (h) h.textContent = 'a displayed formula · Enter or $$: done · Esc with nothing typed: $$';
     }
   };
-  ta.addEventListener('input', () => {
+  ta.addEventListener('input', (e) => {
     if (PV.fb !== f) return;
     // (a phone's keyboard: no keydown for the $ -- it is in the text, taken out again)
     const i = ta.selectionStart - 1;
-    if (ta.value[i] === '$' && endsDollar(i)) { ta.value = ta.value.slice(0, i) + ta.value.slice(i + 1); ta.setSelectionRange(i, i); if (ta.value.length !== f.len) f.put(ta.value); dollar(); return; }
+    if (e.data === '$' && ta.value[i] === '$' && endsDollar(i)) { ta.value = ta.value.slice(0, i) + ta.value.slice(i + 1); ta.setSelectionRange(i, i); if (ta.value.length !== f.len) f.put(ta.value); dollar(); return; }
     f.put(ta.value); fit(); f.replace();
   });
   ta.addEventListener('keydown', (e) => {
@@ -4218,10 +4292,11 @@ const LABEL_KIND = {equation: 'Equation', figure: 'Figure', table: 'Table', wrap
 function docLabels(text, aux) {
   const nums = new Map();
   for (const m of (aux || '').matchAll(/\\newlabel\{([^{}]+)\}\{\{([^{}]*)\}/g)) if (!/@cref$/.test(m[1])) nums.set(m[1], m[2]);
-  const out = [], seen = new Set(), st = [];
-  const R = /\\(begin|end)\{([^}]*)\}|\\label\{([^{}]+)\}|%[^\n]*/g;
+  const out = [], seen = new Set(), st = [], literals = formulaIndex(text).literals;
+  const R = /\\(begin|end)\{([^}]*)\}|\\label\{([^{}]+)\}/g;
   for (let m; (m = R.exec(text));) {
-    if (m[0][0] === '%') { if (escaped(text, m.index)) R.lastIndex = m.index + 1; continue; }   // (a comment's)
+    const literal = rangeAtOffset(literals, m.index);
+    if (literal) { R.lastIndex = literal.e + 1; continue; }
     if (escaped(text, m.index)) continue;
     if (m[1] === 'begin') { st.push({name: m[2], s: m.index + m[0].length}); continue; }
     if (m[1] === 'end') { const k = st.map((x) => x.name).lastIndexOf(m[2]); if (k >= 0) st.length = k; continue; }
@@ -4260,7 +4335,7 @@ function docLabels(text, aux) {
 }
 // Read the other sources linked by this document once per picker. Typing then
 // filters its in-memory labels, including matches near the end of long captions.
-async function includedLabels() {
+async function includedLabels(visitSource) {
   const repo=S.repo, activeFile=S.file, main=S.doc || activeFile, activeText=docText();
   const known=new Set(S.info.files), visited=new Set(), labels=[];
   function resolve(base,name) {
@@ -4279,13 +4354,17 @@ async function includedLabels() {
     let source=activeText;
     if (file!==activeFile) {
       const r=await api('/api/file?'+new URLSearchParams({repo,path:file}));
-      if (!r.ok) return;
+      if (!r.ok) {
+        if (visitSource) throw Error('Could not read the linked source ' + file + '.');
+        return;
+      }
       source=r.d.content;
-      labels.push(...docLabels(source,''));
+      if (visitSource) visitSource(file, source, r.d.hash);
+      else labels.push(...docLabels(source,''));
     }
-    const children=[];
+    const children=[], literals=formulaIndex(source).literals;
     for (const m of source.matchAll(/\\[%\\]|%[^\n]*|\\(?:input|include|subfile)\s*(?:\{([^{}]+)\}|([^\s%{}\\]+))/g)) {
-      if (!(m[1] || m[2]) || escaped(source,m.index)) continue;
+      if (!(m[1] || m[2]) || escaped(source,m.index) || rangeAtOffset(literals,m.index)) continue;
       const name=(m[1] || m[2]).trim();
       children.push(resolve(main,name) || resolve(file,name));
     }
