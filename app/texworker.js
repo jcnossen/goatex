@@ -138,7 +138,8 @@ function treeVer() {
   let h = 2166136261;
   for (const t of man.tree) h = fnv(t[0] + ':' + t[1], h);
   treeVer.m = man;
-  return treeVer.v = ((man.engine || {})['pdftex-gtx.wasm'] || '') + ':' + h.toString(16);
+  // (and the site's additions to the tree, TEXMFLOCAL: one added there is no longer missing)
+  return treeVer.v = ((man.engine || {})['pdftex-gtx.wasm'] || '') + ':' + h.toString(16) + (man.sitetree ? ':' + man.sitetree : '');
 }
 
 let repoName = null, mainName = '', curFile = null;
@@ -505,7 +506,8 @@ function norm(p) {   // (an absolute path without . and .. segments)
 
 // kpathsea finds the tree's files through ls-R: one per tree, listing the files we have
 function lsR(paths) {
-  const trees = [man.texmf.TEXMFDIST, man.texmf.TEXMFSYSVAR].filter(Boolean);
+  // (TEXMFLOCAL: the site's additions to the TeX Live tree, a tree of its own)
+  const trees = [man.texmf.TEXMFDIST, man.texmf.TEXMFSYSVAR, man.texmf.TEXMFLOCAL].filter(Boolean);
   for (const t of trees) {
     const byDir = new Map();
     for (const f of paths) {

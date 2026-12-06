@@ -6,8 +6,8 @@
 // lays the paper out as the journal's author guidelines ask, on the standard article class, and
 // says so in its first lines: their own files are not bundled here.
 // LP_TEMPLATES[key] = {label, note, group: 'general' | 'journal', files: {path: text}, hidden}
-// (hidden: not offered yet -- REVTeX, IEEEtran and elsarticle typeset natively but not yet in the
-// browser)
+// (hidden: a template not offered in the dialog. REVTeX, IEEEtran and elsarticle are not in the
+// engine's TeX Live tree: the server adds them as a tree of its own, TEXMFLOCAL)
 
 const LP_BIB = String.raw`% references.bib -- the bibliography's entries: cite one with \cite{key}.
 % (BibTeX lists only the entries cited, in the journal's style.)
@@ -340,7 +340,7 @@ References~(5--10)
 
 \end{document}
 `, 'references.bib': LP_BIB}},
-  aps: {hidden: true, label: 'Physical Review (APS)', note: 'REVTeX 4.2: Physical Review A–X, Physical Review Letters', group: 'journal', files: {'main.tex': String.raw`% A paper for the Physical Review journals with REVTeX 4.2 (APS). For another journal change
+  aps: {label: 'Physical Review (APS)', note: 'REVTeX 4.2: Physical Review A–X, Physical Review Letters', group: 'journal', files: {'main.tex': String.raw`% A paper for the Physical Review journals with REVTeX 4.2 (APS). For another journal change
 % the "prb" option: pra, prc, prd, pre, prapplied, prfluids, prmaterials, prresearch, prx,
 % prxquantum, or prl (a Letter: no section headings, an abstract of up to 600 characters).
 % "reprint" shows the journal's two-column look; "preprint" is one column, double spaced.
@@ -391,7 +391,7 @@ agency (grant number).
 
 \end{document}
 `, 'references.bib': LP_BIB}},
-  aip: {hidden: true, label: 'AIP journals', note: 'REVTeX 4.2: Applied Physics Letters, J. Chem. Phys., J. Appl. Phys.', group: 'journal', files: {'main.tex': String.raw`% A paper for AIP Publishing's journals with REVTeX 4.2. For another journal change the "apl"
+  aip: {label: 'AIP journals', note: 'REVTeX 4.2: Applied Physics Letters, J. Chem. Phys., J. Appl. Phys.', group: 'journal', files: {'main.tex': String.raw`% A paper for AIP Publishing's journals with REVTeX 4.2. For another journal change the "apl"
 % option: jap, jcp, rsi, pof, pop, aipa, cha, jmp.
 % "reprint" shows the journal's two-column look; "preprint" is one column, double spaced.
 \documentclass[aip,apl,reprint,amsmath,amssymb]{revtex4-2}
@@ -448,7 +448,7 @@ author upon reasonable request.
 
 \end{document}
 `, 'references.bib': LP_BIB}},
-  ieee: {hidden: true, label: 'IEEE', note: 'IEEEtran: IEEE Transactions and journals, two columns', group: 'journal', files: {'main.tex': String.raw`% A paper for the IEEE Transactions and journals with IEEEtran. For a conference paper change
+  ieee: {label: 'IEEE', note: 'IEEEtran: IEEE Transactions and journals, two columns', group: 'journal', files: {'main.tex': String.raw`% A paper for the IEEE Transactions and journals with IEEEtran. For a conference paper change
 % the class option "journal" to "conference".
 \documentclass[journal]{IEEEtran}
 \usepackage{amsmath,amssymb}
@@ -505,7 +505,7 @@ The authors thank the people and facilities that helped.
 
 \end{document}
 `, 'references.bib': LP_BIB}},
-  elsevier: {hidden: true, label: 'Elsevier', note: 'elsarticle: Elsevier journals, numbered references', group: 'journal', files: {'main.tex': String.raw`% A paper for Elsevier's journals with elsarticle. "preprint" is the submission layout; for the
+  elsevier: {label: 'Elsevier', note: 'elsarticle: Elsevier journals, numbered references', group: 'journal', files: {'main.tex': String.raw`% A paper for Elsevier's journals with elsarticle. "preprint" is the submission layout; for the
 % journal's look use "final,5p,times,twocolumn" (or 1p, 3p). For author-year citations add the
 % class option "authoryear" and use \bibliographystyle{elsarticle-harv}.
 \documentclass[preprint,12pt]{elsarticle}

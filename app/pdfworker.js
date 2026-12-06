@@ -265,7 +265,8 @@ async function makePdf(m) {
 
 // kpathsea finds the tree's files through ls-R: one per tree, listing the files we have
 function lsR(paths) {
-  const trees = [man.texmf.TEXMFDIST, man.texmf.TEXMFSYSVAR].filter(Boolean);
+  // (TEXMFLOCAL: the site's additions to the TeX Live tree, a tree of its own)
+  const trees = [man.texmf.TEXMFDIST, man.texmf.TEXMFSYSVAR, man.texmf.TEXMFLOCAL].filter(Boolean);
   for (const t of trees) {
     const byDir = new Map();
     for (const f of paths) {
