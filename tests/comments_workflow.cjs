@@ -1,8 +1,9 @@
-// End-to-end Playwright test for Overleaf-style comments in Document and Split modes:
-// - Creating comments on selected text (and verifying .goatex/comments.json + page highlights)
-// - Replying to comments via parent_id
+// End-to-end Playwright test for comments shown over the document (no side panel):
+// - Creating comments on selected text in a card at the selection (.goatex/comments.json, page
+//   highlight, folded margin marker)
+// - Unfolding a thread from its marker and replying via parent_id
 // - Live re-anchoring when editing text above/around comments AND reverting on Ctrl+Z Undo
-// - Jumping to comments, resolving/reopening, filtering, and persistence across reload
+// - Resolving/reopening, the source overlay in Split mode, persistence across reload, jumpTo
 // - Cropped browser figure capture via GTXAgent.answerFigure
 const assert = require('node:assert/strict');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
@@ -45,7 +46,8 @@ async function run() {
     await page.goto(url);
     const id = await page.evaluate(async (src) => {
       localStorage.setItem('gtxMode', 'doc');
-      localStorage.setItem('gtxCmt', '0');
+      localStorage.removeItem('gtxCmtHide');
+      localStorage.setItem('gtxCommentUser', 'Alice');
       const cv = document.createElement('canvas');
       cv.width = 120; cv.height = 60;
       const ctx = cv.getContext('2d');
@@ -74,14 +76,16 @@ async function run() {
       setCaret(to, 1, true);
     });
     await page.locator('#addcmt').click();
-    await page.locator('#cmtnewtxt').waitFor({state: 'visible'});
+    // (no side panel: the new comment's card opens over the page, at the selection)
+    assert.equal(await page.locator('#cmtpanel').count(), 0);
+    const newText = page.locator('.pg .cmtcard.new textarea');
+    await newText.waitFor({state: 'visible'});
+    assert.equal(await page.locator('.pg .cmtcard.new .cmtuser').inputValue(), 'Alice');
+    await newText.fill('Tighten this wording before submission.');
+    await page.locator('.pg .cmtcard.new button[type="submit"]').click();
 
-    // Set author name and submit comment
-    await page.locator('#cmtuser').fill('Alice');
-    await page.locator('#cmtnewtxt').fill('Tighten this wording before submission.');
-    await page.locator('#cmtcomp button[type="submit"]').click();
-
-    await page.waitForFunction(() => document.querySelectorAll('.cmtcard').length === 1);
+    // posted: folded to its marker
+    await page.waitForFunction(() => document.querySelectorAll('.cmtcard').length === 0 && document.querySelectorAll('.pg .cmtpin').length === 1);
     await page.evaluate(() => Comments.flush());
 
     let data = await readCommentsJson(page, id);
@@ -101,11 +105,12 @@ async function run() {
     await page.waitForFunction(() => document.querySelectorAll('.pg .cmthl').length >= 1 && document.querySelectorAll('.pg .cmtpin').length === 1);
     assert.equal(await page.locator('#cmtbadge').innerText(), '1');
 
-    // 2. Add a reply linked via parent_id
-    const replyBox = page.locator(`.cmtreplyform[data-parent="${root.id}"] textarea`);
+    // 2. Unfold the thread from its marker, add a reply linked via parent_id
+    await page.locator(`.pg .cmtpin[data-cid="${root.id}"]`).click();
+    const replyBox = page.locator(`.pg .cmtcard .cmtreplyform[data-parent="${root.id}"] textarea`);
     await replyBox.fill('Good catch, will revise.');
     await replyBox.press('Enter');
-    await page.waitForFunction(() => document.querySelectorAll('.cmtrep').length === 1);
+    await page.waitForFunction(() => document.querySelectorAll('.cmtcard .cmtmsg.rep').length === 1);
     await page.evaluate(() => Comments.flush());
 
     data = await readCommentsJson(page, id);
@@ -131,7 +136,8 @@ async function run() {
     assert.equal(updatedRoot.end_line, 9);
     const curText = await page.evaluate(() => S.view.state.doc.toString());
     assert.equal(curText.slice(updatedRoot.from, updatedRoot.to), 'target phrase');
-    assert.equal(await page.locator(`.cmtcard[data-cid="${root.id}"] .cmtloc`).innerText(), 'main.tex:L9');
+    // (Split: the comment over the source too -- its highlight and marker)
+    await page.waitForFunction(() => document.querySelectorAll('.cmtsrc .cmthl').length >= 1 && document.querySelectorAll('.cmtsrc .cmtpin').length === 1);
 
     // 4. Undo (Ctrl+Z) -> comment line must revert cleanly back to line 6!
     await page.evaluate(() => CM.undo(S.view));
@@ -141,35 +147,34 @@ async function run() {
     assert.equal(updatedRoot.start_line, 6, 'comment start_line must revert to 6 on undo');
     assert.equal(updatedRoot.quote, 'target phrase');
 
-    // 5. Resolve & reopen workflow
-    await page.locator(`.cmtcard[data-cid="${root.id}"] [data-act="resolve"]`).click();
+    // 5. Resolve & reopen workflow (a resolved comment: a faint marker, no highlight)
+    await page.waitForFunction(() => document.querySelectorAll('.pg .cmtpin').length === 1);
+    if (!(await page.locator('.pg .cmtcard').count())) await page.locator(`.pg .cmtpin[data-cid="${root.id}"]`).click();
+    await page.locator('.pg .cmtcard [data-act="resolve"]').click();
     await page.waitForFunction(() => document.querySelectorAll('.cmtcard').length === 0);
     await page.evaluate(() => Comments.flush());
     data = await readCommentsJson(page, id);
     assert.equal(data.comments.find((c) => c.id === root.id).status, 'resolved');
     assert.equal(await page.locator('.pg .cmthl').count(), 0, 'resolved comment highlight should clear');
+    assert.equal(await page.locator('.pg .cmtpin.resolved').count(), 1, 'resolved comment keeps a faint marker');
 
-    await page.locator('.cmtfilter button[data-f="resolved"]').click();
-    await page.waitForFunction(() => document.querySelectorAll('.cmtcard.resolved').length === 1);
-    await page.locator(`.cmtcard[data-cid="${root.id}"] [data-act="reopen"]`).click();
-    await page.locator('.cmtfilter button[data-f="open"]').click();
-    await page.waitForFunction(() => document.querySelectorAll('.cmtcard').length === 1);
+    await page.locator(`.pg .cmtpin[data-cid="${root.id}"]`).click();
+    await page.locator('.pg .cmtcard [data-act="reopen"]').click();
+    await page.waitForFunction(() => document.querySelectorAll('.pg .cmthl').length >= 1);
     await page.evaluate(() => Comments.flush());
 
     // 6. Reload page and verify comments + replies persist from .goatex/comments.json
     await page.reload();
     await page.waitForFunction(() => LT.ready && LT.coldDone && PV.hashes[1] && Comments.getState().loaded, null, {timeout: 120000});
-    assert.equal(await page.locator('.cmtcard').count(), 1);
-    assert.equal(await page.locator('.cmtrep').count(), 1);
-    assert.equal(await page.locator('.cmtcard .cmtloc').innerText(), 'main.tex:L6');
+    await page.waitForFunction(() => document.querySelectorAll('.cmtpin').length >= 1);
+    data = await readCommentsJson(page, id);
+    assert.equal(data.comments.length, 2);
+    assert.equal(data.comments.find((c) => c.id === root.id).start_line, 6);
 
-    // 7. Click comment card -> jumps selection to anchored range
-    await page.locator(`.cmtcard[data-cid="${root.id}"] .cmtloc`).click();
-    const sel = await page.evaluate(() => {
-      const s = S.view.state.selection.main;
-      return S.view.state.doc.sliceString(s.from, s.to);
-    });
-    assert.equal(sel, 'target phrase');
+    // 7. jumpTo: the thread unfolded at its text
+    await page.evaluate((cid) => Comments.jumpTo(cid), root.id);
+    await page.waitForFunction(() => document.querySelectorAll('.cmtcard .cmtmsg').length === 2);
+    assert.match(await page.locator('.cmtcard').innerText(), /Tighten this wording/);
 
     // 8. Verify browser-side cropped figure capture (GTXAgent.answerFigure) with the rendered figure
     await page.waitForFunction(() => PV.hashes.slice(1).some((h) => {
@@ -190,7 +195,7 @@ async function run() {
     assert(cropped.bbox && cropped.bbox.x1 > cropped.bbox.x0 && cropped.bbox.y1 > cropped.bbox.y0, 'answerFigure must return valid bbox');
 
     assert.deepEqual(errors, [], 'no uncaught page errors: ' + errors.join('; '));
-    console.log('PASS comments_workflow.cjs (Document + Split, live re-anchor, undo, replies, resolve, reload, figure crop)');
+    console.log('PASS comments_workflow.cjs (overlay cards and markers, Document + Split, live re-anchor, undo, replies, resolve, reload, figure crop)');
   } finally {
     await browser.close();
   }

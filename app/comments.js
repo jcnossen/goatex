@@ -269,7 +269,6 @@ const Comments = (() => {
         if (reanchorForFile(S.file, S.view.state.doc.toString())) scheduleSave(400);
       }
       render();
-      redrawPages();
     } finally {
       C.loading = false;
     }
@@ -279,7 +278,6 @@ const Comments = (() => {
     if (!C.loaded) return;
     if (reanchorForFile(file, text)) scheduleSave(400);
     render();
-    redrawPages();
   }
 
   function scheduleSave(ms) {
@@ -323,7 +321,6 @@ const Comments = (() => {
             }
             C.dirty = true;
             render();
-            redrawPages();
             continue;
           }
           C.dirty = true;
@@ -366,7 +363,6 @@ const Comments = (() => {
         if (reanchorForFile(S.file, S.view.state.doc.toString())) scheduleSave(600);
       }
       render();
-      redrawPages();
     } finally {
       C.watchBusy = false;
     }
@@ -412,7 +408,6 @@ const Comments = (() => {
     if (anyChanged) {
       scheduleSave(700);
       render();
-      redrawPages();
     }
   }
 
@@ -435,7 +430,9 @@ const Comments = (() => {
     if (typeof S === 'undefined' || !S.file || !S.view) return null;
     const text = S.view.state.doc.toString();
     let a = null, b = null;
-    const pr = typeof selRange === 'function' ? selRange() : null;
+    // (the selection where the last focus was: the pages' or the source's)
+    const onPage = pagesShown() && C.lastFocus !== 'src';
+    const pr = onPage && typeof selRange === 'function' ? selRange() : null;
     if (pr && pr[1] > pr[0]) {
       a = pr[0]; b = pr[1];
     } else {
@@ -443,7 +440,7 @@ const Comments = (() => {
       if (sel.from !== sel.to) {
         a = sel.from; b = sel.to;
       } else {
-        const caret = (typeof PV !== 'undefined' && PV.caret && PV.caret.file === S.file) ? PV.caret.offset : sel.head;
+        const caret = (onPage && typeof PV !== 'undefined' && PV.caret && PV.caret.file === S.file) ? PV.caret.offset : sel.head;
         const pos = Math.max(0, Math.min(text.length, caret | 0));
         // Expand to word around caret, else current non-empty line
         let wa = pos, wb = pos;
@@ -467,34 +464,69 @@ const Comments = (() => {
     return Object.assign({file: S.file}, computeAnchorFromText(text, a, b));
   }
 
-  function openPanel(show) {
-    const ws = document.querySelector('.ws');
-    if (!ws) return;
-    if (typeof narrow === 'function' && narrow()) {
-      ws.classList.remove('showside', 'showgit');
-      if (show === undefined) ws.classList.toggle('showcmt');
-      else ws.classList.toggle('showcmt', !!show);
-      return;
-    }
-    const want = show === undefined ? ws.classList.contains('nocmt') : !!show;
-    ws.classList.toggle('nocmt', !want);
-    localStorage.setItem('gtxCmt', want ? '1' : '0');
-    const btn = document.getElementById('ctog');
-    if (btn) { btn.classList.toggle('on', want); btn.setAttribute('aria-pressed', String(want)); }
-    if (typeof applyCols === 'function') applyCols();
-    if (document.getElementById('pages') && typeof pvRelayout === 'function') pvRelayout();
+  // ---------- the overlay: comments on the pages and in the LaTeX source ----------
+  // No panel: every root comment is a highlight over the text it is anchored to (from..to) and a
+  // folded marker beside its first line, on the page and in the source. A click on a marker
+  // unfolds the thread there, as a card over the page or the source: the conversation, a reply,
+  // Resolve, Delete. The Comment button (or Ctrl+Alt+M): a new comment's card at the selection.
+  // The Comments button shows or hides them all.
+  const hidden = () => localStorage.getItem('gtxCmtHide') === '1';
+  const NEW = '__new';
+  function syncButton() {
+    const btn = document.getElementById('ctog'), on = !hidden();
+    if (btn) { btn.classList.toggle('on', on); btn.setAttribute('aria-pressed', String(on)); }
   }
+  function toggle(show) {
+    const want = show === undefined ? hidden() : !!show;
+    localStorage.setItem('gtxCmtHide', want ? '0' : '1');
+    if (!want) { C.activeId = null; C.composer = null; }
+    syncButton();
+    redrawAll();
+  }
+  function openPanel(show) { toggle(show); }   // (the old name)
+
+  // (where the last focus was: the source or the pages -- a new comment's card goes there)
+  document.addEventListener('focusin', (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if (t.closest('.cm-editor')) C.lastFocus = 'src';
+    else if (t.id === 'pkb' || t.closest('#pages')) C.lastFocus = 'page';
+  });
+  const pagesShown = () => typeof mode === 'function' && mode() !== 'latex' && !!document.getElementById('pages') &&
+    typeof PV !== 'undefined' && PV.pages > 0;
+  const sourceShown = () => {
+    if (typeof S === 'undefined' || !S.view) return false;
+    const ws = document.querySelector('.ws');
+    return !!ws && (ws.classList.contains('nopv') || !ws.classList.contains('docview'));
+  };
 
   function startNew() {
     if (typeof S === 'undefined' || !S.file || !S.view) return;
     const anc = captureAnchor();
     if (!anc) return;
+    if (hidden()) toggle(true);
     C.composer = anc;
-    if (C.filter === 'resolved') C.filter = 'open';
-    openPanel(true);
-    render(true);
-    const ta = document.getElementById('cmtnewtxt');
-    if (ta) { ta.focus(); }
+    C.activeId = null;
+    C.where = !pagesShown() ? 'src' : !sourceShown() ? 'page' : (C.lastFocus === 'src' ? 'src' : 'page');
+    C.focusNext = true;   // (its card's textarea focused when it is made: in the source, a frame later)
+    redrawAll();
+    // (the selection not on a page -- the preamble, another file's text: the card in the source)
+    if (!document.querySelector('.cmtcard') && C.where === 'page' && sourceShown()) { C.where = 'src'; drawSource(); }
+  }
+
+  function openThread(id, where) {
+    if (C.activeId === id && C.where === where) C.activeId = null;   // (its marker again: folded)
+    else { C.activeId = id; C.where = where; }
+    C.composer = null;
+    redrawAll();
+  }
+  function fold() {
+    C.activeId = null; C.composer = null;
+    redrawAll();
+  }
+  function focusCard() {
+    const ta = document.querySelector('.cmtcard textarea');
+    if (ta) ta.focus({preventScroll: true});
   }
 
   function createRoot(text) {
@@ -513,11 +545,10 @@ const Comments = (() => {
       commit,
     }, C.composer);
     C.data.comments.push(item);
-    C.activeId = item.id;
+    C.activeId = null;   // (posted: folded to its marker)
     C.composer = null;
     scheduleSave(50);
-    render(true);
-    redrawPages();
+    redrawAll();
     return item;
   }
 
@@ -539,7 +570,8 @@ const Comments = (() => {
     parent.updated_at = ts;
     C.activeId = parent.id;
     scheduleSave(50);
-    render(true);
+    C.focusNext = true;
+    redrawAll(true);
     return reply;
   }
 
@@ -550,8 +582,7 @@ const Comments = (() => {
     c.updated_at = nowIso();
     if (c.status === 'resolved' && C.activeId === id) C.activeId = null;
     scheduleSave(50);
-    render(true);
-    redrawPages();
+    redrawAll(true);
   }
 
   function remove(id) {
@@ -565,151 +596,37 @@ const Comments = (() => {
     C.data.comments = C.data.comments.filter(x => !toRemove.has(x.id));
     if (C.activeId === id) C.activeId = null;
     scheduleSave(50);
-    render(true);
-    redrawPages();
+    redrawAll(true);
   }
 
-  // ---------- navigation: jump to anchored text on page & source ----------
+  // ---------- navigation: the comment's text selected, its thread open ----------
   async function jumpTo(id) {
     const c = C.data.comments.find(x => x.id === id && !x.parent_id);
     if (!c) return;
-    C.activeId = c.id;
-    render(true);
-    redrawPages();
     const goHere = async () => {
       if (typeof S === 'undefined' || !S.view) return;
       const docLen = S.view.state.doc.length;
       const from = Math.max(0, Math.min(docLen, typeof c.from === 'number' ? c.from : lineColToOffset(S.view.state.doc.toString(), c.start_line, c.start_col)));
       const to = Math.max(from, Math.min(docLen, typeof c.to === 'number' ? c.to : from));
-      S.view.dispatch({selection: {anchor: from, head: to}, scrollIntoView: true});
-      const box = document.getElementById('pages');
-      if (box && typeof placeOf === 'function' && typeof PV !== 'undefined' && PV.pages) {
+      if (!pagesShown()) {
+        S.view.dispatch({selection: {anchor: from, head: to}, effects: CM.EditorView.scrollIntoView(from, {y: 'center'})});
+        openThread(id, 'src');
+        return;
+      }
+      if (typeof placeOf === 'function') {
         const pos = await placeOf(from);
-        if (pos && typeof pgEl === 'function') {
-          const pel = pgEl(pos.p);
-          const ws = typeof pageWords === 'function' ? pageWords(pos.pg) : null;
-          const w = ws && ws[pos.k];
-          if (pel && w) {
-            const scale = pel.clientWidth / pos.pg.w;
-            const y = pel.getBoundingClientRect().top + w.y0 * scale;
-            const br = box.getBoundingClientRect();
-            const targetScroll = box.scrollTop + y - br.top - br.height / 3;
-            if (typeof glideTo === 'function') glideTo(box, targetScroll);
-            else box.scrollTop = targetScroll;
-          }
-          if (typeof setCaret === 'function') {
-            if (to > from) { PV.anchor = from; setCaret(to, pos.p, true); }
-            else setCaret(from, pos.p, false);
-          }
+        if (pos && typeof scrollToPage === 'function') {
+          const ws = pageWords(pos.pg), w = ws && ws[pos.k];
+          if (w) scrollToPage(pos.p, w.y0 * pageScale(pos.p));
         }
       }
+      openThread(id, 'page');
     };
-    if (typeof S !== 'undefined' && c.file && c.file !== S.file && typeof withFile === 'function') {
-      withFile(c.file, goHere);
-    } else {
-      await goHere();
-    }
+    if (typeof S !== 'undefined' && c.file && c.file !== S.file && typeof withFile === 'function') withFile(c.file, goHere);
+    else await goHere();
   }
 
-  // ---------- page highlight overlay (called from preview.js drawMarks) ----------
-  function redrawPages() {
-    if (typeof PV === 'undefined' || typeof drawMarks !== 'function' || !PV.pages) return;
-    for (let p = 1; p <= PV.pages; p++) {
-      if (PV.drawn && PV.drawn[p]) drawMarks(p);
-    }
-  }
-
-  function drawPage(p, pg, el, ws, al, s) {
-    if (!el || !pg || typeof S === 'undefined') return;
-    let layer = el.querySelector('.cmtlayer');
-    const visible = C.data.comments.filter(c =>
-      !c.parent_id && c.file === S.file && (c.status !== 'resolved' || c.id === C.activeId)
-    );
-    if (!visible.length) {
-      if (layer) layer.remove();
-      return;
-    }
-    const toks = typeof srcTokens === 'function' ? srcTokens() : [];
-    if (!toks.length) {
-      if (layer) layer.textContent = '';
-      return;
-    }
-    // Build highlight boxes per comment grouped by rendered line
-    let html = '';
-    const pins = [];
-    let maxRight = 0;
-    for (let k = 0; k < ws.length; k++) if (ws[k].x1 > maxRight) maxRight = ws[k].x1;
-    for (const c of visible) {
-      const a = typeof c.from === 'number' ? c.from : 0;
-      const b = typeof c.to === 'number' ? c.to : a;
-      const lines = new Map();
-      for (let k = 0; k < ws.length; k++) {
-        const ti = al[k];
-        if (ti < 0 || !toks[ti]) continue;
-        const t = toks[ti];
-        const hit = b > a ? (t.e > a && t.s < b) : (t.s <= a && a <= t.e);
-        if (!hit) continue;
-        const w = ws[k];
-        const L = lines.get(w.line);
-        if (L) { L.x0 = Math.min(L.x0, w.x0); L.x1 = Math.max(L.x1, w.x1); L.y0 = Math.min(L.y0, w.y0); L.y1 = Math.max(L.y1, w.y1); }
-        else lines.set(w.line, {x0: w.x0, x1: w.x1, y0: w.y0, y1: w.y1});
-      }
-      if (!lines.size) continue;
-      const active = c.id === C.activeId ? ' active' : '';
-      const resolved = c.status === 'resolved' ? ' resolved' : '';
-      let firstL = null;
-      for (const L of lines.values()) {
-        if (!firstL || L.y0 < firstL.y0) firstL = L;
-        html += `<div class="cmthl${active}${resolved}" data-cid="${esc(c.id)}" style="left:${(L.x0 * s - 1).toFixed(1)}px;top:${(L.y0 * s - 1).toFixed(1)}px;width:${Math.max(4, (L.x1 - L.x0) * s + 2).toFixed(1)}px;height:${((L.y1 - L.y0) * s + 2).toFixed(1)}px"></div>`;
-      }
-      if (firstL) {
-        pins.push({id: c.id, y: firstL.y0 * s, active: c.id === C.activeId, count: 1 + repliesOf(c.id).length});
-      }
-    }
-    if (!html) {
-      if (layer) layer.textContent = '';
-      return;
-    }
-    const pinLeft = Math.min(el.clientWidth - 24, Math.max(4, maxRight * s + 6));
-    pins.sort((x, y) => x.y - y.y);
-    let lastPinY = -99;
-    for (const pin of pins) {
-      const py = Math.max(2, Math.max(pin.y, lastPinY + 20));
-      lastPinY = py;
-      html += `<button type="button" class="cmtpin${pin.active ? ' active' : ''}" data-cid="${esc(pin.id)}" title="Open comment thread" style="left:${pinLeft.toFixed(0)}px;top:${py.toFixed(0)}px">${pin.count}</button>`;
-    }
-    if (!layer) {
-      layer = document.createElement('div');
-      layer.className = 'cmtlayer';
-      layer.addEventListener('pointerdown', (e) => {
-        if (e.target.closest('.cmtpin')) e.stopPropagation();
-      });
-      layer.addEventListener('mousedown', (e) => {
-        if (e.target.closest('.cmtpin')) e.stopPropagation();
-      });
-      layer.addEventListener('click', (e) => {
-        const pin = e.target.closest('.cmtpin');
-        if (!pin) return;
-        e.stopPropagation();
-        selectThread(pin.dataset.cid);
-      });
-      el.insertBefore(layer, el.querySelector('canvas').nextSibling);
-    }
-    layer.innerHTML = html;
-  }
-
-  function selectThread(id) {
-    C.activeId = id;
-    const c = C.data.comments.find(x => x.id === id);
-    if (c && c.status === 'resolved' && C.filter === 'open') C.filter = 'all';
-    openPanel(true);
-    render(true);
-    redrawPages();
-    const card = document.querySelector(`.cmtcard[data-cid="${CSS.escape(id)}"]`);
-    if (card) card.scrollIntoView({block: 'nearest'});
-  }
-
-  // ---------- panel rendering ----------
+  // ---------- the cards ----------
   function fmtTime(iso) {
     if (!iso) return '';
     const t = Date.parse(iso);
@@ -735,143 +652,288 @@ const Comments = (() => {
     }
   }
 
-  function render(force) {
-    updateBadge();
-    const panel = document.getElementById('cmtpanel');
-    if (!panel) return;
-    // Preserve draft reply text and focus across background updates
-    const focused = document.activeElement;
-    const focusedId = focused && focused.id;
-    const focusedReplyFor = focused && focused.dataset && focused.dataset.replyFor;
-    const drafts = {};
-    for (const inp of panel.querySelectorAll('textarea[data-reply-for], #cmtnewtxt')) {
-      if (inp.value) drafts[inp.id || ('r:' + inp.dataset.replyFor)] = inp.value;
+  const signedIn = () => typeof me !== 'undefined' && me && me.logged_in && me.login;
+  function cardHtml(key) {
+    if (key === NEW) {
+      return `<form class="cmtnew">
+        ${signedIn() ? '' : `<label class="cmtwho">As <input class="cmtuser" value="${esc(currentUser())}" placeholder="Your name" maxlength="60"></label>`}
+        <textarea rows="3" placeholder="Add a comment… (Ctrl+Enter to post, Esc to cancel)"></textarea>
+        <div class="cmtcbtns"><button class="btn small primary" type="submit">Comment</button>
+          <button class="btn small" type="button" data-act="fold">Cancel</button></div>
+      </form>`;
     }
-    if (!force && focused && panel.contains(focused)) {
-      // Avoid blowing away active typing unless forced; still update anchor badges in place
-      for (const chip of panel.querySelectorAll('.cmtloc[data-cid]')) {
-        const c = C.data.comments.find(x => x.id === chip.dataset.cid);
-        if (c) chip.textContent = locLabel(c);
-      }
+    const c = C.data.comments.find(x => x.id === key);
+    if (!c) return '';
+    const isRes = c.status === 'resolved';
+    const reps = repliesOf(c.id);
+    const msg = (x, root) => `<div class="cmtmsg${root ? '' : ' rep'}">
+        <div class="cmtbar"><strong class="cmtauth">${esc(x.user || 'Author')}</strong><span class="cmttime">${esc(fmtTime(x.created_at))}</span>
+        ${root ? '' : `<span class="sp"></span><button type="button" class="cmtlink danger" data-act="delreply" data-cid="${esc(x.id)}" title="Delete this reply">×</button>`}</div>
+        <div class="cmttext">${esc(x.text)}</div></div>`;
+    return `<div class="cmttop">
+        <button type="button" class="cmtlink" data-act="${isRes ? 'reopen' : 'resolve'}" data-cid="${esc(c.id)}">${isRes ? 'Reopen' : 'Resolve'}</button>
+        <button type="button" class="cmtlink danger" data-act="delete" data-cid="${esc(c.id)}">Delete</button>
+        <span class="sp"></span>
+        <button type="button" class="cmtfold" data-act="fold" title="Fold (Esc)" aria-label="Fold">▴</button></div>
+      ${msg(c, true)}${reps.map(r => msg(r, false)).join('')}
+      <form class="cmtreplyform" data-parent="${esc(c.id)}">
+        <textarea rows="1" placeholder="Reply… (Enter to send)"></textarea>
+        <button class="btn small" type="submit">Reply</button></form>`;
+  }
+
+  // the open card in `layer` at (x, y) px -- kept while it is the same (what is typed in it stays)
+  function placeCard(layer, key, x, y, width) {
+    let card = layer.querySelector(':scope > .cmtcard');
+    const sig = key === NEW ? NEW : key + ':' + repliesOf(key).length + ':' + ((C.data.comments.find(c => c.id === key) || {}).status || '');
+    if (card && card.dataset.sig !== sig) {
+      const ta = card.querySelector('textarea');
+      C.draft = ta && ta.value ? {key, text: ta.value} : C.draft;
+      card.remove(); card = null;
+    }
+    if (!card) {
+      for (const other of document.querySelectorAll('.cmtcard')) other.remove();   // (one open at a time)
+      card = document.createElement('div');
+      card.className = 'cmtcard' + (key === NEW ? ' new' : '');
+      card.dataset.sig = sig;
+      card.dataset.key = key;
+      card.innerHTML = cardHtml(key);
+      bindCard(card, key);
+      if (C.draft && C.draft.key === key) { const ta = card.querySelector('textarea'); if (ta) ta.value = C.draft.text; }
+      layer.appendChild(card);
+      if (C.focusNext) { C.focusNext = false; focusCard(); }
+    }
+    card.style.left = x.toFixed(0) + 'px';
+    card.style.top = y.toFixed(0) + 'px';
+    card.style.width = width.toFixed(0) + 'px';
+    return card;
+  }
+
+  function bindCard(card, key) {
+    // (the page's and the editor's own mouse and key handling stay out of it)
+    for (const ev of ['pointerdown', 'mousedown', 'touchstart', 'dblclick', 'contextmenu', 'keydown', 'keypress', 'keyup', 'input', 'paste', 'copy', 'cut'])
+      card.addEventListener(ev, (e) => e.stopPropagation());
+    card.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const b = e.target.closest('[data-act]');
+      if (!b) return;
+      const act = b.dataset.act, id = b.dataset.cid;
+      if (act === 'fold') fold();
+      else if (act === 'resolve') setStatus(id, 'resolved');
+      else if (act === 'reopen') setStatus(id, 'open');
+      else if (act === 'delete' || act === 'delreply') remove(id);
+    });
+    const user = card.querySelector('.cmtuser');
+    if (user) user.oninput = () => setLocalUser(user.value);
+    const nf = card.querySelector('form.cmtnew');
+    if (nf) {
+      const ta = nf.querySelector('textarea');
+      const post = () => { if (createRoot(ta.value)) C.draft = null; };
+      nf.onsubmit = (e) => { e.preventDefault(); post(); };
+      ta.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); post(); }
+        else if (e.key === 'Escape') { e.preventDefault(); C.draft = null; fold(); }
+      });
+    }
+    const rf = card.querySelector('form.cmtreplyform');
+    if (rf) {
+      const ta = rf.querySelector('textarea');
+      const send = () => { if (addReply(rf.dataset.parent, ta.value)) C.draft = null; };
+      rf.onsubmit = (e) => { e.preventDefault(); send(); };
+      ta.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+        else if (e.key === 'Escape') { e.preventDefault(); fold(); }
+      });
+    }
+  }
+
+  // what the overlay shows: the open roots of the open file (a resolved one: its marker, faint),
+  // and the new comment's selection
+  function shownHere() {
+    if (hidden() || typeof S === 'undefined') return [];
+    const list = C.data.comments.filter(c => !c.parent_id && c.file === S.file);
+    if (C.composer && C.composer.file === S.file) list.push(Object.assign({id: NEW, status: 'open'}, C.composer));
+    return list;
+  }
+  const isOpen = (c) => c.id === NEW ? !!C.composer : c.id === C.activeId;
+
+  function redrawAll(rebuild) {
+    updateBadge();
+    if (rebuild) for (const card of document.querySelectorAll('.cmtcard')) card.dataset.sig = '';
+    redrawPages();
+    drawSource();
+  }
+  function render() { syncButton(); redrawAll(); }
+
+  // ---------- on the pages (called from preview.js drawMarks) ----------
+  function redrawPages() {
+    if (typeof PV === 'undefined' || typeof drawMarks !== 'function' || !PV.pages) return;
+    for (let p = 1; p <= PV.pages; p++) {
+      if (PV.drawn && PV.drawn[p]) drawMarks(p);
+    }
+  }
+
+  function drawPage(p, pg, el, ws, al, s) {
+    if (!el || !pg || typeof S === 'undefined') return;
+    let layer = el.querySelector('.cmtlayer');
+    const visible = shownHere();
+    const toks = visible.length && typeof srcTokens === 'function' ? srcTokens() : [];
+    if (!visible.length || !toks.length) {
+      if (layer) layer.remove();
       return;
     }
-    const allRoots = roots();
-    const openRoots = allRoots.filter(c => c.status !== 'resolved');
-    const resolvedRoots = allRoots.filter(c => c.status === 'resolved');
-    const shown = (C.filter === 'open' ? openRoots : C.filter === 'resolved' ? resolvedRoots : allRoots).slice();
-    const curFile = typeof S !== 'undefined' ? S.file : null;
-    shown.sort((a, b) => {
-      const af = a.file === curFile ? 0 : 1, bf = b.file === curFile ? 0 : 1;
-      if (af !== bf) return af - bf;
-      if ((a.file || '') !== (b.file || '')) return String(a.file || '').localeCompare(String(b.file || ''));
-      return (a.start_line || 0) - (b.start_line || 0) || String(a.created_at || '').localeCompare(String(b.created_at || ''));
-    });
-
-    const signedIn = typeof me !== 'undefined' && me && me.logged_in && me.login;
-    const canAdd = typeof S !== 'undefined' && S.file && S.view && (typeof BIN === 'undefined' || !BIN.test(S.file));
-
-    panel.innerHTML = `
-      <div class="cmthead">
-        <h3>Comments</h3>
-        <span class="sp"></span>
-        <button class="btn small primary" type="button" id="cmtaddbtn" ${canAdd ? '' : 'disabled'} title="Add a comment at selection or cursor (Ctrl+Alt+M)">+ Comment</button>
-      </div>
-      ${signedIn ? '' : `<div class="cmtwho"><label>As <input id="cmtuser" value="${esc(currentUser())}" placeholder="Your name" maxlength="60"></label></div>`}
-      <div class="cmtfilter" role="tablist">
-        <button type="button" data-f="open" class="${C.filter === 'open' ? 'on' : ''}">Open (${openRoots.length})</button>
-        <button type="button" data-f="resolved" class="${C.filter === 'resolved' ? 'on' : ''}">Resolved (${resolvedRoots.length})</button>
-        <button type="button" data-f="all" class="${C.filter === 'all' ? 'on' : ''}">All (${allRoots.length})</button>
-      </div>
-      ${C.composer ? `<form class="cmtcomp" id="cmtcomp">
-        <div class="cmtcmeta">
-          <span class="cmtloc">${esc(locLabel(C.composer))}</span>
-          ${C.composer.quote ? `<span class="cmtquote" title="${esc(C.composer.quote)}">“${esc(C.composer.quote.slice(0, 80))}${C.composer.quote.length > 80 ? '…' : ''}”</span>` : ''}
-        </div>
-        <textarea id="cmtnewtxt" rows="3" placeholder="Add a comment… (Ctrl+Enter to post)">${esc(drafts['cmtnewtxt'] || '')}</textarea>
-        <div class="cmtcbtns">
-          <button class="btn small primary" type="submit">Comment</button>
-          <button class="btn small" type="button" id="cmtcancel">Cancel</button>
-        </div>
-      </form>` : ''}
-      <div class="cmtlist">
-        ${shown.length ? shown.map(c => {
-          const reps = repliesOf(c.id);
-          const isRes = c.status === 'resolved';
-          return `<article class="cmtcard${c.id === C.activeId ? ' active' : ''}${isRes ? ' resolved' : ''}" data-cid="${esc(c.id)}">
-            <div class="cmtbar">
-              <strong class="cmtauth">${esc(c.user || 'Author')}</strong>
-              <span class="cmttime muted">${esc(fmtTime(c.created_at))}</span>
-              <span class="sp"></span>
-              <button type="button" class="cmtloc" data-cid="${esc(c.id)}" data-act="jump" title="Jump to ${esc(c.file || '')} line ${c.start_line || 1}">${esc(locLabel(c))}</button>
-            </div>
-            ${c.quote ? `<div class="cmtquote" data-act="jump" data-cid="${esc(c.id)}" title="Jump to anchored text">“${esc(c.quote.slice(0, 120))}${c.quote.length > 120 ? '…' : ''}”</div>` : ''}
-            <div class="cmttext">${esc(c.text)}</div>
-            <div class="cmtacts">
-              <button type="button" class="cmtlink" data-act="${isRes ? 'reopen' : 'resolve'}" data-cid="${esc(c.id)}">${isRes ? 'Reopen' : 'Resolve'}</button>
-              <button type="button" class="cmtlink danger" data-act="delete" data-cid="${esc(c.id)}">Delete</button>
-            </div>
-            ${reps.length ? `<div class="cmtreplies">${reps.map(r => `<div class="cmtrep" data-rid="${esc(r.id)}">
-              <div class="cmtbar"><strong class="cmtauth">${esc(r.user || 'Author')}</strong><span class="cmttime muted">${esc(fmtTime(r.created_at))}</span>
-              <span class="sp"></span><button type="button" class="cmtlink danger" data-act="delreply" data-cid="${esc(r.id)}" title="Delete reply">×</button></div>
-              <div class="cmttext">${esc(r.text)}</div>
-            </div>`).join('')}</div>` : ''}
-            <form class="cmtreplyform" data-parent="${esc(c.id)}">
-              <textarea rows="1" data-reply-for="${esc(c.id)}" placeholder="Reply…">${esc(drafts['r:' + c.id] || '')}</textarea>
-              <button class="btn small" type="submit">Reply</button>
-            </form>
-          </article>`;
-        }).join('') : `<div class="cmtempty muted">${C.filter === 'open' ? 'No open comments yet.' : C.filter === 'resolved' ? 'No resolved comments.' : 'No comments yet.'}</div>`}
-      </div>`;
-
-    // Bind events
-    const addBtn = panel.querySelector('#cmtaddbtn');
-    if (addBtn) addBtn.onclick = () => startNew();
-    const userInp = panel.querySelector('#cmtuser');
-    if (userInp) userInp.oninput = () => setLocalUser(userInp.value);
-    for (const b of panel.querySelectorAll('.cmtfilter button')) {
-      b.onclick = () => { C.filter = b.dataset.f; render(true); };
+    let html = '';
+    const pins = [];
+    let maxRight = 0;
+    for (let k = 0; k < ws.length; k++) if (ws[k].x1 > maxRight) maxRight = ws[k].x1;
+    for (const c of visible) {
+      const a = typeof c.from === 'number' ? c.from : 0;
+      const b = typeof c.to === 'number' ? c.to : a;
+      const lines = new Map();
+      for (let k = 0; k < ws.length; k++) {
+        const ti = al[k];
+        if (ti < 0 || !toks[ti]) continue;
+        const t = toks[ti];
+        const hit = b > a ? (t.e > a && t.s < b) : (t.s <= a && a <= t.e);
+        if (!hit) continue;
+        const w = ws[k];
+        const L = lines.get(w.line);
+        if (L) { L.x0 = Math.min(L.x0, w.x0); L.x1 = Math.max(L.x1, w.x1); L.y0 = Math.min(L.y0, w.y0); L.y1 = Math.max(L.y1, w.y1); }
+        else lines.set(w.line, {x0: w.x0, x1: w.x1, y0: w.y0, y1: w.y1});
+      }
+      if (!lines.size) continue;
+      const open = isOpen(c), res = c.status === 'resolved';
+      let firstL = null;
+      for (const L of lines.values()) {
+        if (!firstL || L.y0 < firstL.y0) firstL = L;
+        if (res && !open) continue;   // (resolved: no highlight, only its marker)
+        html += `<div class="cmthl${open ? ' active' : ''}${res ? ' resolved' : ''}" style="left:${(L.x0 * s - 1).toFixed(1)}px;top:${(L.y0 * s - 1).toFixed(1)}px;width:${Math.max(4, (L.x1 - L.x0) * s + 2).toFixed(1)}px;height:${((L.y1 - L.y0) * s + 2).toFixed(1)}px"></div>`;
+      }
+      pins.push({c, y: firstL.y0 * s, open, res, count: c.id === NEW ? 0 : 1 + repliesOf(c.id).length});
     }
-    const comp = panel.querySelector('#cmtcomp');
-    if (comp) {
-      const ta = comp.querySelector('#cmtnewtxt');
-      comp.onsubmit = (e) => { e.preventDefault(); createRoot(ta.value); };
-      ta.addEventListener('keydown', (e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); createRoot(ta.value); }
-        else if (e.key === 'Escape') { e.preventDefault(); C.composer = null; render(true); }
-      });
-      const cancel = comp.querySelector('#cmtcancel');
-      if (cancel) cancel.onclick = () => { C.composer = null; render(true); };
+    if (!pins.length) {
+      if (layer) layer.remove();
+      return;
     }
-    for (const el of panel.querySelectorAll('[data-act]')) {
-      el.onclick = (e) => {
-        e.stopPropagation();
-        const act = el.dataset.act, id = el.dataset.cid;
-        if (act === 'jump') jumpTo(id);
-        else if (act === 'resolve') setStatus(id, 'resolved');
-        else if (act === 'reopen') setStatus(id, 'open');
-        else if (act === 'delete' || act === 'delreply') remove(id);
-      };
+    const pinLeft = Math.min(el.clientWidth - 26, Math.max(4, maxRight * s + 8));
+    pins.sort((x, y) => x.y - y.y);
+    let lastPinY = -99, card = null;
+    for (const pin of pins) {
+      const py = Math.max(2, Math.max(pin.y - 2, lastPinY + 22));
+      lastPinY = py;
+      if (pin.c.id !== NEW) html += pinHtml(pin.c, pin.open, pin.res, pin.count, pinLeft, py);
+      if (pin.open && C.where === 'page') card = {key: pin.c.id, y: py};
     }
-    for (const card of panel.querySelectorAll('.cmtcard')) {
-      card.onclick = (e) => {
-        if (e.target.closest('button, textarea, input, form')) return;
-        jumpTo(card.dataset.cid);
-      };
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.className = 'cmtlayer';
+      bindLayer(layer, 'page');
+      el.insertBefore(layer, el.querySelector('canvas').nextSibling);
     }
-    for (const rf of panel.querySelectorAll('.cmtreplyform')) {
-      const ta = rf.querySelector('textarea');
-      const pid = rf.dataset.parent;
-      rf.onsubmit = (e) => { e.preventDefault(); if (addReply(pid, ta.value)) ta.value = ''; };
-      ta.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
-          e.preventDefault();
-          if (addReply(pid, ta.value)) ta.value = '';
-        }
-      });
+    setMarks(layer, html);
+    if (card) {
+      const w = Math.min(300, el.clientWidth - 12);
+      placeCard(layer, card.key, Math.max(6, Math.min(el.clientWidth - w - 6, pinLeft + 22 - w)), card.y + 22, w);
+    } else {
+      const old = layer.querySelector(':scope > .cmtcard');
+      if (old) old.remove();
     }
-    if (focusedId) { const el = document.getElementById(focusedId); if (el) el.focus(); }
-    else if (focusedReplyFor) { const el = panel.querySelector(`textarea[data-reply-for="${CSS.escape(focusedReplyFor)}"]`); if (el) el.focus(); }
   }
+
+  function pinHtml(c, open, res, count, x, y) {
+    const first = String(c.text || '').split('\n')[0];
+    return `<button type="button" class="cmtpin${open ? ' active' : ''}${res ? ' resolved' : ''}" data-cid="${esc(c.id)}"
+      title="${esc((c.user || 'Author') + ': ' + first.slice(0, 120))}${count > 1 ? ' (' + count + ')' : ''}${res ? ' -- resolved' : ''}"
+      style="left:${x.toFixed(0)}px;top:${y.toFixed(0)}px">${ICON_BUBBLE}${count > 1 ? `<span>${count}</span>` : ''}</button>`;
+  }
+  const ICON_BUBBLE = '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path fill="currentColor" d="M2 2.5A1.5 1.5 0 0 1 3.5 1h9A1.5 1.5 0 0 1 14 2.5v7a1.5 1.5 0 0 1-1.5 1.5H7l-3.2 2.7c-.3.3-.8 0-.8-.4V11h0a1.5 1.5 0 0 1-1-1.5z"/></svg>';
+
+  // (the highlights and markers rebuilt, the open card kept)
+  function setMarks(layer, html) {
+    let marks = layer.querySelector(':scope > .cmtmarks');
+    if (!marks) { marks = document.createElement('div'); marks.className = 'cmtmarks'; layer.prepend(marks); }
+    if (marks._html !== html) { marks.innerHTML = html; marks._html = html; }
+  }
+
+  function bindLayer(layer, where) {
+    for (const ev of ['pointerdown', 'mousedown', 'touchstart', 'dblclick']) {
+      layer.addEventListener(ev, (e) => { if (e.target.closest('.cmtpin')) { e.stopPropagation(); if (ev === 'mousedown') e.preventDefault(); } });
+    }
+    layer.addEventListener('click', (e) => {
+      const pin = e.target.closest('.cmtpin');
+      if (!pin) return;
+      e.stopPropagation();
+      openThread(pin.dataset.cid, where);
+    });
+  }
+
+  // ---------- in the LaTeX source: a layer in CodeMirror's scroller ----------
+  // (called on the editor's updates -- index.html -- and when the comments change)
+  function drawSource() {
+    if (typeof S === 'undefined' || !S.view) return;
+    const view = S.view;
+    view.requestMeasure({
+      key: 'gtx-comments',
+      read: () => {
+        const list = sourceShown() ? shownHere() : [];
+        if (!list.length) return null;
+        const sd = view.scrollDOM, sr = sd.getBoundingClientRect(), cr = view.contentDOM.getBoundingClientRect();
+        const ox = sd.scrollLeft - sr.left, oy = sd.scrollTop - sr.top;
+        const left = cr.left + ox + 4, right = Math.min(cr.right, sr.right) + ox - 30;
+        const vp = view.viewport, len = view.state.doc.length;
+        const items = [];
+        for (const c of list) {
+          let a = Math.max(0, Math.min(len, typeof c.from === 'number' ? c.from : 0));
+          let b = Math.max(a, Math.min(len, typeof c.to === 'number' ? c.to : a));
+          if (b < vp.from || a > vp.to) continue;
+          const ca = view.coordsAtPos(Math.max(a, vp.from), 1), cb = view.coordsAtPos(Math.min(b, vp.to), -1);
+          if (!ca || !cb) continue;
+          const rects = [];
+          if (Math.abs(ca.top - cb.top) < 3) rects.push([ca.left + ox, ca.top + oy, Math.max(cb.right, ca.left + 4) + ox, cb.bottom + oy]);
+          else {
+            rects.push([ca.left + ox, ca.top + oy, right, ca.bottom + oy]);
+            if (cb.top - ca.bottom > 1) rects.push([left, ca.bottom + oy, right, cb.top + oy]);
+            rects.push([left, cb.top + oy, cb.right + ox, cb.bottom + oy]);
+          }
+          items.push({c, rects, y: ca.top + oy, firstLine: a >= vp.from});
+        }
+        return {items, pinX: Math.min(cr.right, sr.right) + ox - 26, width: Math.min(320, sr.width - 24), cardRight: Math.min(cr.right, sr.right) + ox - 4};
+      },
+      write: (m) => {
+        let layer = view.scrollDOM.querySelector(':scope > .cmtsrc');
+        if (!m || !m.items.length) { if (layer) layer.remove(); return; }
+        if (!layer) {
+          layer = document.createElement('div');
+          layer.className = 'cmtsrc';
+          bindLayer(layer, 'src');
+          view.scrollDOM.appendChild(layer);
+        }
+        let html = '', card = null, lastY = -99;
+        m.items.sort((x, y) => x.y - y.y);
+        for (const it of m.items) {
+          const open = isOpen(it.c), res = it.c.status === 'resolved';
+          if (!res || open) for (const [x0, y0, x1, y1] of it.rects) {
+            html += `<div class="cmthl${open ? ' active' : ''}${res ? ' resolved' : ''}" style="left:${x0.toFixed(1)}px;top:${y0.toFixed(1)}px;width:${Math.max(3, x1 - x0).toFixed(1)}px;height:${Math.max(4, y1 - y0).toFixed(1)}px"></div>`;
+          }
+          if (!it.firstLine) continue;
+          const py = Math.max(it.y - 1, lastY + 22);
+          lastY = py;
+          if (it.c.id !== NEW) html += pinHtml(it.c, open, res, 1 + repliesOf(it.c.id).length, m.pinX, py);
+          if (open && C.where === 'src') card = {key: it.c.id, y: py};
+        }
+        setMarks(layer, html);
+        if (card) placeCard(layer, card.key, Math.max(4, m.cardRight - m.width), card.y + 22, m.width);
+        else { const old = layer.querySelector(':scope > .cmtcard'); if (old) old.remove(); }
+      },
+    });
+  }
+
+  // a click elsewhere on the page or in the source: the open thread folds (a new comment's card
+  // stays until it is posted or cancelled)
+  document.addEventListener('pointerdown', (e) => {
+    if (!C.activeId || !e.target || !e.target.closest) return;
+    if (e.target.closest('.cmtcard, .cmtpin, #addcmt, #ctog')) return;
+    if (e.target.closest('#pages, .cm-editor')) fold();
+  });
 
   // Shortcut: Ctrl+Alt+M (Cmd+Alt+M) adds a comment at selection/caret
   document.addEventListener('keydown', (e) => {
@@ -892,8 +954,10 @@ const Comments = (() => {
     flush,
     watch,
     drawPage,
+    drawSource,
     redrawPages,
     openPanel,
+    toggle,
     startNew,
     createRoot,
     addReply,

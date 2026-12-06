@@ -201,54 +201,46 @@
   .gitmsg .askc + a, .gop .askc + a { margin-left:4px; }
   .gop .cfl a { cursor:pointer; text-decoration:underline; margin-right:6px; }
   .ws.nogit .git { display:none; }
-  .ws.nocmt .cmt { display:none; }
   .ws.nomarks .pg .marks { display:none; }
   .btn.tog.on { background:var(--sel); border-color:var(--accent); color:var(--accent); }
-  /* comments panel & page highlights (comments.js) */
-  .cmt { border-left:1px solid var(--line); display:flex; flex-direction:column; min-width:0; overflow:hidden; background:var(--bg); font-size:13px; }
-  .cmthead { display:flex; align-items:center; gap:6px; padding:10px 12px 6px; flex:none; }
-  .cmthead h3 { font-size:11.5px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:0; }
-  .cmthead .sp { flex:1; }
-  .cmtwho { padding:0 12px 6px; flex:none; font-size:12px; color:var(--muted); }
-  .cmtwho label { display:flex; align-items:center; gap:6px; }
-  .cmtwho input { flex:1; min-width:0; padding:3px 7px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); font:inherit; }
-  .cmtfilter { display:flex; gap:4px; padding:4px 12px 8px; border-bottom:1px solid var(--line); flex:none; }
-  .cmtfilter button { flex:1; padding:4px 6px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--muted); font:12px inherit; cursor:pointer; }
-  .cmtfilter button.on { background:var(--sel); border-color:var(--accent); color:var(--accent); font-weight:600; }
-  .cmtcomp { margin:10px 10px 4px; padding:9px; border:1px solid var(--accent); border-radius:8px; background:var(--card); flex:none; display:flex; flex-direction:column; gap:6px; }
-  .cmtcmeta { display:flex; flex-direction:column; gap:3px; }
-  .cmtcomp textarea, .cmtreplyform textarea { width:100%; box-sizing:border-box; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; resize:vertical; }
-  .cmtcbtns { display:flex; gap:6px; }
-  .cmtlist { flex:1; overflow:auto; padding:8px 10px 14px; display:flex; flex-direction:column; gap:8px; }
-  .cmtempty { padding:16px 6px; text-align:center; font-size:12.5px; }
-  .cmtcard { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:9px 10px; cursor:pointer; display:flex; flex-direction:column; gap:5px; }
-  .cmtcard:hover { border-color:var(--muted); }
-  .cmtcard.active { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
-  .cmtcard.resolved { opacity:.72; }
-  .cmtbar { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; }
-  .cmtbar .sp { flex:1; }
+  /* comments (comments.js): over the pages and the source -- a highlight on the text, a folded
+     marker beside its first line, the thread unfolded in a card there */
+  .pg .cmtlayer, .cmtsrc { position:absolute; left:0; top:0; right:0; bottom:0; pointer-events:none; z-index:2; }
+  .cmtsrc { right:auto; bottom:auto; width:0; height:0; z-index:5; }
+  #cm .cm-content { padding-right:28px; }   /* (room for the markers beside the source lines) */
+  .cmthl { position:absolute; background:rgba(255,204,0,.26); border-bottom:1.5px solid rgba(217,145,0,.7); border-radius:2px; pointer-events:none; }
+  .cmthl.active { background:rgba(255,193,7,.45); border-bottom-color:#c77700; }
+  .cmthl.resolved { background:rgba(128,128,128,.14); border-bottom-color:rgba(128,128,128,.45); }
+  .cmtpin { position:absolute; pointer-events:auto; z-index:4; display:inline-flex; align-items:center; gap:2px; height:18px; padding:0 4px;
+    border:1px solid #e3b23c; border-radius:9px; background:#fff6cc; color:#8a5a00; font:600 10px/16px system-ui,sans-serif; cursor:pointer; opacity:.8; }
+  .cmtpin:hover, .cmtpin.active { opacity:1; background:#ffcb2b; color:#1d1d1f; border-color:#b37400; }
+  .cmtpin.resolved { background:#eee; color:#888; border-color:#ccc; opacity:.6; }
+  .cmtcard { position:absolute; pointer-events:auto; z-index:6; box-sizing:border-box; max-height:min(60vh,420px); overflow:auto; cursor:default; user-select:text;
+    background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:9px; box-shadow:0 6px 22px rgba(0,0,0,.22);
+    padding:8px 10px; font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; display:flex; flex-direction:column; gap:7px; text-align:left; }
+  .cmtcard.new { border-color:var(--accent); }
+  .cmttop { display:flex; align-items:center; gap:12px; font-size:12px; }
+  .cmttop .sp, .cmtbar .sp { flex:1; }
+  .cmtfold { border:0; background:none; color:var(--muted); cursor:pointer; font-size:13px; padding:0 2px; }
+  .cmtfold:hover { color:var(--fg); }
+  .cmtmsg { display:flex; flex-direction:column; gap:1px; }
+  .cmtmsg.rep { padding-left:8px; border-left:2px solid var(--line); }
+  .cmtbar { display:flex; align-items:baseline; gap:6px; }
   .cmtauth { font-size:12.5px; font-weight:600; }
-  .cmttime { font-size:11.5px; }
-  .cmtloc { border:1px solid var(--line); background:var(--hover); color:var(--fg); border-radius:5px; padding:1px 6px; font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; cursor:pointer; }
-  .cmtloc:hover { border-color:var(--accent); color:var(--accent); }
-  .cmtquote { font-size:12px; color:var(--muted); border-left:2px solid #e0a800; padding:1px 0 1px 7px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .cmttext { white-space:pre-wrap; word-break:break-word; line-height:1.4; }
-  .cmtacts { display:flex; gap:10px; font-size:12px; }
+  .cmttime { font-size:11.5px; color:var(--muted); }
+  .cmttext { white-space:pre-wrap; word-break:break-word; }
   .cmtlink { border:0; background:none; padding:0; color:var(--accent); cursor:pointer; font:inherit; }
   .cmtlink:hover { text-decoration:underline; }
   .cmtlink.danger { color:var(--muted); }
   .cmtlink.danger:hover { color:var(--err); }
-  .cmtreplies { border-top:1px solid var(--line); padding-top:6px; margin-top:2px; display:flex; flex-direction:column; gap:6px; }
-  .cmtrep { padding-left:8px; border-left:2px solid var(--line); display:flex; flex-direction:column; gap:2px; }
-  .cmtreplyform { display:flex; gap:5px; align-items:flex-end; margin-top:2px; }
-  .cmtreplyform textarea { flex:1; min-height:28px; max-height:90px; font-size:12.5px; padding:4px 7px; }
+  .cmtnew { display:flex; flex-direction:column; gap:6px; }
+  .cmtwho { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); }
+  .cmtwho input { flex:1; min-width:0; padding:3px 7px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; }
+  .cmtcard textarea { width:100%; box-sizing:border-box; padding:5px 7px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; resize:vertical; }
+  .cmtcbtns { display:flex; gap:6px; }
+  .cmtreplyform { display:flex; gap:5px; align-items:flex-end; }
+  .cmtreplyform textarea { flex:1; min-height:28px; max-height:90px; font-size:12.5px; }
   .cmtbadge { display:inline-block; min-width:16px; padding:0 5px; border-radius:9px; background:var(--accent); color:#fff; font-size:11px; line-height:16px; text-align:center; font-weight:600; }
-  .pg .cmtlayer { position:absolute; left:0; top:0; right:0; bottom:0; pointer-events:none; z-index:2; }
-  .pg .cmthl { position:absolute; background:rgba(255,204,0,.28); border-bottom:1.5px solid rgba(217,145,0,.7); border-radius:2px; pointer-events:none; }
-  .pg .cmthl.active { background:rgba(255,193,7,.46); border-bottom-color:#c77700; }
-  .pg .cmthl.resolved { background:rgba(128,128,128,.16); border-bottom-color:rgba(128,128,128,.45); }
-  .pg .cmtpin { position:absolute; pointer-events:auto; z-index:4; min-width:18px; height:18px; padding:0 4px; border:1px solid #d49600; border-radius:9px; background:#fff6cc; color:#6b4700; font:600 10.5px/16px system-ui,sans-serif; cursor:pointer; box-shadow:0 1px 3px rgba(0,0,0,.15); }
-  .pg .cmtpin:hover, .pg .cmtpin.active { background:#ffcb2b; color:#1d1d1f; border-color:#b37400; }
   /* a project kept in this browser (localproj.js): its name renames on click; the file list takes drops */
   /* a phone (narrow screen): the page the screen's width; the file list (and the commits) a drawer
      over it, behind the Files (Git) button; Split: the source above the pages */
@@ -655,7 +647,7 @@ function layout(file) {
   // ribbon, its files' tools and drops in the file list, its name renamed in the header)
   const local = LP.is(S.repo);
   const gitOn = !local && localStorage.getItem('gtxGit') !== '0';
-  const cmtOn = localStorage.getItem('gtxCmt') === '1';
+  const cmtOn = localStorage.getItem('gtxCmtHide') !== '1';
   const marksOn = localStorage.getItem('gtxMarks') !== '0';   // (the marks of what changed on the pages)
   const m = withDoc ? mode() : 'latex';
   $('#crumb').innerHTML = local ? LP.crumbHtml()
@@ -677,7 +669,7 @@ function layout(file) {
     <span class="stat muted" id="pstat"></span>
     <span class="sp"></span>
     <span class="stat muted" id="estat"></span>
-    <button class="btn small tog ${cmtOn ? 'on' : ''}" id="ctog" type="button" aria-pressed="${cmtOn}" title="Show or hide the comments panel">Comments <span id="cmtbadge" class="cmtbadge" style="display:none"></span></button>
+    <button class="btn small tog ${cmtOn ? 'on' : ''}" id="ctog" type="button" aria-pressed="${cmtOn}" title="Show or hide the comments on the pages and in the source">Comments <span id="cmtbadge" class="cmtbadge" style="display:none"></span></button>
     ${local ? `<button class="btn small" id="lpzip" type="button" title="Download the project's files as a .zip">Download .zip</button>
     ${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser)">Download PDF</a>'
               : `<button class="btn small" type="button" disabled title="Open the document (its .tex file) to make its PDF">Download PDF</button>`}`
@@ -685,7 +677,7 @@ function layout(file) {
     ${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser; Shift-click: the server\'s PDF)">PDF</a>' : ''}
     <button class="btn small" id="gtog" title="Show or hide the commits panel">Git</button>`}
   </div>
-  <div class="ws ${withDoc ? '' : 'nopv'} ${m === 'doc' ? 'docview' : ''} ${m === 'latex' ? 'latexview' : ''} ${gitOn ? '' : 'nogit'} ${cmtOn ? '' : 'nocmt'} ${marksOn || local ? '' : 'nomarks'}">
+  <div class="ws ${withDoc ? '' : 'nopv'} ${m === 'doc' ? 'docview' : ''} ${m === 'latex' ? 'latexview' : ''} ${gitOn ? '' : 'nogit'} ${marksOn || local ? '' : 'nomarks'}">
     <nav class="side">${sideHtml(file)}</nav>
     <section class="ed">
       <div class="bar"><b>${esc(file || '')}</b></div>
@@ -693,7 +685,6 @@ function layout(file) {
     </section>
     ${withDoc ? `<section class="pv"><div class="gutter" id="gutter" title="Drag to resize; double-click to reset"></div>
       <div id="pages" tabindex="0"></div></section>` : ''}
-    <aside class="cmt" id="cmtpanel"></aside>
     ${local ? '' : `<aside class="git">
       <div id="gop" class="gop" style="display:none"></div>
       <h3>Changes <span id="gchg" class="muted"></span></h3>
@@ -733,7 +724,7 @@ function layout(file) {
     $('#gbranch').onclick = branchMenu;
     gitRefresh(true);
   }
-  if ($('#ctog')) $('#ctog').onclick = () => { if (typeof Comments !== 'undefined') Comments.openPanel(); };
+  if ($('#ctog')) $('#ctog').onclick = () => { if (typeof Comments !== 'undefined') Comments.toggle(); };
   $('#vfiles').onclick = () => { const ws = $('.ws'); ws.classList.remove('showgit', 'showcmt'); ws.classList.toggle('showside'); };
   // (a drawer closes on a tap beside it)
   $('.ws').addEventListener('pointerdown', (e) => { if (narrow() && !e.target.closest('.side, .git, .cmt')) $('.ws').classList.remove('showside', 'showgit', 'showcmt'); });
@@ -856,7 +847,6 @@ function applyCols(r) {
   const cols = ['230px'];
   if (ed) cols.push(pv ? `minmax(0,${r}fr)` : 'minmax(0,1fr)');
   if (pv) cols.push(ed ? `minmax(0,${1 - r}fr)` : 'minmax(0,1fr)');
-  if (!ws.classList.contains('nocmt')) cols.push('280px');
   if (!ws.classList.contains('nogit')) cols.push('270px');
   ws.style.gridTemplateColumns = cols.join(' ');
 }
@@ -905,6 +895,8 @@ async function loadFile(file, mainDoc) {
                 CM.EditorView.updateListener.of(u => {
                   if (u.docChanged) { FigurePaste.mapped(u); if (typeof Comments !== 'undefined') Comments.mapped(u); changed(u); }
                   else if (u.selectionSet) cursorMoved();
+                  // (the comments over the source: where its lines now are)
+                  if ((u.docChanged || u.viewportChanged || u.geometryChanged || u.heightChanged) && typeof Comments !== 'undefined') Comments.drawSource();
                 })];
   // the LaTeX highlighting only while the source pane shows (in the page view it would be
   // worked on for every keystroke for nothing)
