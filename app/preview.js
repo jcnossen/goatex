@@ -3590,6 +3590,9 @@ async function dblClick(e) {
   if (e.target.closest('.fbox')) return;
   e.preventDefault();
   const h = await hit(e); if (!h || h.gap) return;
+  // (Document view: a double-click switches to the LaTeX view, the source of what was clicked
+  // selected; Split view: the caret here, the source beside it scrolled there)
+  const jump = mode() === 'doc';
   const figOp = figureAt(h);
   if (figOp) {
     const loc = await findFigureSource(figOp, h.p);
@@ -3601,15 +3604,17 @@ async function dblClick(e) {
   const k = wordNear(h.pg, h.x, h.y); if (k < 0) return;
   if (alignPage(h.pg)[k] === GEN) {   // (a citation's text: its command selected)
     const w = pageWords(h.pg)[k], a = citeStop(h.pg, w, w.x0, -1), b = citeStop(h.pg, w, w.x1, 1);
+    if (a && b && a.o < b.o && jump) { select(a.o, b.o); return; }
     if (a && b && a.o < b.o) { PV.anchor = a.o; PV.nearHint = {p: h.p, x: b.x, v: b.v}; setCaret(b.o, h.p, true); }
     return;
   }
   const loc = wordSource(h.pg, k);
   if (!loc) {
     const r = await api('/api/doc/locate', {repo: S.repo, ...context(h.pg, k)});
-    if (r.ok) withFile(r.d.path, () => { PV.anchor = r.d.start; setCaret(r.d.end, h.p, true); revealInEditor(); });
+    if (r.ok) withFile(r.d.path, () => { if (jump) { select(r.d.start, r.d.end); return; } PV.anchor = r.d.start; setCaret(r.d.end, h.p, true); revealInEditor(); });
     return;
   }
+  if (jump) { select(loc.start, loc.end); return; }
   PV.anchor = loc.start;
   setCaret(loc.end, h.p, true);
   revealInEditor();
@@ -4329,11 +4334,16 @@ function revealInEditor() {
   S.view.dispatch({effects: CM.EditorView.scrollIntoView(S.view.state.selection.main.head, {y: 'center'})});
 }
 
-// in Split view, double-clicking on the LaTeX side scrolls the Document view to the matching position or figure
+// double-clicking on the LaTeX side: in Split view the Document view beside it scrolls to the matching
+// position or figure; in LaTeX view it switches to the Document view there, the word selected
 async function revealFromEditor(e, view) {
-  if (mode() !== 'split' || !PV.pages || !$('#pages') || !view) return;
+  const m = mode();
+  if (m === 'doc' || !PV.pages || !$('#pages') || !view || view !== S.view) return;
   const pos = view.posAtCoords({x: e.clientX, y: e.clientY});
   if (pos == null) return;
+  const sel = view.state.selection.main;   // (the word CodeMirror selected)
+  const toDoc = m === 'latex';
+  if (toDoc) { setMode('doc'); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); }
   const text = view.state.doc.toString();
   // Check if double-click landed inside a figure environment or \includegraphics command
   const figs = typeof figureFields === 'function' ? figureFields(text) : [];
@@ -4361,10 +4371,14 @@ async function revealFromEditor(e, view) {
     }
   }
   const at = await placeOf(pos);
-  if (at) {
-    const ws = pageWords(at.pg), w = ws && ws[at.k];
-    if (w) scrollToPage(at.p, w.y0 * pageScale(at.p));
+  if (!at) return;
+  if (toDoc) {   // (the word selected on the page, as it was in the source)
+    const word = sel.from <= pos && pos <= sel.to;
+    PV.anchor = word ? sel.from : null;
+    setCaret(word ? sel.to : pos, at.p, word);
   }
+  const ws = pageWords(at.pg), w = ws && ws[at.k];
+  if (w) scrollToPage(at.p, w.y0 * pageScale(at.p));
 }
 
 // ---------- the LaTeX around a place: commands' groups, environments ----------
