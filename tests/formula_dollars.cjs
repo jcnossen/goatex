@@ -92,9 +92,11 @@ async function main() {
     await page.waitForFunction(doc => S.file === 'main.tex' && LT.ready && LT.coldDone && PV.srct[1]?.text === doc,main);
     assert.equal(await page.evaluate(() => envHere(docText(),docText().indexOf('preamble'))),false);
     await page.locator('.side [data-f="preamble.tex"]').click();
+    await page.waitForFunction(([file, source]) => S.file === file && S.view && docText() === source, ['preamble.tex', preamble]);
     await clickAfterWord(page,'Titleword',preamble.indexOf('Titleword') + 9);
     assert.equal(await page.evaluate(() => envHere(docText(),PV.caret.offset)),false,'Preamble title metadata');
     await page.locator('.side [data-f="chapters/one.tex"]').click();
+    await page.waitForFunction(([file, source]) => S.file === file && S.view && docText() === source, [childPath, chapter]);
     const marker = 'Chapterword', at = chapter.indexOf(marker) + marker.length;
     await clickAfterWord(page,marker,at);
     assert.equal(await page.evaluate(() => envHere(docText(),docText().indexOf('literal'))),false,'Verbatim');
