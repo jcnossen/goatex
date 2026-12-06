@@ -101,8 +101,7 @@ async function audit(browser,mode,kind){
     function edge(s,key){const e=backward(key)?edges.first:edges.last;return !s.sel&&s.o===e.o&&sameInk(s,e);}
     function record(s,path){
       const id=identity(s);
-      const previous=states.get(id);
-      if(!previous||path.keys.length<previous.path.keys.length)states.set(id,{s,path});
+      if(!states.has(id))states.set(id,{s,path});
       return id;
     }
     function fail(msg){faults.push(msg);if(samples.length<14){samples.push(msg);console.log('FAIL',mode,msg);}}
