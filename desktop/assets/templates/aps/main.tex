@@ -1,0 +1,55 @@
+% A paper for the Physical Review journals with REVTeX 4.2 (APS). For another journal change
+% the "prb" option: pra, prc, prd, pre, prapplied, prfluids, prmaterials, prresearch, prx,
+% prxquantum, or prl (a Letter: no section headings, an abstract of up to 600 characters).
+% "reprint" shows the journal's two-column look; "preprint" is one column, double spaced.
+\documentclass[aps,prb,reprint,superscriptaddress,amsmath,amssymb]{revtex4-2}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\begin{document}
+
+\title{Title of the paper}
+
+\author{First Author}
+\email{name@example.com}
+\affiliation{Department of Physics, University, City, Country}
+\author{Second Author}
+\affiliation{Institute, City, Country}
+
+\date{\today}
+
+\begin{abstract}
+The abstract: what was done and what was found, in one paragraph of up to 500 words.
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+Cite like this \cite{maiman1960,born1999}. The entries are in \texttt{references.bib};
+REVTeX picks the APS bibliography style.
+
+An equation:
+\begin{equation}
+  i\hbar \frac{\partial \psi}{\partial t} = \hat H \psi .
+  \label{eq:schrodinger}
+\end{equation}
+Equation~\eqref{eq:schrodinger} is referenced like this.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][3cm][c]{0.9\columnwidth}{\centering Figure here (\texttt{\string\includegraphics})}}
+  \caption{A caption describing the figure.}
+  \label{fig:first}
+\end{figure}
+
+\section{Results}
+Figure~\ref{fig:first} shows the result.
+
+\begin{acknowledgments}
+We thank the people and facilities that helped. This work was supported by a funding
+agency (grant number).
+\end{acknowledgments}
+
+\bibliography{references}
+
+\end{document}

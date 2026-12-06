@@ -1,0 +1,67 @@
+% A research report for PNAS, laid out after its submission guidelines on the standard article
+% class (PNAS's own LaTeX template is not included). PNAS asks for a significance statement
+% and puts Materials and Methods after the discussion.
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{authblk}
+\usepackage{setspace}
+\usepackage[numbers,round,sort&compress]{natbib}
+\usepackage{hyperref}
+\onehalfspacing
+
+\title{Title of the research report}
+\author[a,1]{First Author}
+\author[b]{Second Author}
+\affil[a]{Department, University, City, Country}
+\affil[b]{Institute, City, Country}
+\affil[1]{To whom correspondence should be addressed. E-mail: name@example.com}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The abstract: what was done and what was found, in one paragraph of up to 250 words.
+\end{abstract}
+
+\noindent\textbf{Keywords:} first keyword $|$ second keyword $|$ third keyword
+
+\section*{Significance Statement}
+Why the work matters, for a reader outside the field, in up to 120 words.
+
+\section*{Introduction}
+Cite like this \cite{maiman1960,shannon1948}. The entries are in \texttt{references.bib}.
+
+\section*{Results}
+An equation:
+\begin{equation}
+  \frac{dN}{dt} = r N \left(1 - \frac{N}{K}\right) .
+  \label{eq:logistic}
+\end{equation}
+Equation~\eqref{eq:logistic} is referenced like this.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][3cm][c]{0.9\textwidth}{\centering Figure here (\texttt{\string\includegraphics})}}
+  \caption{A caption describing the figure.}
+  \label{fig:first}
+\end{figure}
+
+Figure~\ref{fig:first} shows the result.
+
+\section*{Discussion}
+What the result means.
+
+\section*{Materials and Methods}
+How it was done.
+
+\paragraph{Data, Materials, and Software Availability.} Where the data can be found.
+
+\paragraph{Acknowledgments.} Funding agency (grant number).
+
+\bibliographystyle{ieeetr}
+\bibliography{references}
+
+\end{document}

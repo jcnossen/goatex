@@ -1,0 +1,16 @@
+article	Article	One column, sections, math, a figure and references
+twocolumn	Two-column article	Conference-style two-column layout
+preprint	Preprint (arXiv)	article with author–year citations (natbib) and a bibliography
+beamer	Slides (beamer)	A presentation with a title slide and frames
+letter	Letter	A formal letter
+optica	Optica journals	Optics Letters, Optics Express, Optica: numbered references
+science	Science	Science / Science Advances: one column, numbered references and notes
+aps	Physical Review (APS)	REVTeX 4.2: Physical Review A–X, Physical Review Letters
+aip	AIP journals	REVTeX 4.2: Applied Physics Letters, J. Chem. Phys., J. Appl. Phys.
+ieee	IEEE	IEEEtran: IEEE Transactions and journals, two columns
+elsevier	Elsevier	elsarticle: Elsevier journals, numbered references
+mnras	Monthly Notices of the Royal Astronomical Society	MNRAS class, astronomy keywords and author-year citations
+scientificreports	Scientific Reports	Article-class manuscript starter with Nature-style references
+plosone	PLOS ONE	Article-class manuscript starter with numbered lines and Vancouver references
+springer	Springer Nature	Springer Nature journals: one column, declarations, numbered references
+pnas	PNAS	Proceedings of the National Academy of Sciences: significance statement, numbered references

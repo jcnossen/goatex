@@ -1,0 +1,61 @@
+% A paper for AIP Publishing's journals with REVTeX 4.2. For another journal change the "apl"
+% option: jap, jcp, rsi, pof, pop, aipa, cha, jmp.
+% "reprint" shows the journal's two-column look; "preprint" is one column, double spaced.
+\documentclass[aip,apl,reprint,amsmath,amssymb]{revtex4-2}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\begin{document}
+
+\title{Title of the paper}
+
+\author{First Author}
+\email{name@example.com}
+\affiliation{Department, University, City, Country}
+\author{Second Author}
+\affiliation{Institute, City, Country}
+
+\date{\today}
+
+\begin{abstract}
+The abstract: what was done and what was found, in one paragraph of up to 250 words.
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+Cite like this \cite{maiman1960,born1999}. The entries are in \texttt{references.bib};
+REVTeX picks AIP's bibliography style.
+
+An equation:
+\begin{equation}
+  n_1 \sin\theta_1 = n_2 \sin\theta_2 .
+  \label{eq:snell}
+\end{equation}
+Equation~\eqref{eq:snell} is referenced like this.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][3cm][c]{0.9\columnwidth}{\centering Figure here (\texttt{\string\includegraphics})}}
+  \caption{A caption describing the figure.}
+  \label{fig:first}
+\end{figure}
+
+\section{Results}
+Figure~\ref{fig:first} shows the result.
+
+\begin{acknowledgments}
+This work was supported by a funding agency (grant number).
+\end{acknowledgments}
+
+\section*{Author declarations}
+\subsection*{Conflict of interest}
+The authors have no conflicts to disclose.
+
+\section*{Data availability}
+The data that support the findings of this study are available from the corresponding
+author upon reasonable request.
+
+\bibliography{references}
+
+\end{document}

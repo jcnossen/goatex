@@ -1,0 +1,39 @@
+% GOATeX drafting starter using the standard article class.
+% For the publisher's submission template and bibliography files, see:
+% https://journals.plos.org/plosone/s/latex
+\documentclass[12pt]{article}
+\usepackage{setspace}
+\usepackage{lineno}
+\usepackage{graphicx}
+\title{Title of the paper}
+\author{A. Author\\Institution, City, Country}
+\date{}
+\begin{document}
+\doublespacing
+\maketitle
+\linenumbers
+\begin{abstract}
+A short summary of the objective, methods, results and conclusions.
+\end{abstract}
+
+\section*{Introduction}
+Describe the problem and earlier work \cite{maiman1960}.
+
+\section*{Materials and methods}
+Describe the study design, materials and analysis.
+
+\section*{Results}
+Report the findings.
+
+\section*{Discussion}
+Interpret the findings and their limitations.
+
+\section*{Acknowledgments}
+Credit contributors who are not listed as authors.
+
+\bibliographystyle{vancouver}
+\bibliography{references}
+
+\section*{Supporting information}
+List the titles and captions for accompanying files.
+\end{document}

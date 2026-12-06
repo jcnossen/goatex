@@ -1,0 +1,71 @@
+% A paper for Elsevier's journals with elsarticle. "preprint" is the submission layout; for the
+% journal's look use "final,5p,times,twocolumn" (or 1p, 3p). For author-year citations add the
+% class option "authoryear" and use \bibliographystyle{elsarticle-harv}.
+\documentclass[preprint,12pt]{elsarticle}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\journal{Journal Name}
+
+\begin{document}
+
+\begin{frontmatter}
+
+\title{Title of the paper}
+
+\author[inst1]{First Author\corref{cor1}}
+\ead{name@example.com}
+\cortext[cor1]{Corresponding author}
+\author[inst2]{Second Author}
+
+\affiliation[inst1]{organization={Department, University},
+  city={City}, country={Country}}
+\affiliation[inst2]{organization={Institute},
+  city={City}, country={Country}}
+
+\begin{abstract}
+The abstract: what was done and what was found, in one paragraph.
+\end{abstract}
+
+\begin{keyword}
+first keyword \sep second keyword \sep third keyword
+\end{keyword}
+
+\end{frontmatter}
+
+\section{Introduction}
+Cite like this \cite{maiman1960,shannon1948}. The entries are in \texttt{references.bib}.
+
+\section{Method}
+An equation:
+\begin{equation}
+  \nabla \cdot \mathbf{E} = \frac{\rho}{\varepsilon_0} .
+  \label{eq:gauss}
+\end{equation}
+Equation~\eqref{eq:gauss} is referenced like this.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][3cm][c]{0.9\textwidth}{\centering Figure here (\texttt{\string\includegraphics})}}
+  \caption{A caption describing the figure.}
+  \label{fig:first}
+\end{figure}
+
+\section{Results}
+Figure~\ref{fig:first} shows the result.
+
+\section{Conclusion}
+The end.
+
+\section*{Declaration of competing interest}
+The authors declare that they have no known competing financial interests or personal
+relationships that could have appeared to influence the work reported in this paper.
+
+\section*{Data availability}
+Data will be made available on request.
+
+\bibliographystyle{elsarticle-num}
+\bibliography{references}
+
+\end{document}

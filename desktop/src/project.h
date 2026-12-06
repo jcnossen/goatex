@@ -1,0 +1,44 @@
+#pragma once
+#include "page.h"
+#include <wx/string.h>
+#include <optional>
+#include <stdexcept>
+
+wxString label(const fs::path& path);
+fs::path pathOf(const wxString& value);
+std::string bytes(const fs::path& path);
+void put(const fs::path& path, const std::string& value);
+bool within(const fs::path& parent, const fs::path& child);
+bool isTex(const fs::path& path);
+bool isText(const fs::path& path);
+struct Command { int code; std::string output, error; };
+Command git(const fs::path& folder, std::vector<wxString> args);
+struct Commit { std::string hash, shortId, subject, author, age; bool local; };
+struct Change { std::string code; fs::path file; };
+struct History {
+    bool repository=false, remote=false;
+    std::string branch;
+    std::vector<Commit> commits;
+    std::vector<Change> changes;
+    std::string prefix;
+    bool readChanges(const fs::path& folder);
+    void read(const fs::path& folder);
+};
+struct SaveAccessError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Project {
+    fs::path folder, entry, temp, mirror, state;
+    std::vector<fs::path> documents, files;
+    History history;
+    explicit Project(const fs::path& dir);
+    ~Project();
+    Project(const Project&)=delete;
+    void save(const fs::path& relative,const std::string& original,const std::string& data);
+};
+void saveSources(Project& project, const std::map<fs::path, std::string>& before,
+                 const std::map<fs::path, std::string>& after, std::map<fs::path, std::string>& queued);
+struct Marks {
+    std::vector<std::pair<int,int>> added;
+    std::vector<int> deleted;
+    bool addition(int offset) const;
+};
+Marks compareText(const std::string& before,const std::string& after,const std::string& working);

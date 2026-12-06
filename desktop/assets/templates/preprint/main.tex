@@ -1,0 +1,51 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{authblk}
+\usepackage[round]{natbib}
+\usepackage{hyperref}
+
+\title{Title of the preprint}
+\author[1]{First Author}
+\author[2]{Second Author}
+\affil[1]{Department, University, City, Country}
+\affil[2]{Institute, City, Country}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A short summary of the paper: the question, what was done, and what was found.
+\end{abstract}
+
+\section{Introduction}
+Cite a paper by its authors, as \citet{shannon1948} did, or in parentheses
+\citep{maiman1960,born1999}. The entries are in \texttt{references.bib}.
+
+\section{Method}
+An equation:
+\begin{equation}
+  H = -\sum_i p_i \log_2 p_i .
+  \label{eq:entropy}
+\end{equation}
+Equation~\eqref{eq:entropy} is referenced like this.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][3cm][c]{0.9\textwidth}{\centering Figure here (\texttt{\string\includegraphics})}}
+  \caption{A caption describing the figure.}
+  \label{fig:first}
+\end{figure}
+
+\section{Results}
+Figure~\ref{fig:first} shows the result.
+
+\section{Conclusion}
+The end.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

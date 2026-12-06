@@ -1,0 +1,65 @@
+% An article for Springer Nature's journals, laid out after their submission guidelines on the
+% standard article class (Springer Nature's own LaTeX template is not included). The
+% declarations at the end are required by most of their journals.
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{authblk}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{hyperref}
+
+\title{Title of the article}
+\author[1]{First Author\thanks{Corresponding author: name@example.com}}
+\author[2]{Second Author}
+\affil[1]{Department, University, City, Country}
+\affil[2]{Institute, City, Country}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The abstract: the purpose, methods, results and conclusions, in one paragraph of up to
+250 words.
+\end{abstract}
+
+\noindent\textbf{Keywords:} first keyword, second keyword, third keyword
+
+\section{Introduction}
+Cite like this \cite{maiman1960,born1999}. The entries are in \texttt{references.bib}.
+
+\section{Results}
+An equation:
+\begin{equation}
+  \lambda = \frac{h}{p} .
+  \label{eq:debroglie}
+\end{equation}
+Equation~\eqref{eq:debroglie} is referenced like this.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][3cm][c]{0.9\textwidth}{\centering Figure here (\texttt{\string\includegraphics})}}
+  \caption{A caption describing the figure.}
+  \label{fig:first}
+\end{figure}
+
+Figure~\ref{fig:first} shows the result.
+
+\section{Discussion}
+What the result means.
+
+\section{Methods}
+How it was done.
+
+\section*{Declarations}
+\paragraph{Funding} Funding agency (grant number).
+\paragraph{Competing interests} The authors declare no competing interests.
+\paragraph{Data availability} Where the data can be found.
+\paragraph{Code availability} Where the code can be found.
+\paragraph{Author contributions} Who did what.
+
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+
+\end{document}

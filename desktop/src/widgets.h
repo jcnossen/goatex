@@ -1,0 +1,141 @@
+#pragma once
+#include <wx/wx.h>
+#include <wx/dcbuffer.h>
+#include <wx/graphics.h>
+#include <wx/vlbox.h>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace ui {
+inline bool dark=false;
+inline wxColour paper("#fafafa"), card("#ffffff"), ink("#1d1d1f"), muted("#6e6e73"),
+    line("#e3e3e8"), accent("#2f6feb"), select("#e6eeff"), desk("#e9e9ee");
+inline wxFont font(int px,bool bold=false,bool mono=false) {
+    wxFont f(wxFontInfo(10).Family(mono?wxFONTFAMILY_TELETYPE:wxFONTFAMILY_SWISS)
+             .FaceName(mono?"Consolas":"Segoe UI").Bold(bold));
+    f.SetPixelSize({0,px});return f;
+}
+inline wxStaticText* text(wxWindow* p,const wxString& s,int px=13,bool bold=false,wxColour color=ink) {
+    auto t=new wxStaticText(p,wxID_ANY,s,wxDefaultPosition,wxDefaultSize,0);
+    t->SetFont(font(px,bold)); t->SetForegroundColour(color);return t;
+}
+inline wxPanel* panel(wxWindow* p,const wxColour& c) {
+    auto w=new wxPanel(p,wxID_ANY);w->SetBackgroundColour(c);return w;
+}
+inline void rule(wxWindow* p,wxSizer* s,bool vertical=false) {
+    auto r=panel(p,line);r->SetMinSize(vertical?wxSize(1,-1):wxSize(-1,1));s->Add(r,0,wxEXPAND);
+}
+class CommitEntry : public wxTextCtrl {
+    bool showingHint=false;
+public:
+    explicit CommitEntry(wxWindow* p):wxTextCtrl(p,wxID_ANY,"",wxDefaultPosition,wxDefaultSize,
+            wxTE_MULTILINE|wxTE_NO_VSCROLL|wxBORDER_NONE) {
+        SetBackgroundColour(card);SetFont(font(13));SetName("Commit message");reset();
+        Bind(wxEVT_SET_FOCUS,[this](wxFocusEvent& e){
+            if(showingHint){showingHint=false;ChangeValue("");SetForegroundColour(ink);}e.Skip();});
+        Bind(wxEVT_KILL_FOCUS,[this](wxFocusEvent& e){if(IsEmpty())hint();e.Skip();});
+        Bind(wxEVT_TEXT,[this](wxCommandEvent& e){
+            if(showingHint && GetValue()!="Commit message"){showingHint=false;SetForegroundColour(ink);}e.Skip();});
+    }
+    void hint(){showingHint=true;SetForegroundColour(muted);ChangeValue("Commit message");}
+    void reset(){if(!HasFocus())hint();else{showingHint=false;ChangeValue("");SetForegroundColour(ink);}}
+    wxString content() const{return showingHint?wxString():GetValue();}
+};
+class EntryBox : public wxPanel {
+public:
+    CommitEntry* input;
+    EntryBox(wxWindow* p):wxPanel(p,wxID_ANY,wxDefaultPosition,{-1,64},wxBORDER_NONE) {
+        SetBackgroundColour(paper);SetBackgroundStyle(wxBG_STYLE_PAINT);SetMinSize({-1,64});
+        input=new CommitEntry(this);
+        auto locate=[this]{auto s=GetClientSize();input->SetSize(9,7,std::max(1,s.x-18),std::max(1,s.y-14));};
+        Bind(wxEVT_SIZE,[locate](wxSizeEvent& e){locate();e.Skip();});locate();
+        Bind(wxEVT_LEFT_DOWN,[this](wxMouseEvent&){input->SetFocus();});
+        Bind(wxEVT_PAINT,[this](wxPaintEvent&){wxAutoBufferedPaintDC dc(this);dc.SetBackground(wxBrush(paper));dc.Clear();
+            dc.SetBrush(wxBrush(card));dc.SetPen(wxPen(line));auto s=GetClientSize();dc.DrawRoundedRectangle(0,0,s.x,s.y,7);});
+    }
+};
+class Button:public wxControl {
+    bool toggle=false,hover=false,primary=false;
+    int icon=0;
+    std::function<void()> action;
+    void paint(wxPaintEvent&) {
+        wxAutoBufferedPaintDC dc(this);
+        dc.SetBackground(wxBrush(GetParent()->GetBackgroundColour()));dc.Clear();
+        wxSize s=GetClientSize();
+        std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));if(!gc)return;
+        auto fg=!IsEnabled()?wxColour("#a1a1a6"):toggle?accent:primary?card:ink;
+        auto bg=toggle?select:primary&&IsEnabled()?ink:hover?wxColour(dark?"#373b42":"#f0f0f4"):card;
+        gc->SetBrush(wxBrush(bg));gc->SetPen(wxPen(toggle?accent:icon&&!hover?card:line));
+        gc->DrawRoundedRectangle(.5,.5,s.x-1.,s.y-1.,7);
+        if(icon) {
+            double x=s.x/2.-12,y=7; gc->SetBrush(*wxTRANSPARENT_BRUSH);gc->SetPen(wxPen(fg,1.5));
+            if(icon==1) {
+                gc->DrawRoundedRectangle(x+4,y,17,25,1.5);
+                for(int n=0;n<4;++n)gc->StrokeLine(x+7,y+6+4*n,x+(n==3?14:18),y+6+4*n);
+            } else if(icon==3){
+                wxPoint2DDouble folder[]={{x-1,y+5},{x+8,y+5},{x+11,y+9},{x+24,y+9},{x+24,y+24},{x-1,y+24},{x-1,y+5}};
+                gc->StrokeLines(7,folder);
+                gc->StrokeLine(x,y+12,x+24,y+12);
+            } else {
+                gc->DrawRoundedRectangle(x-1,y+1,26,23,2);
+                gc->StrokeLine(x+12,y+1,x+12,y+24);
+                gc->StrokeLine(x+2,y+7,x+5,y+10);gc->StrokeLine(x+5,y+10,x+2,y+13);
+                for(int n=0;n<3;++n)gc->StrokeLine(x+15,y+7+n*4,x+22,y+7+n*4);
+            }
+        }
+        gc.reset(); dc.SetFont(GetFont()); dc.SetTextForeground(fg); dc.SetBackgroundMode(wxTRANSPARENT);
+        auto extent=dc.GetTextExtent(GetLabel());int w=extent.x,h=extent.y;
+        dc.DrawText(GetLabel(),(s.x-w)/2,icon?s.y-h-4:(s.y-h)/2);
+
+    }
+public:
+    Button(wxWindow* p,wxString name,int width,std::function<void()> fn,int viewIcon=0,bool dark=false):
+        wxControl(p,wxID_ANY,wxDefaultPosition,{width,viewIcon?58:28},wxBORDER_NONE),primary(dark),icon(viewIcon),action(std::move(fn)){
+        SetFont(font(13,primary));SetName(name);SetLabel(name);SetMinSize({width,viewIcon?58:28});SetBackgroundStyle(wxBG_STYLE_PAINT);
+        SetCursor(wxCursor(wxCURSOR_HAND));
+        Bind(wxEVT_PAINT,&Button::paint,this);
+        Bind(wxEVT_ENTER_WINDOW,[this](wxMouseEvent&){hover=true;Refresh();});
+        Bind(wxEVT_LEAVE_WINDOW,[this](wxMouseEvent&){hover=false;Refresh();});
+        Bind(wxEVT_LEFT_UP,[this](wxMouseEvent&){if(IsEnabled())action();});
+        Bind(wxEVT_CHAR_HOOK,[this](wxKeyEvent& e){if(e.GetKeyCode()==WXK_RETURN||e.GetKeyCode()==WXK_SPACE)action();else e.Skip();});
+    }
+    void on(bool b){toggle=b;Refresh();}
+};
+struct Row {wxString title,sub;bool heading=false,bold=false,disabled=false,dot=false;};
+class List:public wxVListBox {
+    bool gitList;
+    std::function<void(int,bool)> pick;
+    void OnDrawItem(wxDC& dc,const wxRect& r,size_t n) const override {
+        const auto& row=rows[n];
+        auto x=r.x+(gitList?4:8),y=r.y+(row.heading?9:4);
+        dc.SetTextForeground(row.heading||row.disabled||gitList?muted:ink);
+        dc.SetFont(font(row.heading?12:13,row.heading||(!gitList&&row.bold),!gitList&&!row.heading));
+        if(row.dot){dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush(accent));dc.DrawCircle(x+4,y+9,3);x+=12;}
+        dc.DrawText(wxControl::Ellipsize(row.title,dc,wxELLIPSIZE_END,std::max(5,r.GetRight()-x-4)),x,y);
+        if(gitList) {
+            dc.SetFont(font(12));dc.SetTextForeground(muted);dc.DrawText(wxControl::Ellipsize(row.sub,dc,wxELLIPSIZE_END,r.width-8),r.x+4,y+19);
+            dc.SetPen(wxPen(line));dc.DrawLine(r.x,r.GetBottom(),r.GetRight(),r.GetBottom());
+        }
+    }
+    wxCoord OnMeasureItem(size_t n) const override{return gitList?50:rows[n].heading?31:27;}
+    void OnDrawBackground(wxDC& dc,const wxRect& r,size_t n)const override{
+        dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush((selected==int(n)||(int(n)>=rangeStart&&int(n)<=rangeEnd))?select:paper));dc.DrawRoundedRectangle(r,5);
+    }
+public:
+    std::vector<Row> rows;
+    int selected=-1, rangeStart=-1, rangeEnd=-1;
+    List(wxWindow* p,bool commits,std::function<void(int,bool)> cb):wxVListBox(p,wxID_ANY,wxDefaultPosition,wxDefaultSize,wxBORDER_NONE),
+        gitList(commits),pick(std::move(cb)){
+        SetBackgroundColour(paper);SetName(commits?"Commits":"Project files");
+        Bind(wxEVT_LEFT_DOWN,[this](wxMouseEvent& e){int i=VirtualHitTest(e.GetY());if(i!=wxNOT_FOUND&&!rows[i].heading&&!rows[i].disabled){SetFocus();pick(i,e.ShiftDown());}});
+        Bind(wxEVT_KEY_DOWN,[this](wxKeyEvent& e){
+            int dir=e.GetKeyCode()==WXK_DOWN?1:e.GetKeyCode()==WXK_UP?-1:0;
+            if(!dir){e.Skip();return;}
+            for(int i=selected+dir;i>=0&&i<int(rows.size());i+=dir)
+                if(!rows[i].heading&&!rows[i].disabled){pick(i,e.ShiftDown());ScrollToRow(i);break;}
+        });
+    }
+    void update(std::vector<Row> data,int sel){rows=std::move(data);selected=sel;SetItemCount(rows.size());Refresh();}
+};
+}

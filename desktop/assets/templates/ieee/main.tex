@@ -1,0 +1,61 @@
+% A paper for the IEEE Transactions and journals with IEEEtran. For a conference paper change
+% the class option "journal" to "conference".
+\documentclass[journal]{IEEEtran}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{cite}
+
+\begin{document}
+
+\title{Title of the Paper}
+
+\author{First~Author,~\IEEEmembership{Member,~IEEE,}
+  and~Second~Author%
+\thanks{Manuscript received Month Day, Year. This work was supported by a funding
+agency (grant number).}%
+\thanks{F. Author and S. Author are with the Department, University, City, Country
+(e-mail: name@example.com).}}
+
+\maketitle
+
+\begin{abstract}
+The abstract: what was done and what was found, in one paragraph of 150 to 250 words.
+\end{abstract}
+
+\begin{IEEEkeywords}
+First keyword, second keyword, third keyword.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{T}{his} paper starts with a large first letter, as IEEE journals do.
+Information theory \cite{shannon1948} and deep networks \cite{krizhevsky2012} are
+cited like this.
+
+\section{Method}
+An equation:
+\begin{equation}
+  C = B \log_2\left(1 + \frac{S}{N}\right) .
+  \label{eq:capacity}
+\end{equation}
+Equation~\eqref{eq:capacity} is referenced like this.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][3cm][c]{0.9\columnwidth}{\centering Figure here (\texttt{\string\includegraphics})}}
+  \caption{A caption describing the figure.}
+  \label{fig:first}
+\end{figure}
+
+\section{Results}
+Fig.~\ref{fig:first} shows the result.
+
+\section{Conclusion}
+The end.
+
+\section*{Acknowledgment}
+The authors thank the people and facilities that helped.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

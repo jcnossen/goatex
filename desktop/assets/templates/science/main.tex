@@ -1,0 +1,66 @@
+% A research article for Science or Science Advances, laid out after Science's instructions for
+% an initial submission on the standard article class (Science's own template files are not
+% included). The references and notes are numbered in the order they are cited.
+\documentclass[12pt]{article}
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{setspace}
+\usepackage[numbers,round,sort&compress]{natbib}
+\usepackage{hyperref}
+\onehalfspacing
+
+\title{Title of the research article}
+\author{First Author$^{1\ast}$, Second Author$^{1}$, Third Author$^{2}$\\[1ex]
+  \normalsize $^{1}$Department, University, City, Country.\\
+  \normalsize $^{2}$Institute, City, Country.\\
+  \normalsize $^\ast$Corresponding author. Email: name@example.com}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The abstract: one paragraph of up to 125 words for a research article, saying what was
+done, what was found and why it matters, for a general scientific reader.
+\end{abstract}
+
+\paragraph{One-sentence summary:} The result in one sentence.
+
+\bigskip
+
+The main text starts without a heading. Ruby gave the first laser \cite{maiman1960};
+the theory of light it builds on is in \cite{born1999}.
+
+\subsection*{A subheading}
+An equation:
+\begin{equation}
+  E = h \nu .
+  \label{eq:photon}
+\end{equation}
+Equation~\eqref{eq:photon} is referenced like this.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][3cm][c]{0.9\textwidth}{\centering Figure here (\texttt{\string\includegraphics})}}
+  \caption{A caption describing the figure.}
+  \label{fig:first}
+\end{figure}
+
+Figure~\ref{fig:first} shows the result.
+
+\bibliographystyle{ieeetr}
+\bibliography{references}
+
+\section*{Acknowledgments}
+\paragraph{Funding:} Funding agency (grant number).
+\paragraph{Author contributions:} Who did what.
+\paragraph{Competing interests:} The authors declare that they have no competing interests.
+\paragraph{Data and materials availability:} Where the data and code can be found.
+
+\section*{Supplementary Materials}
+Materials and Methods\\
+Figs.~S1 to S3\\
+References~(5--10)
+
+\end{document}

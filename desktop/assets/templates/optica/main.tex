@@ -1,0 +1,62 @@
+% A manuscript for Optica Publishing Group's journals (Optics Letters, Optics Express, Optica),
+% laid out after their author guidelines on the standard article class. Optica's own LaTeX
+% template is not included: some journals ask for it with the final files.
+% Two columns, as Optics Letters; Optics Express and Optica are one column: remove "twocolumn".
+\documentclass[10pt,twocolumn]{article}
+\usepackage[letterpaper,margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{authblk}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{hyperref}
+
+\title{Title of the letter}
+\author[1]{First Author}
+\author[1,2]{Second Author}
+\author[2,*]{Third Author}
+\affil[1]{Department, University, City, Country}
+\affil[2]{Institute, City, Country}
+\affil[*]{Corresponding author: name@example.com}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The abstract: a short summary of the work and its result, in one paragraph of up to
+100 words for Optics Letters.
+\end{abstract}
+
+The first paragraph introduces the problem. Since the first laser \cite{maiman1960},
+the textbook treatment of optics \cite{born1999} has grown to cover it. Optics Letters
+has no section headings; Optics Express and Optica do.
+
+An equation:
+\begin{equation}
+  I(z) = I_0 \exp(-\alpha z) .
+  \label{eq:beer}
+\end{equation}
+Equation~\eqref{eq:beer} is referenced like this.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox[c][3cm][c]{0.9\columnwidth}{\centering Figure here (\texttt{\string\includegraphics})}}
+  \caption{A caption describing the figure.}
+  \label{fig:first}
+\end{figure}
+
+Figure~\ref{fig:first} shows the measured result.
+
+\paragraph{Funding.} Funding agency (grant number).
+
+\paragraph{Acknowledgment.} The people and facilities that helped.
+
+\paragraph{Disclosures.} The authors declare no conflicts of interest.
+
+\paragraph{Data availability.} Data underlying the results presented in this paper are
+available from the authors upon reasonable request.
+
+\bibliographystyle{ieeetr}
+\bibliography{references}
+
+\end{document}
