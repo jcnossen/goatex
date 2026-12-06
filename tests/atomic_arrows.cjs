@@ -190,6 +190,7 @@ async function scenario(browser,mode) {
 async function lineEdgesAndBodyGuards(browser,mode) {
   const src=[
     '\\documentclass{article}',
+    '% Example opener: \\begin{document}',
     '\\usepackage{amsmath}',
     '\\begin{document}',
     '\\section{Edge}\\label{sec:e}',
@@ -211,6 +212,7 @@ async function lineEdgesAndBodyGuards(browser,mode) {
     '',
     "Accent Caf\\'{e} end.",
     '\\end{document}',
+    '% Example closer: \\end{document}',
   ].join('\n');
   const page=await browser.newPage({viewport:{width:1280,height:900}}), errors=[];
   page.on('pageerror',e=>errors.push(e.message));
@@ -272,7 +274,7 @@ async function lineEdgesAndBodyGuards(browser,mode) {
     console.log('PASS',mode,'Home/End and Shift+Home/End land outside leading/trailing math and refs');
 
     // Ctrl+A selects body only (never preamble/\begin/\end{document}); Backspace preserves wrapper.
-    const bodyStart=src.indexOf('\\begin{document}')+'\\begin{document}'.length;
+    const bodyStart=src.indexOf('\\section{Edge}'), bodyEnd=src.indexOf('\n\\end{document}');
     await clickW('Tight',0);
     await page.keyboard.press('Control+a'); await settle();
     await page.keyboard.press('ArrowLeft'); await settle();
@@ -280,7 +282,7 @@ async function lineEdgesAndBodyGuards(browser,mode) {
     await page.keyboard.press('Control+a'); await settle();
     await page.keyboard.press('Backspace'); await settle();
     const wiped=await page.evaluate(()=>docText());
-    assert(wiped.includes('\\documentclass{article}')&&wiped.includes('\\begin{document}')&&wiped.includes('\\end{document}'),'Ctrl+A Backspace keeps document wrapper');
+    assert.equal(wiped,src.slice(0,bodyStart)+src.slice(bodyEnd),'Ctrl+A Backspace preserves both wrappers and all surrounding comments');
     await page.keyboard.press('Control+z');
     await page.waitForFunction(s=>docText()===s && PV.srct[1]?.text===s,src,{timeout:15000});
 

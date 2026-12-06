@@ -3550,7 +3550,7 @@ function formulaIndex(text) {
   if (mathIndex?.text === text) return mathIndex;
   const spans = [], literals = [];
   const tokens = /%[^\n]*|\\(?:begin|end)\s*\{[^{}\n]+\}|\\verb\*?(?![A-Za-z@])|\\[A-Za-z@]+|\\[\s\S]|[{}$]|\n[ \t]*\n/g;
-  let active, bodyStart = -1;
+  let active, bodyStart = -1, bodyEnd = -1;
   const finish = (e, b, closed) => {
     spans.push({a: active.a, s: active.s, e, b, closed});
     active = null;
@@ -3567,6 +3567,7 @@ function formulaIndex(text) {
     }
     const env = /^\\(begin|end)\s*\{([^}]+)\}$/.exec(token);
     if (env && env[1] === 'begin' && env[2] === 'document' && bodyStart < 0) bodyStart = tokens.lastIndex;
+    if (env?.[2] === 'document' && env[1] === 'end' && bodyStart >= 0 && bodyEnd < 0) bodyEnd = a;
     if (env && env[1] === 'begin' && (VERB_ENV.test(env[2]) || env[2] === 'comment')) {
       const close = '\\end{' + env[2] + '}', z = text.indexOf(close, tokens.lastIndex);
       tokens.lastIndex = z < 0 ? text.length : z + close.length;
@@ -3596,7 +3597,7 @@ function formulaIndex(text) {
     }
   }
   if (active) finish(text.length, text.length, false);
-  return mathIndex = {text, spans, literals, bodyStart};
+  return mathIndex = {text, spans, literals, bodyStart, bodyEnd};
 }
 
 function rangeAtOffset(ranges, o) {
@@ -6803,11 +6804,14 @@ async function keyDown(e) {
     } else if (k === 'a') {
       e.preventDefault();
       // Select only the typeset document body, never the preamble or \begin/\end{document} wrapper.
-      const text = docText(), bd = text.indexOf('\\begin{document}'), ed = text.lastIndexOf('\\end{document}');
-      let a = 0, b = n;
-      if (bd >= 0 && ed > bd) {
-        a = bd + 16; if (text[a] === '\r') a++; if (text[a] === '\n') a++;
-        b = ed; while (b > a && (text[b - 1] === '\n' || text[b - 1] === '\r')) b--;
+      const text = docText(), {bodyStart, bodyEnd} = formulaIndex(text);
+      let a = Math.max(0, bodyStart), b = bodyEnd < 0 ? n : bodyEnd;
+      if (bodyStart >= 0) {
+        if (text[a] === '\r') a++;
+        if (text[a] === '\n') a++;
+      }
+      if (bodyEnd >= 0) {
+        while (b > a && (text[b - 1] === '\n' || text[b - 1] === '\r')) b--;
       }
       PV.anchor = a; setCaret(b, PV.caret.p, true);
     } else if (e.key === '_' || e.key === '=' || e.key === '+') {
