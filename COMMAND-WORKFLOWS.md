@@ -60,6 +60,8 @@ Each expression below has its own pointer and keyboard test. The browser points 
 - The Springer Results fixture tests clicks 2, 35 and 90 CSS pixels after sentence punctuation, including a period after formatted text. Enter above its framed figure must shift the complete frame. A two-column article checks that opening a line in the left column leaves the neighboring text and centered page number in place. [Page hit testing and layout](tests/page_hit_layout.cjs)
 - Plain arrows may hold only when they point outward at the first or last navigable position. Up on the first visible row goes to its beginning, and Down on the final row goes to its end. Ctrl+Up and Ctrl+Down move between paragraphs. The reachability test explores pointer and keyboard states in mixed math, citation, reference and generated text, and across four consecutive blank pages with additional empty first and last pages. It measures the visible caret and selection after each press in Document and Split. [Arrow reachability](tests/arrow_reachability.cjs)
 - Two Right presses while the destination page is loading must produce two moves. A new click while the keys are pending takes precedence. [Delayed page navigation](tests/arrow_repeat.cjs)
+- The wrapping fixture exercises both directions through automatic and explicit hyphenation, each printed alternative of `\discretionary`, and the trailing period in a paper containing only that word. It verifies column-relative vertical movement through four columns on two pages. [Wrapped words and columns](tests/wrapped_columns.cjs)
+- The encoded-letter fixture deletes and selects individual letters inside common ligatures, Unicode text, braced and unbraced TeX accents, a stacked accent and letter commands with an argument or space delimiter. Each gesture compares the surrounding source and undoes the edit in Document and Split. [Encoded letter editing](tests/encoded_letters.cjs)
 - The matrix covers shared interaction behavior by element family. The command, math, package and template inventories record the separately tested workflows for individual commands.
 
 ## Editing a paper across files and packages
@@ -85,6 +87,8 @@ node tests/keyboard_elements.cjs
 node tests/atomic_arrows.cjs
 node tests/arrow_reachability.cjs
 node tests/arrow_repeat.cjs
+node tests/wrapped_columns.cjs
+node tests/encoded_letters.cjs
 node tests/page_hit_layout.cjs
 node tests/element_workflows.cjs
 node tests/math_workflows.cjs

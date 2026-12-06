@@ -187,6 +187,17 @@ const LETTER_CMD = new RegExp(`${LC_LETTER}|${LC_ACCENT}`, 'uy');
 const LETTER_OF = {ss: 'ß', ae: 'æ', AE: 'Æ', oe: 'œ', OE: 'Œ', aa: 'å', AA: 'Å', o: 'ø', O: 'Ø', l: 'ł', L: 'Ł', i: 'ı', j: 'ȷ'};
 const LETTER_IN = (lc) => (lc[1] ? LETTER_OF[lc[1]] : lc[2] || lc[4] || ((lc[3] || lc[5]) === 'i' ? 'ı' : 'ȷ'));
 const WORD_RE = new RegExp(String.raw`((?:[\p{L}\p{N}]|${LC_LETTER.replace('(ss|', '(?:ss|')}|${LC_ACCENT.replace(/\((?!\?)/g, '(?:')})+)|\\[A-Za-z@]+\*?|\\[^A-Za-z@]`, 'gu');   // (a control symbol, \\ too: no word's start)
+// A TeX letter can occupy several source characters and consume a following
+// delimiter. The token map used for placement also defines its deletion span.
+function encodedLetter(text, offset, dir) {
+  const tokens=srcTokens(), ch=dir<0 ? offset-1 : offset;
+  const t=tokens[tokIndexAt(tokens,ch+1)];
+  if (!t?.m || t.hid || ch<t.s || ch>=t.e) return null;
+  const i=tokC(t,ch), a=tokAt(t,i), b=tokAt(t,i+1);
+  if (text[a]!=='\\' || b-a<2 || (dir<0 ? b : a)!==offset ||
+      rangeAtOffset(formulaIndex(text).literals,a) || inMath(text,a)) return null;
+  return {a,b};
+}
 function lineTokens(line, pos, toks) {
   {
     let cut = line.length;
@@ -1541,13 +1552,59 @@ function xyOf(pg, k, c) {
 // after a command that printed glyphs (\cite{..} -> "[12]": one step). Markup the page does not
 // show has none: an arrow key goes over it at once instead of seeming stuck.
 const SHOWN_AS = [['---', '—'], ['--', '–'], ['``', '“'], ["''", '”'], ['`', '‘'], ["'", '’']];
+// Match a printed word assembled from several source tokens (discretionary
+// hyphenation), or from part of one token (stacked accents).
+function wordFragments(w, sp, toks, text) {
+  const chars=[...w.t], parts=[];
+  if (!chars.length || w.ops.length!==chars.length || w.nx.length!==chars.length+1) return null;
+  for (let i=0;i<chars.length;i++) {
+    const so=srcOff(sp,w.ops[i]);
+    if (so<0 || so<formulaIndex(text).bodyStart || mathSpan(text,so)) continue;
+    const t=toks[tokIndexAt(toks,so+1)];
+    if (!t || t.hid || so<t.s || so>=t.e) continue;
+    const c=tokC(t,so);
+    if (tokAt(t,c)!==so || t.n[c]!==normW(chars[i])) continue;
+    parts[i]=[so,tokAt(t,c+1)];
+    // Use this anchor for adjacent unlocated accents only when the spelling
+    // and source token agree. A ligature repeats one glyph's source position.
+    for (const dir of [-1,1]) {
+      for (let j=i+dir,l=c+dir; j>=0 && j<chars.length && l>=0 && l<tokLen(t); j+=dir,l+=dir) {
+        if ((w.ops[j]!==w.ops[i] && (w.ops[j].fi!=null || !t.m)) || normW(chars[j])!==t.n[l]) break;
+        parts[j]=[tokAt(t,l),tokAt(t,l+1)];
+      }
+    }
+    while (i+1<chars.length && w.ops[i+1]===w.ops[i] && parts[i+1]) i++;
+  }
+  for (let i=0;i<chars.length;i++) if (!parts[i] || (i && parts[i][0]<parts[i-1][1])) return null;
+  return parts;
+}
 function pageStops(pg) {
   const text = docText();
   const st = srcSt(pg);
   if (pg.stops && pg.stops.text === text && (st === undefined || sameSt(pg.stops.st, st))) return pg.stops.list;
   const ws = pageWords(pg), al = alignPage(pg), toks = srcTokens(), list = [], sp = srcPg(pg);
-  const ks = [];
-  for (let k = 0; k < ws.length; k++) if (al[k] >= 0 && !ws[k].cont) ks.push(k);
+  const ks = [], fragments=new Map();
+  for (let k = 0; k < ws.length; k++) {
+    const w=ws[k];
+    if (al[k]>=0 && !w.cont) ks.push(k);
+    if (!sp || al[k]>=0 || al[k]===GEN || !w.ops?.length) continue;
+    const parts=wordFragments(w,sp,toks,text);
+    if (!parts) continue;
+    fragments.set(k,parts);
+    for (let i=0;i<parts.length;i++) {
+      const [a,b]=parts[i], s={k,v:w.v,y0:w.y0,y1:w.y1,gap:true};
+      if (!i || a!==parts[i-1][1]) list.push({...s,o:a,x:w.nx[i]});
+      list.push({...s,o:b,x:w.nx[i+1]});
+    }
+    for (const marks of [w.lead,w.after]) {
+      if (!marks?.length) continue;
+      const ink=marks.map(g=>({...g,k,so:srcOff(sp,g.op)})).filter(g=>g.so>=0);
+      if (!ink.length) continue;
+      const a=marks===w.lead ? ink[0].so : parts.at(-1)[1];
+      const b=marks===w.lead ? parts[0][0] : ink.at(-1).so+Math.max(1,ink.at(-1).t.length);
+      if (b>a && b-a<=300) gapStops(text.slice(a,b),a,ink,list);
+    }
+  }
   const nextTok = (ti, d) => { while (ti >= 0 && ti < toks.length && toks[ti].hid) ti += d; return ti >= 0 && ti < toks.length ? ti : -1; };
   if (ks.length && ws[ks[0]].lead) {
     // before the page's first word: a "(" or a quote that starts it (the source since the word before)
@@ -1619,7 +1676,7 @@ function pageStops(pg) {
     addSourceObjects(pg,text,ws,null,[],list,elements,generated,currentRoot);
   }
   list.sort((a, b) => a.o - b.o);
-  pg.stops = {text, list, st, elements, formulas, generated};
+  pg.stops = {text, list, st, elements, formulas, generated, fragments};
   return list;
 }
 // A class can print several words from the same command or repeat a heading in
@@ -1924,7 +1981,8 @@ function blockStops(pg, text, ws, al, sp, list, elements, formulas, generated) {
           if (close < 0) break;
           end = close + 1;
         }
-        range = {a: g.so, b: end, rows: new Map()};
+        const letter=encodedLetter(text,g.so,1);
+        range = {a: g.so, b: letter?.b ?? end, rows: new Map()};
       }
       ranges.set(g.so, range);
     }
@@ -2924,9 +2982,16 @@ async function offsetAt(e, allowRemote) {
     const w = ws[k];
     let c = charAt(w, h.x);
     if (w.cont && k > 0) c += ws[k - 1].n1 || 0;
-    const loc = wordSource(h.pg, k);
+    const parts=h.pg.stops?.fragments.get(k);
+    const loc = parts ? {start:parts[0][0],end:parts.at(-1)[1],k,i:-1} : wordSource(h.pg,k);
     if (!loc) return {c};
-    let offset = loc.i >= 0 ? tokAt(srcTokens()[loc.i], c) : loc.start + Math.min(c, loc.end - loc.start);
+    let offset;
+    if (parts) {
+      // Two source spans can meet at the same printed boundary. Mouse events
+      // truncate clientX; compare the pixel center to the next glyph's advance.
+      const pixelCenter=h.x+.5/pageScale(h.p);
+      offset=c===parts.length || (c>0 && pixelCenter<w.ops[c].X) ? parts[c-1][1] : parts[c][0];
+    } else offset=loc.i>=0 ? tokAt(srcTokens()[loc.i],c) : loc.start+Math.min(c,loc.end-loc.start);
     let x = h.x;
     if (h.x > w.x1) {
       // The word map omits trailing punctuation. Both near and far clicks
@@ -2944,7 +3009,7 @@ async function offsetAt(e, allowRemote) {
   // (else: the nearest word of the open file's source, in the click's column and line)
   const nearest = () => {
     const al = alignPage(h.pg);
-    const k = wordNearest(h.pg, h.x, h.y, (j) => al[j] >= 0);
+    const k = wordNearest(h.pg, h.x, h.y, (j) => al[j] >= 0 || h.pg.stops?.fragments.has(j));
     if (k < 0) return null;
     const r = at(k);
     return r.loc ? r : null;
@@ -4172,7 +4237,67 @@ const SECT_CMD = /^(?:part|chapter|(?:sub)*section|(?:sub)?paragraph)$/;
 const BLOCK_CMD = /^(?:part|chapter|(?:sub)*section|(?:sub)?paragraph|title|author|date|caption|thanks|footnote|footnotetext|address|affil|affiliation|email|institute|keywords)$/;
 const WRAP_ENV = /^(?:itemize|enumerate|description|equation|align|alignat|flalign|gather|multline|eqnarray|math|displaymath|quote|quotation|center|flushleft|flushright|verse)\*?$/;
 const LIST_ENV = /^(?:itemize|enumerate|description)$/;
+// Adjacent printed letters in a discretionary word can be separated in
+// source by a brace, an unused alternative, or the command itself.
+function discretionaryWords(text) {
+  const pg=PV.cd && pageNow(PV.hashes[PV.cd.p]);
+  if (!pg || pg.stops?.text!==text || !pg.stops.fragments.size) return [];
+  const stops=pg.stops;
+  if (stops.discretionaries) return stops.discretionaries;
+  const groups=[];
+  const branchBetween=(lo,hi)=>{
+    if (hi<=lo || !/[{}\\]/.test(text.slice(lo,hi))) return null;
+    const a=text.lastIndexOf('\\discretionary',lo);
+    if (a<0 || escaped(text,a)) return null;
+    const b=quantityEnd(text,a+'\\discretionary'.length,3);
+    return b>=hi ? {a,b} : null;
+  };
+  let previous;
+  for (const [k,parts] of stops.fragments) {
+    const join=previous && previous.k+1===k && branchBetween(previous.letters.at(-1)[1],parts[0][0]);
+    const g=join ? previous : {letters:[],commands:[]};
+    if (!join) groups.push(g);
+    if (join) g.commands.push(join);
+    for (let i=1;i<parts.length;i++) {
+      const cmd=branchBetween(parts[i-1][1],parts[i][0]);
+      if (cmd) g.commands.push(cmd);
+    }
+    g.letters.push(...parts); g.k=k;
+    previous=g;
+  }
+  return stops.discretionaries=groups.filter(g=>g.commands.length);
+}
+function adjacentDiscretionaryLetter(text,o,dir) {
+  for (const {letters} of discretionaryWords(text)) {
+    for (let i=0;i<letters.length;i++) {
+      const [a,b]=letters[i];
+      if (o!==a && o!==b) continue;
+      const j=i+(o===b?1:0)+(dir<0?-1:0), pair=letters[j];
+      if (pair) return {a:pair[0],b:pair[1]};
+    }
+  }
+  return null;
+}
+function discretionarySelection(text,from,to) {
+  for (const {letters,commands} of discretionaryWords(text)) {
+    if (from<letters[0][0] || to>letters.at(-1)[1] ||
+        !commands.some(c=>from<c.b && to>c.a)) continue;
+    const selected=letters.filter(([a,b])=>a>=from && b<=to);
+    if (!selected.length) continue;
+    const a=selected[0][0],b=selected.at(-1)[1], keep=[];
+    let copied='';
+    for (let i=0;i<selected.length;i++) {
+      const [s,e]=selected[i];
+      if (i && selected[i-1][1]<s) keep.push([selected[i-1][1],s]);
+      copied+=text.slice(s,e);
+    }
+    return {text:copied,a,b,keep,whole:!keep.length,discretionary:true};
+  }
+  return null;
+}
 function latexCopy(text, a, b) {
+  const fragment=discretionarySelection(text,a,b);
+  if (fragment) return fragment;
   const ENV = /\\(begin|end)\{([^}]*)\}/g;
   // (after a command's argument at i: its further arguments, \frac{1}{2}'s {2} -- a cut takes only
   // what was selected then: args)
@@ -5007,6 +5132,7 @@ function replaceSel(text) {
 function cutCopied(lc) {
   if (!PV.caret) return;
   // (the copy's part of a command, a list, a formula: their braces, \begin, \end, delimiters stay)
+  if (lc.discretionary) { deleteSel(); return; }
   const r = selRange(), gc = r && groupCut(docText(), r[0], r[1]);
   if (gc) { PV.anchor = null; edit(gc.a, gc.b, gc.ins); setCaret(gc.a, PV.caret.p, true); tidyAt(gc.a); drawSelection(); return; }   // (\frac{1[}{2]}: \frac{1}{})
   if (lc.args) { if (r) edit(r[0], r[1], ''); return; }   // (a \frac's numerator cut: the denominator stays)
@@ -5386,6 +5512,14 @@ async function moveToDocumentEdge(dir, extend = false) {
   }
 }
 
+async function moveLine(key, extend) {
+  const current=currentNavigation(), dir=key==='ArrowUp' ? -1 : key==='ArrowDown' ? 1 : 0;
+  const target=await lineTarget(dir,key==='Home' ? -1 : key==='End' ? 1 : 0);
+  if (!current()) return;
+  if (typeof target==='number') moveTo(target,extend);
+  else if (target) landOnFormula(target,dir,extend);
+  else if (dir) await moveToDocumentEdge(dir,extend);
+}
 function generatedMove(e) {
   const keys = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Escape'];
   if (!keys.includes(e.key) || !PV.cd || e.altKey || e.ctrlKey || e.metaKey) return false;
@@ -5433,7 +5567,9 @@ function generatedMove(e) {
         if (!current()) return;
         const stops=next && visualStops(next);
         if (stops?.length) {
-          landOnStop(dir<0 ? stops[stops.length-1] : stops[0],q);
+          const edge=dir<0 ? stops[stops.length-1] : stops[0];
+          if (!old && !edge.generated && (e.key==='ArrowUp' || e.key==='ArrowDown')) return moveLine(e.key,false);
+          landOnStop(edge,q);
           return;
         }
       }
@@ -5488,6 +5624,32 @@ function moveTo(offset, shift) {
 }
 
 // the line above/below (dir), or the start/end (edge) of the caret's line
+const COLUMN_MARGINS=new WeakMap();
+function columnMargins(pg) {
+  const words=pageWords(pg);
+  if (COLUMN_MARGINS.has(words)) return COLUMN_MARGINS.get(words);
+  const rows=[];
+  for (const w of words) {
+    const row=rows.at(-1);
+    if (!row || row.line!==w.line) rows.push({line:w.line,x0:w.x0,x1:w.x1,v:w.lv});
+    else { row.x0=Math.min(row.x0,w.x0); row.x1=Math.max(row.x1,w.x1); }
+  }
+  let gutter=pageGutter(pg);
+  // A sparse page may have too few occupied baselines to measure a gutter.
+  // TeX ships the next column after the preceding one, returning to its top.
+  if (gutter===null) for (let i=1;i<rows.length;i++) {
+    const a=rows[i-1], b=rows[i];
+    if (b.v<=a.v && b.x0-a.x0>pg.w*.2 && b.x0>a.x1+4*SP_PER_BP) { gutter=(a.x1+b.x0)/2; break; }
+  }
+  let left=Infinity, right=Infinity;
+  for (const row of rows) {
+    if (gutter===null || row.x1<=gutter) left=Math.min(left,row.x0);
+    else if (row.x0>=gutter) right=Math.min(right,row.x0);
+  }
+  const margins={gutter,left:Number.isFinite(left)?left:0,right:Number.isFinite(right)?right:0};
+  COLUMN_MARGINS.set(words,margins);
+  return margins;
+}
 async function lineTarget(dir, edge) {
   // (a caret on a line of its own the page does not have yet -- virtualAt --: up to what is before
   // it, down to what is after it)
@@ -5537,24 +5699,29 @@ async function lineTarget(dir, edge) {
   const text = docText(), w0 = pageWords(at.pg)[at.k], line0 = w0 ? w0.line : -1;
   const currentFormula = selectedFormula(text,selRange()) || mathSpan(text,PV.caret.offset);
   const gx = PV.vgoal && PV.vgoal.o === PV.caret.offset && PV.vgoal.text === text ? PV.vgoal.x : (PV.cd ? PV.cd.x : at.x);
+  const sourceMargins=columnMargins(at.pg);
+  const margin=(m,w)=>m.gutter!==null && w.x0>=m.gutter ? m.right : m.left;
+  const columnX=gx-margin(sourceMargins,w0);
   const best = (pg2, ok) => {
-    const ws2 = pageWords(pg2), byLine = new Map();
+    const ws2 = pageWords(pg2), byLine = new Map(), destMargins=columnMargins(pg2);
     for (const st of pageStops(pg2)) {
       const u = ws2[st.k]; if (!u || !ok(u.line)) continue;
       if (currentFormula && st.o>=currentFormula.a && st.o<=currentFormula.b) continue;
-      const d = Math.abs(st.x - gx) + (u.v !== u.lv ? 3 * SP_PER_BP : 0);
-      const c = byLine.get(u.line); if (!c || d < c.d) byLine.set(u.line, {st, d});
+      const goalX=sourceMargins.gutter===null && destMargins.gutter===null ? gx : columnX+margin(destMargins,u);
+      const d = Math.abs(st.x - goalX) + (u.v !== u.lv ? 3 * SP_PER_BP : 0);
+      const c = byLine.get(u.line); if (!c || d < c.d) byLine.set(u.line, {st, d, goalX});
     }
     if (!byLine.size) return null;
     const lns = [...byLine.keys()].sort((x, y) => dir > 0 ? x - y : y - x);
-    return byLine.get(lns[0]).st;
+    return byLine.get(lns[0]);
   };
-  let p2 = at.p, r = best(at.pg, ln => dir > 0 ? ln > line0 : ln < line0);
-  while (!r) {   // Skip all intervening pages without a navigable source row.
+  let p2 = at.p, match = best(at.pg, ln => dir > 0 ? ln > line0 : ln < line0);
+  while (!match) {   // Skip all intervening pages without a navigable source row.
     p2 += dir; if (p2 < 1 || p2 > PV.pages) break;
-    const pg2 = await getPage(PV.hashes[p2]); if (pg2) r = best(pg2, () => true);
+    const pg2 = await getPage(PV.hashes[p2]); if (pg2) match = best(pg2, () => true);
   }
-  if (!current() || !r) return null;
+  if (!current() || !match) return null;
+  const r=match.st;
   // (an empty paragraph between here and there -- Enter's, not typed in yet --: to it first)
   const lo = Math.min(PV.caret.offset, r.o), hi = Math.max(PV.caret.offset, r.o);
   const ep = emptyPara(text, lo, hi, dir);
@@ -5565,7 +5732,7 @@ async function lineTarget(dir, edge) {
   const formula = r.formula || mathSpan(text,r.o);
   PV.caret.p = p2;
   PV.nearHint = {p:p2,x:r.x,v:r.v};
-  PV.vgoal = {o: formula ? (dir>0 ? formula.b : formula.a) : r.o, x:gx, text};
+  PV.vgoal = {o: formula ? (dir>0 ? formula.b : formula.a) : r.o, x:match.goalX, text};
   return formula || r.o;
 }
 // o, a word's end on the page's line `line`: on past the punctuation after it there ("power|." -> "power.|")
@@ -5766,6 +5933,7 @@ function pageWordEdges(pg) {
   for (const atom of atoms) if (!outer.length || atom.a>=outer[outer.length-1].b) outer.push(atom);
   const words=new Set(), toks=srcTokens(), al=alignPage(pg), generated=new Set(st.generated.filter(r=>!r.image).map(r=>r.k));
   let end=-1;
+  for (const parts of st.fragments.values()) { words.add(parts[0][0]); end=Math.max(end,parts.at(-1)[1]); }
   for (const atom of outer) { words.add(atom.a); words.add(atom.b); end=Math.max(end,atom.b); }
   for (let k=0;k<al.length;k++) {
     if (al[k]<0 || generated.has(k)) continue;
@@ -6161,7 +6329,8 @@ function pageDelete(text, o, dir) {
 function pageDeleteKey(dir) {
   const text = docText();
   const atom=edgeAtom(PV.caret.offset,dir);
-  let r = atom ? {a:atom.a,b:atom.b,ins:'',caret:atom.a} : pageDelete(text, PV.caret.offset, dir);
+  const whole=encodedLetter(text,PV.caret.offset,dir) || atom || adjacentDiscretionaryLetter(text,PV.caret.offset,dir);
+  let r = whole ? {a:whole.a,b:whole.b,ins:'',caret:whole.a} : pageDelete(text, PV.caret.offset, dir);
   if (!r) return;
   if (r.move !== undefined) { moveTo(r.move, false); return; }
   r = sepName(text, r);
@@ -6182,6 +6351,11 @@ function deleteSel(ins = '') {
     edit(d.a, d.b, d.ins);
     if (d.caret !== d.a + d.ins.length) { PV.anchor = null; setCaret(d.caret, PV.caret.p, true); }
   };
+  const fragment=discretionarySelection(text,r[0],r[1]);
+  if (fragment) {
+    const kept=fragment.keep.map(([a,b])=>text.slice(a,b)).join('');
+    put({a:fragment.a,b:fragment.b,ins:ins+kept,caret:fragment.a+ins.length}); return;
+  }
   if (exactAtom(r)) { put({a:r[0], b:r[1], ins, caret:r[0]+ins.length}); return; }
   // (an optional argument's [ or ] in it, the other one not: that one stays -- \item[La[bel te]xt -> \item[La]xt)
   const z0 = text.indexOf(']', r[0]);
@@ -6568,14 +6742,7 @@ async function keyDown(e) {
     case 'ArrowRight': e.preventDefault(); return moveHorizontal(1,e.shiftKey);
     case 'ArrowUp': case 'ArrowDown': case 'Home': case 'End': {
       e.preventDefault();
-      const current=currentNavigation();
-      const t = await lineTarget(e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0,
-                                 e.key === 'Home' ? -1 : e.key === 'End' ? 1 : 0);
-      if (!current()) return;
-      if (typeof t === 'number') moveTo(t,e.shiftKey);
-      else if (t) landOnFormula(t,e.key==='ArrowDown' ? 1 : -1,e.shiftKey);
-      else if (e.key.startsWith('Arrow')) await moveToDocumentEdge(e.key==='ArrowUp' ? -1 : 1,e.shiftKey);
-      return;
+      return moveLine(e.key,e.shiftKey);
     }
     // (what the page shows, never half of a command: pageDelete)
     case 'Backspace': e.preventDefault(); if (selRange()) deleteSel(); else if (!autoUndo()) pageDeleteKey(-1); return;
