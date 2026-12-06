@@ -22,13 +22,13 @@ Both commands write a binary hash and suite results to `summary.json` alongside 
 
 Use `--suite starters` to open each catalog entry in the native UI and check every displayed page. Use `--suite templates` to verify the underlying display lists, font files, bibliography and PDF export. Refresh the catalog from the web source with `node tools/review/sync-templates.cjs C:/dev/goatex/app/templates.js assets/templates` and copy the updated templates into both app directories.
 
-For a real paper, run `python tools/review/windows-project.py dist/windows-x64 C:/dev/simcode-overleaf --pages 13 --out build/review/simcode`. The runner uses a disposable copy and starts GOATeX with only its working directory set. For other entry points, run `python tools/review/templates.py dist/windows-x64 --project C:/dev/simcode-overleaf --entry main.tex --entry SI.tex`.
+For a real paper, run `python tools/review/windows-project.py dist/windows-x64 /path/to/paper --pages 13 --out build/review/paper`. The runner uses a disposable copy and starts GOATeX with only its working directory set. For other entry points, run `python tools/review/templates.py dist/windows-x64 --project /path/to/paper --entry main.tex --entry SI.tex`.
 
 On Windows, `--suite remote` tests clone, commit, push, pull and error handling using an isolated local Git remote. Hosted credentials and network access are outside this suite.
 
 ### Measure Windows preview latency
 
-Run `python tools/review/windows-latency.py dist/windows-x64 --project C:/dev/simcode-overleaf --out build/review/latency --frames 30 --keys 10` on an otherwise idle machine. This test is specific to the Simcode paper and uses a disposable copy. It measures synchronous repaints, Page Down and Page Up with a forced repaint, and typing an X and deleting it in the title. The title check samples a region beyond the caret to confirm reflow and exact restoration. The capture itself costs time, reported separately. Compare the same viewport, OS and project, and retain each build's timings.json.
+Run `python tools/review/windows-latency.py dist/windows-x64 --project /path/to/paper --out build/review/latency --frames 30 --keys 10` on an otherwise idle machine. This test uses a disposable copy of a manuscript project. It measures synchronous repaints, Page Down and Page Up with a forced repaint, and typing an X and deleting it in the title. The title check samples a region beyond the caret to confirm reflow and exact restoration. The capture itself costs time, reported separately. Compare the same viewport, OS and project, and retain each build's timings.json.
 
 ## Compare the web workspace
 

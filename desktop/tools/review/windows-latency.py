@@ -201,7 +201,7 @@ def edit_samples(ed, sample, n):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin", type=Path)
-    parser.add_argument("--project", type=Path, default=Path("C:/dev/simcode-overleaf"))
+    parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--frames", type=int, default=30)
     parser.add_argument("--keys", type=int, default=10)

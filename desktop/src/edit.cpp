@@ -1,5 +1,5 @@
 // Native counterparts of GOATeX app/preview.js pageEnter, pageDelete and replaceSel.
-// Copyright (c) 2026 Jelmer Cnossen. See vendor/goatex/LICENSE.
+// See LICENSE for copyright and license terms.
 #include "edit.h"
 #include "elements.h"
 #include <algorithm>

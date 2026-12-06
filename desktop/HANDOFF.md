@@ -4,10 +4,10 @@
 
 ## Run the editor
 
-The wxWidgets app lives in `desktop/` alongside the web editor in `app/`. Extract the Windows x64 ZIP or Linux x86-64 tarball and launch the executable with a project directory. On this machine the manuscript is `C:\dev\simcode-overleaf`. The app also opens the working directory when it contains a top-level TeX file.
+The wxWidgets app lives in `desktop/` alongside the web editor in `app/`. Extract the Windows x64 ZIP or Linux x86-64 tarball and launch the executable with a project directory. The app also opens the working directory when it contains a top-level TeX file.
 
 ```powershell
-.\goatex-desktop.exe C:\dev\simcode-overleaf
+.\goatex-desktop.exe path\to\paper
 ```
 
 Document view is the startup default. The page area shows “Loading...” until TeX publishes the first sheet. Split is available on the ribbon and through `--split`. Both views have a vertical scrollbar. Theme offers System, Light and Dark. The Windows System setting follows the user’s app color preference. The typeset paper keeps its print colors.
@@ -38,7 +38,7 @@ Run checks from `desktop/` against an unpacked distribution for the current OS. 
 ```powershell
 python tools/review/headless.py dist/windows-x64 --out build/review/windows
 python tools/review/windows-comments.py dist/windows-x64 --web .. --out build/review/comments
-python tools/review/windows-project.py dist/windows-x64 C:/dev/simcode-overleaf --pages 13 --out build/review/simcode
+python tools/review/windows-project.py dist/windows-x64 /path/to/paper --pages 13 --out build/review/paper
 ```
 
 ## Rendering performance
@@ -49,7 +49,7 @@ A back-to-back Windows benchmark used a disposable 13-page Simcode project in Sp
 
 ## Packaged builds
 
-The prototype workspace holds the archives under `C:\Users\Jelmer\Documents\ChatGPT\goatex\dist`. Local test evidence is under `build/review` and `build/critic-dec6` in that workspace. Both archives were checked against the tested executables and bundled assets.
+Built archives are placed under `dist/`, and local test evidence is stored under `build/review`. Both archives were checked against the tested executables and bundled assets.
 
 | Platform | Executable SHA-256 | Archive SHA-256 |
 | --- | --- | --- |
