@@ -4338,16 +4338,17 @@ function revealInEditor() {
 }
 
 // double-clicking on the LaTeX side: in Split view the Document view beside it scrolls to the matching
-// position or figure; in LaTeX view it switches to the Document view there, the word selected
+// position or figure and flashes it (the focus stays in the source); in LaTeX view it switches to the
+// Document view there, the word selected. The place is found before the view switches (a page not
+// loaded yet is fetched first), so the switch lands on the page drawn, not on a blank one.
 async function revealFromEditor(e, view) {
   const m = mode();
   if (m === 'doc' || !PV.pages || !$('#pages') || !view || view !== S.view) return;
   const pos = view.posAtCoords({x: e.clientX, y: e.clientY});
   if (pos == null) return;
   const sel = view.state.selection.main;   // (the word CodeMirror selected)
-  const toDoc = m === 'latex';
-  if (toDoc) { setMode('doc'); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); }
   const text = view.state.doc.toString();
+  let target = null;   // {p, b: the box to show (page units), at: a place in the text (placeOf)}
   // Check if double-click landed inside a figure environment or \includegraphics command
   const figs = typeof figureFields === 'function' ? figureFields(text) : [];
   const fig = figs.find(f => pos >= f.start && pos <= f.end + 16);
@@ -4355,33 +4356,50 @@ async function revealFromEditor(e, view) {
   const incM = /\\includegraphics\s*(?:\[[^\]]*\]\s*)?\{([^}\n]+)\}/.exec(scanText);
   if (incM && (fig || (pos >= Math.max(0, pos - 120) + incM.index && pos <= Math.max(0, pos - 120) + incM.index + incM[0].length))) {
     const want = normFigPath(incM[1]);
-    for (let p = 1; p <= PV.pages; p++) {
+    for (let p = 1; p <= PV.pages && !target; p++) {
       const pg = pageNow(PV.hashes[p]) || await getPage(PV.hashes[p]);
       if (!pg || !pg.imgs) continue;
       const im = pg.imgs.find(o => {
         const np = normFigPath(o.path);
         return np === want || np.endsWith('/' + want) || want.endsWith('/' + np);
       });
-      if (im) {
-        const b = imgOpBox(im), el = pgEl(p), box = $('#pages');
-        if (el && box) {
-          const y = el.getBoundingClientRect().top + b.y0 * pageScale(p);
-          const br = box.getBoundingClientRect();
-          glideTo(box, box.scrollTop + y - br.top - br.height / 3);
-        }
-        return;
-      }
+      if (im) target = {p, b: imgOpBox(im)};
     }
   }
-  const at = await placeOf(pos);
-  if (!at) return;
-  if (toDoc) {   // (the word selected on the page, as it was in the source)
-    const word = sel.from <= pos && pos <= sel.to;
-    PV.anchor = word ? sel.from : null;
-    setCaret(word ? sel.to : pos, at.p, word);
+  if (!target) {
+    const at = await placeOf(pos);
+    if (!at) return;
+    const w = (pageWords(at.pg) || [])[at.k];
+    target = {p: at.p, at, b: w ? {x0: w.x0, y0: w.y0, x1: w.x1, y1: w.y1} : {x0: at.x - 1, y0: at.y0, x1: at.x + 1, y1: at.y1}};
   }
-  const ws = pageWords(at.pg), w = ws && ws[at.k];
-  if (w) scrollToPage(at.p, w.y0 * pageScale(at.p));
+  if (mode() !== m || S.view !== view) return;   // (the view or the document changed meanwhile)
+  const toDoc = m === 'latex';
+  if (toDoc) setMode('doc');
+  const box = $('#pages'), el = pgEl(target.p); if (!box || !el) return;
+  // (the place a third down the pages' box: at once after a switch -- the pages in between are not
+  // drawn on the way --, else gliding there)
+  const to = box.scrollTop + el.getBoundingClientRect().top - box.getBoundingClientRect().top + target.b.y0 * pageScale(target.p) - box.clientHeight / 3;
+  if (toDoc) { PV.glide = null; box.scrollTop = Math.max(0, Math.min(box.scrollHeight - box.clientHeight, Math.round(to))); drawPage(target.p); }
+  else glideTo(box, to);
+  if (toDoc && target.at) {   // (the word selected on the page, as it was in the source)
+    const word = sel.from <= pos && pos <= sel.to && sel.from < sel.to;
+    PV.anchor = word ? sel.from : null;
+    setCaret(word ? sel.to : pos, target.p, word);
+  } else flashOnPage(target.p, target.b);
+}
+
+// a box on page p (page units) highlighted a moment: where a double-click in the source is on the page
+function flashOnPage(p, b) {
+  const el = pgEl(p); if (!el) return;
+  const k = pageScale(p), pad = 2;
+  const d = document.createElement('div');
+  d.className = 'pvflash';
+  d.style.cssText = `position:absolute;z-index:4;pointer-events:none;border-radius:3px;background:rgba(255,190,0,.45);` +
+    `box-shadow:0 0 0 2px rgba(255,170,0,.8);transition:opacity .5s ease-out;` +
+    `left:${b.x0 * k - pad}px;top:${b.y0 * k - pad}px;width:${(b.x1 - b.x0) * k + 2 * pad}px;height:${(b.y1 - b.y0) * k + 2 * pad}px`;
+  for (const o of el.querySelectorAll('.pvflash')) o.remove();
+  el.appendChild(d);
+  setTimeout(() => { d.style.opacity = '0'; setTimeout(() => d.remove(), 600); }, 1100);
 }
 
 // ---------- the LaTeX around a place: commands' groups, environments ----------

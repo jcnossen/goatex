@@ -86,6 +86,9 @@
   #cm { flex:1; min-height:0; }
   #cm .cm-editor { height:100%; }
   #cm .cm-scroller { font: 13.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  /* (the caret's line: a faint shade -- a paragraph is one wrapped line, and CodeMirror's own pale
+     blue, on the dark theme, looked like the whole paragraph selected) */
+  #cm .cm-activeLine { background: rgba(127,127,127,.07); }
   #cm .cm-tooltip-autocomplete { color:#000; background:#fff; }
   #cm .cm-tooltip-autocomplete ul li[aria-selected="true"] { color:#000; background:#e3edfc; }
   .pv { display:flex; flex-direction:column; min-width:0; background:var(--desk); position:relative; }
