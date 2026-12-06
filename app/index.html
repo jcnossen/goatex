@@ -752,7 +752,7 @@ async function loadFile(file, mainDoc) {
   // (an older cm.js -- a cached one -- has basicSetup only)
   S.viewExt = CM.coreSetup ? new CM.Compartment() : null;
   const exts = [...(S.viewExt ? [CM.coreSetup(), S.viewExt.of(mode() === 'split' ? CM.viewSetup() : [])] : [CM.basicSetup]),
-                CM.keymap.of([CM.indentWithTab]), CM.EditorView.lineWrapping,
+                CM.keymap.of([CM.indentWithTab, {key: 'Mod-Shift-z', run: CM.redo, preventDefault: true}]), CM.EditorView.lineWrapping,
                 CM.EditorView.domEventHandlers({paste: e => FigurePaste.handle(e, false)}),
                 CM.EditorView.updateListener.of(u => {
                   if (u.docChanged) { FigurePaste.mapped(u); changed(u); }

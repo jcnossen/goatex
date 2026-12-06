@@ -187,8 +187,122 @@ async function scenario(browser,mode) {
     assert.deepEqual(errors,[]);
   } finally { await page.close(); }
 }
+async function lineEdgesAndBodyGuards(browser,mode) {
+  const src=[
+    '\\documentclass{article}',
+    '\\usepackage{amsmath}',
+    '\\begin{document}',
+    '\\section{Edge}\\label{sec:e}',
+    'Tight($x+1$)after.',
+    '',
+    'Period $x+1$. Nextword.',
+    '',
+    '$m+n$ trailing text here.',
+    '',
+    'Leading text here $p+q$',
+    '',
+    '\\(a+b\\) trailing paren math.',
+    '',
+    'Leading paren math \\(c+d\\)',
+    '',
+    '\\ref{sec:e} trailing ref.',
+    '',
+    'Leading ref \\ref{sec:e}',
+    '',
+    "Accent Caf\\'{e} end.",
+    '\\end{document}',
+  ].join('\n');
+  const page=await browser.newPage({viewport:{width:1280,height:900}}), errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  try {
+    await page.goto(process.env.GOATEX_URL||'http://localhost:8000');
+    await page.evaluate(async({src,mode})=>{
+      localStorage.setItem('gtxMode',mode==='Split'?'split':'doc');
+      const id=await LP.create('Line edge boundaries',[{path:'main.tex',data:new TextEncoder().encode(src)}]);
+      go('local:'+id,'main.tex');
+    },{src,mode});
+    await page.waitForFunction(s=>LT.ready && LT.coldDone && docText()===s && PV.srct[1]?.text===s && pageNow(PV.hashes[1]),src,{timeout:120000});
+    if(mode==='Split' && await page.evaluate(()=>mode()!=='split')) await page.locator('#vsplit').click();
+    const clickW=async(word,copy=0,edge='middle')=>{
+      const pt=await page.evaluate(([word,copy,edge])=>{
+        const pg=pageNow(PV.hashes[1]), w=pageWords(pg).filter(u=>u.t===word)[copy];
+        if(!w) throw Error('Missing '+word+' #'+copy);
+        const k=pageScale(1), el=pgEl(1), sc=document.querySelector('#pages');
+        sc.scrollTop+=el.getBoundingClientRect().top+(w.y0+w.y1)*k/2-sc.getBoundingClientRect().top-sc.clientHeight/2;
+        const r=el.getBoundingClientRect(), nx=w.nx, n=nx.length-1;
+        const x=edge==='left'?nx[0]+.1*(nx[1]-nx[0]):edge==='right'?nx[n]-.1*(nx[n]-nx[n-1]):(w.x0+w.x1)/2;
+        return [r.left+x*k,r.top+(w.y0+w.y1)*k/2];
+      },[word,copy,edge]);
+      await page.mouse.click(...pt);
+      await page.waitForFunction(()=>PV.caret && PV.cd && document.activeElement?.id==='pkb');
+    };
+    const settle=()=>page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+
+    // Tight($x+1$)after. Right steps across "(" to exterior before focusing $x+1$.
+    const tOpen=src.indexOf('('), ta=tOpen+1, tb=ta+5;
+    await page.evaluate(o=>setCaret(o,1),tOpen); await settle();
+    await press(page,right,ta);
+    await press(page,right,tb,[ta,tb]);
+    await press(page,right,tb);
+    await press(page,right,tb+1);
+    // Period $x+1$. Left steps across "." to exterior before focusing $x+1$.
+    const pIdx=src.indexOf('Period $x+1$.'), pa=pIdx+7, pb=pa+5;
+    await page.evaluate(o=>setCaret(o,1),pb+1); await settle();
+    await press(page,left,pb);
+    await press(page,left,pa,[pa,pb]);
+    await press(page,left,pa);
+    console.log('PASS',mode,'arrows stop at exterior before focusing math across tight punctuation');
+
+    // Home/End and Shift+Home/Shift+End land outside leading/trailing math and references.
+    const edgeCases=[
+      ['trailing',0,'Home',src.indexOf('$m+n$')],
+      ['Leading',0,'End',src.indexOf('$p+q$')+5],
+      ['paren',0,'Home',src.indexOf('\\(a+b\\)')],
+      ['paren',1,'End',src.indexOf('\\(c+d\\)')+7],
+      ['trailing',2,'Home',src.indexOf('\\ref{sec:e} trailing')],
+      ['Leading',2,'End',src.indexOf('Leading ref \\ref{sec:e}')+'Leading ref \\ref{sec:e}'.length],
+    ];
+    for(const [word,copy,key,expected] of edgeCases) {
+      await clickW(word,copy);
+      await press(page,key,expected);
+      await clickW(word,copy);
+      const start=(await cursor(page)).offset;
+      await press(page,'Shift+'+key,expected,start<expected?[start,expected]:[expected,start]);
+    }
+    console.log('PASS',mode,'Home/End and Shift+Home/End land outside leading/trailing math and refs');
+
+    // Ctrl+A selects body only (never preamble/\begin/\end{document}); Backspace preserves wrapper.
+    const bodyStart=src.indexOf('\\begin{document}')+'\\begin{document}'.length;
+    await clickW('Tight',0);
+    await page.keyboard.press('Control+a'); await settle();
+    await page.keyboard.press('ArrowLeft'); await settle();
+    assert((await cursor(page)).offset>=bodyStart,'Ctrl+A ArrowLeft stays out of preamble');
+    await page.keyboard.press('Control+a'); await settle();
+    await page.keyboard.press('Backspace'); await settle();
+    const wiped=await page.evaluate(()=>docText());
+    assert(wiped.includes('\\documentclass{article}')&&wiped.includes('\\begin{document}')&&wiped.includes('\\end{document}'),'Ctrl+A Backspace keeps document wrapper');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(s=>docText()===s && PV.srct[1]?.text===s,src,{timeout:15000});
+
+    // Backspace on Caf\'{e} removes the whole accented letter without leaving broken \'{}.
+    await clickW('Cafe',0,'right');
+    await page.keyboard.press('Backspace'); await settle();
+    const afterAcc=await page.evaluate(()=>docText());
+    assert(afterAcc.includes('Accent Caf end.')&&!afterAcc.includes("\\'{}"),'accent deletion leaves clean LaTeX');
+    await page.keyboard.press('Control+z');
+    await page.waitForFunction(s=>docText()===s,src,{timeout:10000});
+    assert.deepEqual(errors,[]);
+    console.log('PASS',mode,'Ctrl+A body bounds and TeX accent Backspace cleanup');
+  } finally { await page.close(); }
+}
+
 (async()=>{
   const browser=await chromium.launch();
-  try { for(const mode of ['Document','Split']) await scenario(browser,mode); }
+  try {
+    for(const mode of ['Document','Split']) {
+      await scenario(browser,mode);
+      await lineEdgesAndBodyGuards(browser,mode);
+    }
+  }
   finally { await browser.close(); }
 })().catch(err=>{console.error(err);process.exitCode=1;});

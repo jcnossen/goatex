@@ -93,7 +93,10 @@ async function audit(browser,mode,kind){
       const id=await LP.create('Exhaustive arrow audit',[{path:'main.tex',data:new TextEncoder().encode(src)}]);
       go('local:'+id,'main.tex');
     },source);
-    await page.waitForFunction(p=>LT.ready&&LT.coldDone&&(!LT.fetchedN||LT.restarts>=4)&&PV.srct[p]?.text===docText()&&(p===1||PV.srct[7]?.text===docText())&&/ready|complete/.test(document.querySelector('#pstat').textContent),kind==='mixed'?1:2,{timeout:120000});
+    await page.waitForFunction(p=>{
+      const pg=pageNow(PV.hashes[p]);
+      return LT.ready&&LT.coldDone&&(!LT.fetchedN||LT.restarts>=4)&&pg&&srcPg(pg)&&PV.srct[p]?.text===docText()&&(p===1||PV.srct[7]?.text===docText())&&(p!==1||pageWords(pg).some(w=>w.t==='WXYZ')&&!pageWords(pg).some(w=>w.t.includes('?')))&&/ready|complete/.test(document.querySelector('#pstat').textContent);
+    },kind==='mixed'?1:2,{timeout:120000});
     if(mode==='Split'){await page.locator('#vsplit').click();await settled(page);}
     const {anchors,blank,populated,edges}=await gather(page,source);
     assert.deepEqual(populated,kind==='mixed'?[1]:[2,7]);assert.deepEqual(blank,kind==='mixed'?[]:[1,3,4,5,6,8]);

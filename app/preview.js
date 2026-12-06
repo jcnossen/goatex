@@ -1748,8 +1748,11 @@ function generatedRegions(text, pg, ws, glyphs, stops, out) {
     if ((w.line !== 0 && !w.eol) || (w.v > pg.h * .15 && w.v < pg.h * .80) ||
         !/^(?:\d+|[ivxlcdm]+)$/i.test(w.t) || !w.ops.length || w.ops.some(op => op.fi != null)) return;
     if (ws[k-1]?.line === w.line || ws[k+1]?.line === w.line) return;
-    const offset = w.v < pg.h / 2 ? stops[0]?.o : stops[stops.length-1]?.o;
-    out.push({...w,k,o:offset ?? 0,label:'page number'});
+    let offset = 0;
+    if (stops.length) {
+      offset = w.v < pg.h / 2 ? stops.reduce((m, s) => Math.min(m, s.o), Infinity) : stops.reduce((m, s) => Math.max(m, s.o), 0);
+    }
+    out.push({...w,k,o:offset,label:'page number'});
   });
 }
 function generatedAt(h) {
@@ -2141,6 +2144,29 @@ function gapStops(G, base, A, list) {
       const so = A[ai] ? A[ai].so : -1;
       if (so === base + i) {   // (its glyphs: the ones TeX says it made)
         j = ai; while (j < A.length && A[j].so === so) j++;
+        // An atomic citation/reference command (e.g. \citep[see][p.~4]{k1,k2}) prints its
+        // optional notes and bibliography text as one field; consume all its glyphs so
+        // trailing punctuation after the command still gets its stop.
+        if (FIELD_CMD.test(name) && !/^(?:url|href|footnotemark)$/.test(name)) {
+          let d = open ? 0 : -1;
+          for (let q = ai; q < A.length; q++) {
+            const qso = A[q].so;
+            if (inG(qso) && qso >= base + e) break;
+            if (open) { if (A[q].t === A[ai].t) d++; else if (A[q].t === close && d > 0) d--; }
+            j = q + 1;
+            if (open && d === 0) {
+              let more = false;
+              for (let r = q + 1; r < A.length && r < q + 16; r++) {
+                if (A[r].so >= base + i && A[r].so < base + e) { more = true; break; }
+              }
+              if (!more) break;
+            }
+          }
+          before(i, ai);
+          list.push(stopAt(base + e, A[j - 1].x1, A[j - 1]));
+          from = -1; ai = j; si = e;
+          continue;
+        }
         // (its arguments show too -- "[" a "]" --: on into them, no stop between its name and them)
         let args = false;
         for (let q = j; q < A.length && q < j + 40 && !args; q++) args = A[q].so > so && A[q].so < base + e;
@@ -2320,7 +2346,12 @@ async function arrowTarget(dir) {
     if (!first || (dir > 0 ? target < first.a : target > first.b)) return target;
     let nearest;
     for (const {span} of pageNow(PV.hashes[p])?.stops?.formulas || []) {
-      const crosses = dir > 0 ? o < span.b && span.a <= target : o > span.a && span.b >= target;
+      // Stepping over visible punctuation/delimiters to reach a formula's exterior
+      // (e.g., Right across "(" in "($x$)" or Left across "." in "$x$.") stops at
+      // that boundary first; whitespace/ties/braces enter the formula in one step.
+      const crosses = dir > 0
+        ? o < span.b && (span.a < target || (span.a === target && (o === span.a || /[\s~{}]/.test(text[span.a - 1] || ''))))
+        : o > span.a && (span.b > target || (span.b === target && (o === span.b || /[\s~{}]/.test(text[span.b] || ''))));
       if (crosses && (!nearest || (dir > 0 ? span.a < nearest.a : span.b > nearest.b))) nearest = span;
     }
     return nearest ? {span: nearest, p} : target;
@@ -2996,12 +3027,14 @@ async function offsetAt(e, allowRemote) {
     if (h.x > w.x1) {
       // The word map omits trailing punctuation. Both near and far clicks
       // resolve to the closest following punctuation stop on this line.
-      const end = pastPunct(h.pg, offset, w.line);
+      const math = mathSpan(docText(), offset);
+      const base = math && offset >= math.e ? math.b : offset;
+      const end = pastPunct(h.pg, base, w.line);
       let distance = h.x - w.x1;
       for (const stop of pageStops(h.pg)) {
         if (stop.o <= offset || stop.o > end || ws[stop.k]?.line !== w.line) continue;
         const dx = Math.abs(stop.x - h.x);
-        if (dx < distance) { distance = dx; x = stop.x; offset = stop.o; }
+        if (dx < distance || (dx <= distance && stop.o > offset)) { distance = dx; x = stop.x; offset = stop.o; }
       }
     }
     return {offset, p: h.p, loc, near: {p: h.p, x, v: w.v}, c};
@@ -3010,9 +3043,41 @@ async function offsetAt(e, allowRemote) {
   const nearest = () => {
     const al = alignPage(h.pg);
     const k = wordNearest(h.pg, h.x, h.y, (j) => al[j] >= 0 || h.pg.stops?.fragments.has(j));
-    if (k < 0) return null;
-    const r = at(k);
-    return r.loc ? r : null;
+    const g = pageGutter(h.pg);
+    const sameCol = (s) => g === null || (h.x >= g ? s.x >= g : s.x <= g);
+    // A line may consist solely of atomic elements (e.g. a standalone reference or formula)
+    // with no aligned plain words. Prefer a source stop directly on the clicked line height.
+    const r = k >= 0 ? at(k) : null;
+    const onWordLine = r?.loc && h.y >= ws[k].y0 && h.y <= ws[k].y1;
+    if (!onWordLine) {
+      let best = null, bd = Infinity;
+      for (const s of pageStops(h.pg)) {
+        if (!sameCol(s) || h.y < s.y0 || h.y > s.y1) continue;
+        const dx = Math.abs(s.x - h.x);
+        const tie = best && Math.abs(dx - bd) < 0.3 * SP_PER_BP && (h.x >= s.x ? s.o > best.o : s.o < best.o);
+        if (dx < bd - 0.3 * SP_PER_BP || tie) { bd = dx; best = s; }
+      }
+      if (best) return {offset: best.o, p: h.p, near: {p: h.p, x: best.x, v: best.v}};
+    }
+    if (!r?.loc) return null;
+    // A click in the margin past a line ending with math, a reference, citation, or image
+    // must land on that line's outermost source stop (including trailing punctuation), not
+    // jump back to the last plain word before the atomic element.
+    const ln = ws[k].line;
+    if (h.x > ws[k].x1 || h.x < ws[k].x0) {
+      let best = null, bd = Math.abs((h.x > ws[k].x1 ? ws[k].x1 : ws[k].x0) - h.x);
+      for (const s of pageStops(h.pg)) {
+        if (ws[s.k]?.line !== ln || !sameCol(s)) continue;
+        if (h.x > ws[k].x1 ? s.x < ws[k].x1 - 0.3 * SP_PER_BP : s.x > ws[k].x0 + 0.3 * SP_PER_BP) continue;
+        const dx = Math.abs(s.x - h.x);
+        const tie = best && Math.abs(dx - bd) < 0.3 * SP_PER_BP && (h.x > ws[k].x1 ? s.o > best.o : s.o < best.o);
+        if (dx < bd - 0.3 * SP_PER_BP || tie || (!best && dx <= bd && (h.x > ws[k].x1 ? s.o > r.offset : s.o < r.offset))) {
+          bd = dx; best = s;
+        }
+      }
+      if (best) return {offset: best.o, p: h.p, near: {p: h.p, x: best.x, v: best.v}};
+    }
+    return r;
   };
   const protectedWord = generatedAt(h);
   if (protectedWord) return {offset:protectedWord.o, p:h.p, generated:protectedWord};
@@ -3041,11 +3106,25 @@ async function offsetAt(e, allowRemote) {
   const el = emptyLineAt(h);
   if (el) return el;
   const k = wordNear(h.pg, h.x, h.y);
-  if (k < 0) return nearest();
+  if (k < 0 || ((h.y < ws[k].y0 || h.y > ws[k].y1) && ws.some(w => h.y >= w.y0 && h.y <= w.y1))) return nearest();
   if (alignPage(h.pg)[k] === GEN) {   // (text a command made, a citation's: the caret before or after the command)
     // (a reference's, a citation's: the command selected, whole -- its box shows its LaTeX)
     const fa = citeStop(h.pg, ws[k], ws[k].x0, -1), fb = citeStop(h.pg, ws[k], ws[k].x1, 1), fs = fa && fb && fa.o < fb.o ? fieldSpan(docText(), fa.o, fb.o) : null;
-    if (fs) return {offset: fs.b, anchor: fs.a, p: h.p, near: {p: h.p, x: fb.x, v: fb.v}};
+    if (fs) {
+      // A click right of a reference or citation (on or past trailing punctuation)
+      // places the caret after that punctuation instead of selecting the command.
+      if (h.x > ws[k].x1) {
+        const end = pastPunct(h.pg, fs.b, ws[k].line);
+        let best = null, dist = h.x - ws[k].x1;
+        for (const s of pageStops(h.pg)) {
+          if (s.o <= fs.b || s.o > end || ws[s.k]?.line !== ws[k].line) continue;
+          const dx = Math.abs(s.x - h.x);
+          if (dx < dist || (best && Math.abs(dx - dist) < 0.3 * SP_PER_BP && s.o > best.o)) { dist = dx; best = s; }
+        }
+        if (best) return {offset: best.o, p: h.p, near: {p: h.p, x: best.x, v: best.v}};
+      }
+      return {offset: fs.b, anchor: fs.a, p: h.p, near: {p: h.p, x: fb.x, v: fb.v}};
+    }
     const s = citeStop(h.pg, ws[k], h.x);
     return s ? {offset: s.o, p: h.p, near: {p: h.p, x: s.x, v: s.v}} : nearest();
   }
@@ -5675,18 +5754,31 @@ async function lineTarget(dir, edge) {
       const stops = pageStops(place.pg).filter(s => s.k === place.k);
       if (stops.length) return (edge < 0 ? stops[0] : stops[stops.length - 1]).o;
     }
-    const pos = await posOf(PV.caret.offset, PV.cd && PV.cd.p); if (!pos) return null;
-    const pg = pos.pg, ws = pageWords(pg), g = xyOf(pg, pos.k, pos.c);
+    const pos = place || await posOf(PV.caret.offset, PV.cd && PV.cd.p); if (!pos) return null;
+    const pg = pos.pg, ws = pageWords(pg), line = ws[pos.k]?.line;
+    if (line === undefined) return null;
+    const stops = pageStops(pg);
     // (End on a displayed formula's line: after the display -- blockStops)
-    if (edge > 0) { const d = pageStops(pg).find((s) => s.disp && ws[s.k] && ws[s.k].line === g.line); if (d) return d.o; }
-    const ks = ws.map((u, k) => k).filter(k => ws[k].line === g.line);
+    if (edge > 0) { const d = stops.find((s) => s.disp && ws[s.k] && ws[s.k].line === line); if (d) return d.o; }
+    // Use the line's outermost source stops so Home/End land outside leading or
+    // trailing math delimiters, references, citations, images and punctuation.
+    let best = null;
+    for (const s of stops) {
+      if (ws[s.k]?.line !== line) continue;
+      if (!best) { best = s; continue; }
+      const dx = s.x - best.x;
+      if (edge < 0 ? (dx < -0.3 * SP_PER_BP || (Math.abs(dx) <= 0.3 * SP_PER_BP && s.o < best.o))
+                   : (dx > 0.3 * SP_PER_BP || (Math.abs(dx) <= 0.3 * SP_PER_BP && s.o > best.o))) best = s;
+    }
+    if (best) return best.o;
+    const ks = ws.map((u, k) => k).filter(k => ws[k].line === line);
     const al = alignPage(pg);
     for (const k of edge < 0 ? ks : ks.slice().reverse()) {
       if (al[k] === GEN) continue;
       const loc = locateLocal(pg, k);
       if (!loc) continue;
       if (edge < 0) return loc.start;
-      return pastPunct(pg, loc.end, g.line);
+      return pastPunct(pg, loc.end, line);
     }
     return null;
   }
@@ -6127,6 +6219,9 @@ function tidyDel(text, r) {
   if (l === '$' && n === '$' && !escaped(text, r.a - 1) && inMath(text, r.a) && text[r.a - 2] !== '$' && text[r.b + 1] !== '$') return {a: r.a - 1, b: r.b + 1, ins: '', caret: r.a - 1};
   if (l === '{' && n === '}' && !escaped(text, r.a - 1)) {
     if ((text[r.a - 2] === '^' || text[r.a - 2] === '_') && !escaped(text, r.a - 2)) return {a: r.a - 2, b: r.b + 1, ins: '', caret: r.a - 2};
+    // Single-symbol TeX accents (\'{e}, \"{a}, \^{o}, \`{e}, \~{n}, \={a}, \.{z})
+    if (r.a >= 3 && text[r.a - 3] === '\\' && /^['"^`~=.]/.test(text[r.a - 2]) && !escaped(text, r.a - 3))
+      return {a: r.a - 3, b: r.b + 1, ins: '', caret: r.a - 3};
     const c = cmdOf(text, r.a - 1);
     if (c && !BLOCK_CMD.test(c.name) && c.name !== 'begin' && c.name !== 'end' && text[r.a - 2] !== '}' && text[r.b + 1] !== '{' && text[r.a - 2] !== ']')
       return {a: c.cs, b: r.b + 1, ins: '', caret: c.cs};
@@ -6706,7 +6801,15 @@ async function keyDown(e) {
       PV.anchor = null; PV.caret.offset = S.view.state.selection.main.head;
       dropEcho(); drawSelection(); drawCaret(false);
     } else if (k === 'a') {
-      e.preventDefault(); PV.anchor = 0; setCaret(n, PV.caret.p, true);
+      e.preventDefault();
+      // Select only the typeset document body, never the preamble or \begin/\end{document} wrapper.
+      const text = docText(), bd = text.indexOf('\\begin{document}'), ed = text.lastIndexOf('\\end{document}');
+      let a = 0, b = n;
+      if (bd >= 0 && ed > bd) {
+        a = bd + 16; if (text[a] === '\r') a++; if (text[a] === '\n') a++;
+        b = ed; while (b > a && (text[b - 1] === '\n' || text[b - 1] === '\r')) b--;
+      }
+      PV.anchor = a; setCaret(b, PV.caret.p, true);
     } else if (e.key === '_' || e.key === '=' || e.key === '+') {
       // (in a formula, a subscript or superscript -- in text, \textsubscript, \textsuperscript)
       e.preventDefault();

@@ -9,7 +9,7 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 async function clickAfterWord(page, marker, offset) {
   await page.waitForFunction(marker => {
     const pg = pageNow(PV.hashes[1]);
-    return pg && !pg.pred && pageWords(pg).some(w => w.t === marker);
+    return pg && !pg.pred && pgEl(1) && pageWords(pg).some(w => w.t === marker);
   }, marker);
   const point = await page.evaluate(marker => {
     const pg = pageNow(PV.hashes[1]), w = pageWords(pg).find(w => w.t === marker);

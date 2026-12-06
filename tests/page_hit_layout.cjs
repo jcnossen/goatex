@@ -104,8 +104,84 @@ async function columnGap(browser,mode) {
   } finally { await page.close(); }
 }
 
+async function atomicPunctuation(browser, mode) {
+  const page = await browser.newPage({viewport:{width:1360,height:900}});
+  try {
+    const text = [
+      '\\documentclass{article}',
+      '\\usepackage{amsmath,natbib}',
+      '\\begin{document}',
+      '\\section{Sec}\\label{sec:s}',
+      '\\begin{equation}y=2\\label{eq:y}\\end{equation}',
+      'After math $x=1$.',
+      '',
+      'After eqref \\eqref{eq:y}.',
+      '',
+      'After ref \\ref{sec:s}.',
+      '',
+      'After cite \\cite{k1}.',
+      '',
+      'After citep \\citep[see][p.~4]{k1,k2}.',
+      '',
+      'After citet \\citet{k1}.',
+      '',
+      'After cmd \\LaTeX{}.',
+      '',
+      '\\begin{thebibliography}{9}',
+      '\\bibitem[North(2020)]{k1} First.',
+      '\\bibitem[South(2022)]{k2} Second.',
+      '\\end{thebibliography}',
+      '\\end{document}',
+    ].join('\n');
+    await page.goto(url);
+    await page.evaluate(async ({mode, text}) => {
+      localStorage.setItem('gtxMode', mode);
+      const id = await LP.create('Atomic punctuation clicks', [{path:'main.tex',data:new TextEncoder().encode(text)}]);
+      go('local:' + id, 'main.tex');
+    }, {mode, text});
+    await page.waitForFunction(t => LT.coldDone && !LT.diagnostic && PV.srct[1]?.text === t && pageNow(PV.hashes[1]), text, {timeout});
+    const phrases = [
+      'math $x=1$.', 'eqref \\eqref{eq:y}.', 'ref \\ref{sec:s}.', 'cite \\cite{k1}.',
+      'citep \\citep[see][p.~4]{k1,k2}.', 'citet \\citet{k1}.', 'cmd \\LaTeX{}.',
+    ];
+    for (const phrase of phrases) {
+      const end = text.indexOf(phrase) + phrase.length;
+      for (const distance of [2, 35, 90]) {
+        if (await page.evaluate(() => !!PV.fb || !!PV.cb)) await page.keyboard.press('Escape');
+        const pos = await page.evaluate(async ({offset, extra}) => {
+          const pg = pageNow(PV.hashes[1]), sp = srcPg(pg);
+          const ops = pg.ops.filter(op => op.t === 'g' && srcOff(sp, op) === offset);
+          const op = ops[ops.length - 1];
+          if (!op) throw Error('Missing period glyph at ' + offset);
+          const el = pgEl(1), pane = document.querySelector('#pages'), k = pageScale(1);
+          const rect = pane.getBoundingClientRect();
+          pane.scrollTop += el.getBoundingClientRect().top + op.Y * k - rect.top - rect.height / 2;
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const origin = el.getBoundingClientRect(), glyph = glyphInfo(pg.fonts[op.f], op.c);
+          const right = origin.left + (op.X + glyph.a * op.sc) * k;
+          return {x: Math.min(right + extra, rect.right - 8), y: origin.top + (op.Y + (glyph.top + glyph.bottom) * op.sc / 2) * k, right};
+        }, {offset: end - 1, extra: distance});
+        await page.mouse.click(pos.x, pos.y);
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const state = await page.evaluate(() => {
+          const cd = PV.cd, el = cd && pgEl(cd.p), r = el?.getBoundingClientRect(), k = el && pageScale(cd.p);
+          return {o: PV.caret?.offset, sel: selRange(), cx: r && cd ? r.left + cd.x * k : null};
+        });
+        assert.equal(state.o, end, `${mode} ${phrase} +${distance}px offset`);
+        assert.equal(state.sel, null, `${mode} ${phrase} +${distance}px should not select preceding command`);
+        assert.ok(state.cx !== null && state.cx >= pos.right - 2, `${mode} ${phrase} +${distance}px visible caret after period`);
+        await page.keyboard.type('Q');
+        assert.equal(await page.evaluate(() => docText()), text.slice(0, end) + 'Q' + text.slice(end), `${mode} ${phrase} +${distance}px type`);
+        await page.keyboard.press('Control+z');
+        assert.equal(await page.evaluate(() => docText()), text, `${mode} ${phrase} +${distance}px undo`);
+      }
+    }
+    console.log('PASS', mode, '21 trailing-punctuation clicks after math, references, citations and commands');
+  } finally { await page.close(); }
+}
+
 (async()=>{
   const browser=await chromium.launch();
-  try { for (const mode of ['doc','split']) { await run(browser,mode); await columnGap(browser,mode); } }
+  try { for (const mode of ['doc','split']) { await run(browser,mode); await columnGap(browser,mode); await atomicPunctuation(browser,mode); } }
   finally { await browser.close(); }
 })().catch(err=>{console.error(err);process.exitCode=1;});
