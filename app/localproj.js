@@ -600,12 +600,18 @@ LP.bindHome = function () {
   zone.addEventListener('drop', (e) => { e.preventDefault(); zone.style.borderColor = ''; const dt = e.dataTransfer; take(() => LP.fromDrop(dt)); });
   LP.drawList();
 };
-LP.drawList = async function () {
+LP.drawList = async function (confirmId = null, delWidth = 0) {
   const el = $('#lplist'); if (!el) return;
   let ps = [];
   try { ps = await LP.list(); } catch (e) { el.innerHTML = `<li class="err">This browser does not keep projects (IndexedDB: ${esc(e.message || e)}).</li>`; return; }
   const total = ps.reduce((a, p) => a + LP.size(p), 0);
-  el.innerHTML = ps.length ? ps.map((p) => `<li class="item" tabindex="0" data-v="${esc(p.id)}">
+  el.innerHTML = ps.length ? ps.map((p) => p.id === confirmId
+      ? `<li class="item" data-v="${esc(p.id)}" data-confirm="1" style="cursor:default">
+      <span class="name">Delete "${esc(p.name)}"?</span>
+      <span class="meta muted">Only in this browser</span>
+      <button class="btn small" type="button" data-yes="${esc(p.id)}" style="color:var(--err);border-color:var(--err)">Yes</button>
+      <button class="btn small" type="button" data-no="${esc(p.id)}" style="${delWidth ? `min-width:${Math.ceil(delWidth)}px;` : ''}justify-content:center">No</button></li>`
+      : `<li class="item" tabindex="0" data-v="${esc(p.id)}">
       <span class="name">${esc(p.name)}</span>
       <span class="meta muted">${Object.keys(p.files || {}).length} files · ${lpKB(LP.size(p))} · ${ago(p.modified / 1000)}</span>
       <button class="btn small" type="button" data-zip="${esc(p.id)}" title="Download the project as a .zip">.zip</button>
@@ -613,15 +619,22 @@ LP.drawList = async function () {
       + `<li class="muted" style="padding:6px 8px;font-size:12.5px">${ps.length} project${ps.length === 1 ? '' : 's'}, ${lpKB(total)} in this browser</li>`
     : '<li class="muted" style="padding:10px 8px">None yet: start a new paper or drop files above.</li>';
   for (const li of el.querySelectorAll('li.item')) {
+    if (li.dataset.confirm) {
+      li.addEventListener('keydown', (e) => { if (e.key === 'Escape') LP.drawList(); });
+      continue;
+    }
     li.addEventListener('click', (e) => { if (!e.target.closest('button')) go('local:' + li.dataset.v); });
     li.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target === li) go('local:' + li.dataset.v); });
   }
   for (const b of el.querySelectorAll('[data-zip]')) b.onclick = () => LP.downloadZip(b.dataset.zip);
-  for (const b of el.querySelectorAll('[data-del]')) b.onclick = async () => {
-    const p = ps.find((x) => x.id === b.dataset.del);
-    if (!confirm(`Delete "${p.name}" from this browser? It is kept nowhere else (download it as a .zip first to keep a copy).`)) return;
-    await LP.remove(p.id); LP.drawList();
+  for (const b of el.querySelectorAll('[data-del]')) b.onclick = () => {
+    LP.drawList(b.dataset.del, b.getBoundingClientRect().width);
   };
+  for (const b of el.querySelectorAll('[data-yes]')) b.onclick = async () => {
+    await LP.remove(b.dataset.yes); LP.drawList();
+  };
+  for (const b of el.querySelectorAll('[data-no]')) b.onclick = () => LP.drawList();
+  if (confirmId) el.querySelector('[data-no]')?.focus();
 };
 LP.newDialog = function () {
   const box = document.createElement('div');
