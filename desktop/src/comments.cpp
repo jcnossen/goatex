@@ -1,6 +1,5 @@
 #include "comments.h"
-#include <boost/json/src.hpp>
-#include <boost/locale/encoding_utf.hpp>
+#include "json.h"
 #include <wx/file.h>
 #include <wx/log.h>
 #include <algorithm>
@@ -13,13 +12,63 @@
 #include <sstream>
 
 namespace {
-namespace json = boost::json;
-using boost::locale::conv::utf_to_utf;
 using std::string;
 using std::u16string;
 using std::runtime_error;
-using Object = json::object;
+using Object = json::Object;
 using Row = CommentReply;
+
+uint32_t decodeUtf8(const char*& p,const char* end) {
+    unsigned char b0=static_cast<unsigned char>(*p++);
+    if (b0<0x80) return b0;
+    int need=0;
+    uint32_t cp=0, minCp=0;
+    if ((b0&0xe0)==0xc0) { need=1; cp=b0&0x1f; minCp=0x80; }
+    else if ((b0&0xf0)==0xe0) { need=2; cp=b0&0x0f; minCp=0x800; }
+    else if ((b0&0xf8)==0xf0) { need=3; cp=b0&0x07; minCp=0x10000; }
+    else return 0xfffd;
+    if (end-p<need) return 0xfffd;
+    for (int i=0;i<need;++i) {
+        unsigned char bx=static_cast<unsigned char>(p[i]);
+        if ((bx&0xc0)!=0x80) return 0xfffd;
+        cp=(cp<<6)|(bx&0x3f);
+    }
+    if (cp<minCp || cp>0x10ffff || (cp>=0xd800 && cp<=0xdfff)) return 0xfffd;
+    p+=need;
+    return cp;
+}
+
+void encodeUtf16(uint32_t cp,u16string& out) {
+    if (cp>0x10ffff || (cp>=0xd800 && cp<=0xdfff)) cp=0xfffd;
+    if (cp<=0xffff) {
+        out.push_back(char16_t(cp));
+    } else {
+        cp-=0x10000;
+        out.push_back(char16_t(0xd800|(cp>>10)));
+        out.push_back(char16_t(0xdc00|(cp&0x3ff)));
+    }
+}
+
+u16string toUtf16(const string& s) {
+    u16string out;
+    out.reserve(s.size());
+    const char* p=s.data(), *end=p+s.size();
+    while (p!=end) encodeUtf16(decodeUtf8(p,end),out);
+    return out;
+}
+
+string toUtf8(std::u16string_view s) {
+    string out;
+    out.reserve(s.size());
+    for (size_t i=0;i<s.size();++i) {
+        uint32_t cp=s[i];
+        if (cp>=0xd800 && cp<=0xdbff && i+1<s.size() && s[i+1]>=0xdc00 && s[i+1]<=0xdfff) {
+            cp=0x10000+((cp-0xd800)<<10)+(uint32_t(s[++i])-0xdc00);
+        }
+        json::detail::appendUtf8(cp,out);
+    }
+    return out;
+}
 
 bool space(char16_t c) {
     return (c>=9 && c<=13) || c==' ' || c==0xa0 || c==0x1680 || (c>=0x2000 && c<=0x200a) ||
@@ -27,11 +76,11 @@ bool space(char16_t c) {
 }
 
 string trim(const string& s,int limit=INT_MAX) {
-    auto text=utf_to_utf<char16_t>(s);
+    auto text=toUtf16(s);
     auto start=std::find_if_not(text.begin(),text.end(),space);
     auto end=std::find_if_not(text.rbegin(),text.rend(),space).base();
     if (end<=start) return {};
-    return utf_to_utf<char>(u16string(start,start+std::min<int>(limit,end-start)));
+    return toUtf8(u16string(start,start+std::min<int>(limit,int(end-start))));
 }
 
 // CodeMirror normalizes line separators, and the web project's TextDecoder
@@ -41,22 +90,20 @@ struct Document {
     u16string text;
     std::vector<int> bytes, lines{0};
     explicit Document(const string& source) {
-        namespace utf=boost::locale::utf;
         auto p=source.data(), end=p+source.size();
         if (source.compare(0,3,"\xef\xbb\xbf")==0) p+=3;
         text.reserve(source.size());
         bytes.reserve(source.size()+1);
         while (p!=end) {
             int at=int(p-source.data());
-            auto ch=utf::utf_traits<char>::decode(p,end);
-            if (!utf::is_valid_codepoint(ch)) ch=0xfffd;
+            auto ch=decodeUtf8(p,end);
             if (ch=='\r') {
                 if (p!=end && *p=='\n') ++p;
                 ch='\n';
             }
             bytes.push_back(at);
             if (ch>0xffff) bytes.push_back(at);
-            utf::utf_traits<char16_t>::encode(ch,std::back_inserter(text));
+            encodeUtf16(ch,text);
             if (ch=='\n') lines.push_back(int(text.size()));
         }
         bytes.push_back(int(source.size()));
@@ -85,9 +132,9 @@ struct Document {
         out.startLine=int(std::upper_bound(lines.begin(),lines.end(),a)-lines.begin());
         out.endLine=int(std::upper_bound(lines.begin(),lines.end(),b)-lines.begin());
         out.startCol=a-lines[out.startLine-1]; out.endCol=b-lines[out.endLine-1];
-        out.quote=a==b?oldQuote:utf_to_utf<char>(text.substr(a,std::min(200,b-a)));
-        out.prefix=utf_to_utf<char>(text.substr(std::max(0,a-32),std::min(32,a)));
-        out.suffix=utf_to_utf<char>(text.substr(b,32));
+        out.quote=a==b?oldQuote:toUtf8(text.substr(a,std::min(200,b-a)));
+        out.prefix=toUtf8(text.substr(std::max(0,a-32),std::min(32,a)));
+        out.suffix=toUtf8(text.substr(b,32));
         return out;
     }
     int nearest(const u16string& what,int near) const {
@@ -105,9 +152,9 @@ struct Document {
             b=old.endLine>0 ? position(old.endLine,old.endCol) : a;
         }
         a=std::clamp(a,0,length()); b=std::clamp(b,a,length());
-        auto quote=utf_to_utf<char16_t>(old.quote);
+        auto quote=toUtf16(old.quote);
         if (!quote.empty() && quote.size()<200 && text.compare(a,b-a,quote)!=0) {
-            auto prefix=utf_to_utf<char16_t>(old.prefix),suffix=utf_to_utf<char16_t>(old.suffix);
+            auto prefix=toUtf16(old.prefix),suffix=toUtf16(old.suffix);
             int hit=-1;
             if (!prefix.empty() || !suffix.empty()) {
                 int pos=nearest(prefix+quote+suffix,std::max(0,a-int(prefix.size())));
@@ -142,16 +189,18 @@ bool mapEdit(CommentAnchor& current,const Document& doc,int start,int removed,in
     return update(current,doc.anchor(current.file,doc.unit(a),doc.unit(b),current.quote));
 }
 
+const json::Value* findField(const Object& row,const string& name) {
+    auto it=row.find(name);
+    return it==row.end()?nullptr:&it->second;
+}
 string field(const Object& row,const char* name) {
-    auto v=row.if_contains(name);
-    if (!v || !v->is_string()) return {};
-    const auto& s=v->as_string();
-    return string(s.data(),s.size());
+    auto v=findField(row,name);
+    return v && v->isString()?v->asString():string{};
 }
 int number(const Object& row,const char* name,int fallback) {
-    auto p=row.if_contains(name);
-    if (!p || !p->is_number()) return fallback;
-    return static_cast<int>(std::clamp(p->to_number<double>(),0.,double(INT_MAX)));
+    auto p=findField(row,name);
+    if (!p || !p->isNumber()) return fallback;
+    return static_cast<int>(std::clamp(p->asNumber(),0.,double(INT_MAX)));
 }
 CommentAnchor readAnchor(const Object& row) {
     CommentAnchor a;
@@ -200,21 +249,23 @@ Object newRow(const string& user,const string& text) {
 
 using Snapshot=std::optional<string>;
 Object parse(const Snapshot& contents) {
-    if (!contents) return {{"version",1},{"commit",nullptr},{"comments",json::array{}}};
-    boost::system::error_code ec;
-    json::string_view input=*contents;
-    if (input.starts_with("\xef\xbb\xbf")) input.remove_prefix(3);
-    auto doc=json::parse(input,ec);
+    if (!contents) return {{"version",1},{"commit",nullptr},{"comments",json::Array{}}};
+    std::string_view input=*contents;
+    if (input.size()>=3 && input.compare(0,3,"\xef\xbb\xbf")==0) input.remove_prefix(3);
     constexpr auto invalid="Invalid .goatex/comments.json. Fix the file before saving comments.";
-    if (ec || !doc.is_object()) throw runtime_error(invalid);
-    auto& object=doc.as_object();
-    auto list=object.if_contains("comments");
-    if (!list || !list->is_array() || (object.contains("version") && object.at("version")!=1))
+    json::Value doc;
+    try {doc=json::parse(input);}
+    catch (const std::exception&) {throw runtime_error(invalid);}
+    if (!doc.isObject()) throw runtime_error(invalid);
+    auto& object=doc.asObject();
+    auto list=findField(object,"comments");
+    auto version=findField(object,"version");
+    if (!list || !list->isArray() || (version && *version!=json::Value(1)))
         throw runtime_error(invalid);
     std::set<string> ids;
-    for (const auto& v:list->as_array()) {
-        if (!v.is_object()) throw runtime_error(invalid);
-        auto id=field(v.as_object(),"id");
+    for (const auto& v:list->asArray()) {
+        if (!v.isObject()) throw runtime_error(invalid);
+        auto id=field(v.asObject(),"id");
         if (id.empty() || !ids.insert(id).second) throw runtime_error(invalid);
     }
     return std::move(object);
@@ -226,14 +277,14 @@ Object parse(const Snapshot& contents) {
 Object merge(const Object& base,const Object& local,Object remote) {
     auto index=[](const Object& data) {
         std::map<string,const Object*> byId;
-        for (const auto& v:data.at("comments").as_array()) byId[field(v.as_object(),"id")]=&v.as_object();
+        for (const auto& v:data.at("comments").asArray()) byId[field(v.asObject(),"id")]=&v.asObject();
         return byId;
     };
     auto before=index(base),ours=index(local),theirs=index(remote);
     constexpr auto conflict="The same comment changed on disk. Review .goatex/comments.json before saving.";
-    json::array result;
-    for (const auto& value:remote.at("comments").as_array()) {
-        Object row=value.as_object();
+    json::Array result;
+    for (const auto& value:remote.at("comments").asArray()) {
+        Object row=value.asObject();
         auto id=field(row,"id");
         if (before.count(id)) {
             const auto& prior=*before.at(id);
@@ -241,25 +292,25 @@ Object merge(const Object& base,const Object& local,Object remote) {
                 if (row!=prior) throw runtime_error(conflict);
                 continue;
             }
-            for (const auto& pair:*ours.at(id)) {
-                const auto* old=prior.if_contains(pair.key());
-                const auto* other=row.if_contains(pair.key());
-                if (old && pair.value()==*old) continue;
-                if (other && *other==pair.value()) continue;
-                if (pair.key()=="updated_at") {
-                    if (field(row,"updated_at")<field(*ours.at(id),"updated_at")) row[pair.key()]=pair.value();
+            for (const auto& [key,val]:*ours.at(id)) {
+                const auto* old=findField(prior,key);
+                const auto* other=findField(row,key);
+                if (old && val==*old) continue;
+                if (other && *other==val) continue;
+                if (key=="updated_at") {
+                    if (field(row,"updated_at")<field(*ours.at(id),"updated_at")) row[key]=val;
                     continue;
                 }
                 if ((old && (!other || *other!=*old)) || (!old && other)) throw runtime_error(conflict);
-                row[pair.key()]=pair.value();
+                row[key]=val;
             }
         } else if (ours.count(id) && row!=*ours.at(id)) throw runtime_error(conflict);
         auto parent=field(row,"parent_id");
         if (before.count(parent) && !ours.count(parent)) throw runtime_error(conflict);
         result.emplace_back(std::move(row));
     }
-    for (const auto& value:local.at("comments").as_array()) {
-        const auto& row=value.as_object();
+    for (const auto& value:local.at("comments").asArray()) {
+        const auto& row=value.asObject();
         auto id=field(row,"id"), parent=field(row,"parent_id");
         if (theirs.count(id)) continue;
         if (before.count(id)) {
@@ -306,9 +357,9 @@ struct Comments::Impl {
     std::map<fs::path,string> sources;
     bool changed=false;
 
-    json::array& rows() {return data.at("comments").as_array();}
+    json::Array& rows() {return data.at("comments").asArray();}
     Object& row(const string& id) {
-        for (auto& entry:rows()) if (field(entry.as_object(),"id")==id) return entry.as_object();
+        for (auto& entry:rows()) if (field(entry.asObject(),"id")==id) return entry.asObject();
         throw runtime_error("This comment is no longer available.");
     }
     CommentThread& thread(const string& id) {
@@ -334,7 +385,7 @@ struct Comments::Impl {
         std::map<string,size_t> roots;
         std::map<fs::path,Document> docs;
         for (const auto& value:rows()) {
-            const auto& r=value.as_object();
+            const auto& r=value.asObject();
             if (!field(r,"parent_id").empty()) continue;
             auto a=readAnchor(r);
             if (!safeSource(a.file)) continue;
@@ -349,7 +400,7 @@ struct Comments::Impl {
             roots[t.id]=next.size()-1;
         }
         for (const auto& value:rows()) {
-            const auto& r=value.as_object();
+            const auto& r=value.asObject();
             auto parent=roots.find(field(r,"parent_id"));
             if (parent!=roots.end()) next[parent->second].replies.push_back(readReply(r));
         }
@@ -418,7 +469,7 @@ string Comments::create(const CommentAnchor& anchor,string user,string text) {
     if (impl->root.empty() || !impl->safeSource(anchor.file)) throw runtime_error("Select text inside this project.");
     auto row=newRow(user,text);
     row["status"]="open";
-    row["commit"]=impl->head.empty()?json::value(nullptr):json::value(impl->head);
+    row["commit"]=impl->head.empty()?json::Value(nullptr):json::Value(impl->head);
     writeAnchor(row,anchor);
     CommentThread t;
     static_cast<CommentAnchor&>(t)=anchor;
@@ -452,7 +503,7 @@ void Comments::status(string id,bool resolved,string) {
 void Comments::remove(string id) {
     auto& list=impl->rows();
     auto end=std::remove_if(list.begin(),list.end(),[&](auto& v){
-        auto& r=v.as_object();
+        auto& r=v.asObject();
         return field(r,"id")==id || field(r,"parent_id")==id;
     });
     if (end==list.end()) return;
@@ -487,7 +538,7 @@ bool Comments::save() {
         refresh();
         impl->data["version"]=1;
         if (!impl->head.empty()) impl->data["commit"]=impl->head;
-        else if (!impl->data.contains("commit")) impl->data["commit"]=nullptr;
+        else if (!impl->data.count("commit")) impl->data["commit"]=nullptr;
         auto content=json::serialize(impl->data)+"\n";
         fs::create_directory(impl->path.parent_path());
         wxLogNull quiet;

@@ -1,11 +1,10 @@
-// Link with src/comments.cpp, src/project.cpp, wxWidgets core/base and Boost headers.
+// Link with src/comments.cpp, src/project.cpp and wxWidgets core/base.
 // Run with one argument naming a new disposable directory.
 #include "comments.h"
-#include <boost/json.hpp>
+#include "json.h"
 #include <iostream>
 #include <stdexcept>
 
-namespace json=boost::json;
 using std::string;
 static void check(bool ok,const char* what) {
     if (!ok) throw std::runtime_error(what);
@@ -38,9 +37,9 @@ int main(int argc,char** argv) {
     local.save();
     auto first=bytes(metadata);
     auto doc=json::parse(first);
-    auto& list=doc.at("comments").as_array();
+    auto& list=doc.at("comments").asArray();
     check(doc.at("version")==1 && doc.at("commit")=="head-1" && list.size()==2,"Document schema");
-    check(list[0].at("parent_id").is_null() && list[1].at("parent_id").as_string()==id &&
+    check(list[0].at("parent_id").isNull() && list[1].at("parent_id").asString()==id &&
           list[0].at("from")==16 && list[0].at("to")==29 && list[0].at("user")=="Alice","Root and reply schema");
     check(list[0].at("commit")=="head-1" && list[0].at("status")=="open","Root metadata");
     Comments other;
@@ -70,15 +69,15 @@ int main(int argc,char** argv) {
     check(local.find(id)->resolved && local.find(id)->replies.size()==2,"Concurrent reply and status");
     check(other.refresh() && other.openCount()==0,"External refresh");
     auto saved=json::parse(bytes(metadata));
-    check(saved.at("commit")=="head-2" && saved.at("comments").as_array()[0].at("commit")=="head-1","Commit update");
-    json::object extra{{"flag",true},{"n",17},{"sub",json::array{nullptr,"v"}}};
-    saved.at("comments").as_array()[0].as_object()["extra"]=extra;
-    saved.as_object()["project"]=false;
+    check(saved.at("commit")=="head-2" && saved.at("comments").asArray()[0].at("commit")=="head-1","Commit update");
+    json::Object extra{{"flag",true},{"n",17},{"sub",json::Array{nullptr,"v"}}};
+    saved.at("comments").asArray()[0].asObject()["extra"]=extra;
+    saved.asObject()["project"]=false;
     put(metadata,json::serialize(saved));
     local.status(id,false);
     local.save();
     auto merged=json::parse(bytes(metadata));
-    check(merged.at("project")==false && merged.at("comments").as_array()[0].at("extra").as_object()==extra,
+    check(merged.at("project")==false && merged.at("comments").asArray()[0].at("extra").asObject()==extra,
           "Unknown JSON fields or their types changed");
     auto disk=bytes(metadata);
     string moved=text.substr(0,3)+"target phrase\n"+string(60,'_')+text.substr(3);
@@ -100,7 +99,7 @@ int main(int argc,char** argv) {
     check(bytes(metadata)==incoming && local.dirty(),"Lost outside edit");
     reopened.remove(id);
     reopened.save();
-    check(json::parse(bytes(metadata)).at("comments").as_array().empty(),"Delete root and replies");
+    check(json::parse(bytes(metadata)).at("comments").asArray().empty(),"Delete root and replies");
     reopened.create(anchor,"Author","New thread");
     put(metadata,"{bad-json");
     mustFail([&]{reopened.save();});

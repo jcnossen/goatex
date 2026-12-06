@@ -40,7 +40,7 @@ def ink(window, x, y):
     image = xlib.XGetImage(display,int(window),x-2,y-13,42,19,0xffffffff,2)
     assert image
     try:
-        return sum((xlib.XGetPixel(image,col,row) & 0xffffff) < 0x777777
+        return sum((xlib.XGetPixel(image,col,row) & 0xffffff) < 0xb4b4b4
                    for row in range(19) for col in range(42))
     finally:
         xlib.XDestroyImage(image)

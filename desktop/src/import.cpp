@@ -7,8 +7,7 @@
 #include <wx/process.h>
 #include <wx/notebook.h>
 #include <wx/stc/stc.h>
-#define BOOST_BIND_GLOBAL_PLACEHOLDERS
-#include <boost/property_tree/json_parser.hpp>
+#include "json.h"
 #include <algorithm>
 #include <fstream>
 #include <memory>
@@ -18,7 +17,7 @@
 namespace {
 using std::string;
 using Sources = std::map<fs::path,string>;
-using Json = boost::property_tree::ptree;
+using Json = json::Value;
 using std::runtime_error;
 
 wxString native(const string& value) { return wxString::FromUTF8(value); }
@@ -319,9 +318,19 @@ public:
     }
 };
 
+string scalarText(const Json& value) {
+    if (value.isString()) return value.asString();
+    if (value.isInt()) return std::to_string(value.asInt());
+    if (value.isDouble()) return std::to_string(static_cast<long long>(value.asNumber()));
+    return {};
+}
+string fieldText(const Json& item,const string& key) {
+    const auto* v=item.find(key);
+    return v?scalarText(*v):string{};
+}
 string firstItem(const Json& item,const string& path) {
-    auto child=item.get_child_optional(path);
-    return child&&!child->empty()?child->front().second.data():"";
+    const auto* child=item.find(path);
+    return child&&child->isArray()&&!child->asArray().empty()?scalarText(child->asArray().front()):"";
 }
 
 class ReferenceDialog : public wxDialog {
@@ -353,26 +362,32 @@ class ReferenceDialog : public wxDialog {
         Layout();
     }
     void showResults(const string& data) {
-        std::istringstream input(data);
-        Json response;
-        boost::property_tree::read_json(input,response);
+        Json response=json::parse(data);
         static const std::regex markup("<[^>]*>");
-        for (const auto& row:response.get_child("message.items")) {
-            const auto& entry=row.second;
-            auto doi=entry.get<string>("DOI","");
+        const auto* message=response.find("message");
+        const auto* items=message?message->find("items"):nullptr;
+        if (!items||!items->isArray()) throw runtime_error("Unexpected Crossref response.");
+        for (const auto& entry:items->asArray()) {
+            auto doi=fieldText(entry,"DOI");
             string title=std::regex_replace(firstItem(entry,"title"),markup,"");
             if (doi.empty()||title.empty()) continue;
             string details;
-            if (auto authors=entry.get_child_optional("author")) {
-                for (const auto& person:*authors) {
-                    string name=person.second.get<string>("family",person.second.get<string>("name",""));
+            if (const auto* authors=entry.find("author");authors&&authors->isArray()) {
+                for (const auto& person:authors->asArray()) {
+                    string name=fieldText(person,"family");
+                    if (name.empty()) name=fieldText(person,"name");
                     if (!name.empty()) details+=(details.empty()?"":", ")+name;
                     if (std::count(details.begin(),details.end(),',')>=2) break;
                 }
             }
-            if (auto year=entry.get_child_optional("issued.date-parts");year&&!year->empty()) {
-                const auto& date=year->front().second;
-                if (!date.empty()) details+=" "+date.front().second.data();
+            if (const auto* issued=entry.find("issued")) {
+                if (const auto* year=issued->find("date-parts");year&&year->isArray()&&!year->asArray().empty()) {
+                    const auto& date=year->asArray().front();
+                    if (date.isArray()&&!date.asArray().empty()) {
+                        auto y=scalarText(date.asArray().front());
+                        if (!y.empty()) details+=" "+y;
+                    }
+                }
             }
             if (!details.empty()) details+="  ·  ";
             results->Append(native(details+title+"  ·  "+doi));
