@@ -253,9 +253,13 @@ const Comments = (() => {
     if (C.loading) return;
     C.loading = true;
     try {
-      const r = await api('/api/file?' + new URLSearchParams({repo, path: FILE}));
+      // (a repository with no comments yet has no file: asked as optional, not a 404 -- a project
+      // kept in the browser, localproj.js, answers /api/file itself)
+      const local = typeof LP !== 'undefined' && LP.is(repo);
+      const r = local ? await api('/api/file?' + new URLSearchParams({repo, path: FILE}))
+        : await api('/api/file/version?' + new URLSearchParams({repo, path: FILE, optional: '1', content: '1'}));
       if (C.repo !== repo) return;
-      if (r.ok && r.d && typeof r.d.content === 'string') {
+      if (r.ok && r.d && r.d.exists !== false && typeof r.d.content === 'string') {
         C.data = parseJson(r.d.content);
         C.baseHash = r.d.hash || null;
         C.exists = true;
