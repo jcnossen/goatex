@@ -3590,8 +3590,9 @@ async function dblClick(e) {
   if (e.target.closest('.fbox')) return;
   e.preventDefault();
   const h = await hit(e); if (!h || h.gap) return;
-  // (Document view: a double-click switches to the LaTeX view, the source of what was clicked
-  // selected; Split view: the caret here, the source beside it scrolled there)
+  // (Document view: a double-click switches to the LaTeX view, the source of what was clicked --
+  // a word, citation, formula or figure -- selected; Split view: the caret here, the source beside
+  // it scrolled there)
   const jump = mode() === 'doc';
   const figOp = figureAt(h);
   if (figOp) {
@@ -3600,7 +3601,9 @@ async function dblClick(e) {
   }
   const gr = generatedAt(h);
   if (gr) { setCaret(gr.o,h.p,false,gr); return; }
-  const f = formulaAt(h); if (f) { openFormula(h.p, f); return; }   // (a formula: its LaTeX in a box)
+  const f = formulaAt(h);
+  if (f && jump) { formulaHide(); select(f.s, f.e); return; }   // (Document view: the formula's LaTeX selected in the source)
+  if (f) { openFormula(h.p, f); return; }   // (Split view: its LaTeX in a box)
   const k = wordNear(h.pg, h.x, h.y); if (k < 0) return;
   if (alignPage(h.pg)[k] === GEN) {   // (a citation's text: its command selected)
     const w = pageWords(h.pg)[k], a = citeStop(h.pg, w, w.x0, -1), b = citeStop(h.pg, w, w.x1, 1);
