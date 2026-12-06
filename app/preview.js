@@ -2278,7 +2278,7 @@ async function arrowTarget(dir) {
   for (let p = cd.p + 2 * dir; p >= 1 && p <= PV.pages; p += dir) {
     const s = await next(p); if (s) return destination(s, p);
   }
-  return out(dir > 0 ? S.view.state.doc.length : 0);
+  return out(o);
 }
 
 // ---------- what changed since the last commit ----------
@@ -5360,6 +5360,32 @@ function visualStops(pg) {
   cache.visual = visible.sort((a,b) => ws[a.k].line - ws[b.k].line || a.x-b.x || a.o-b.o);
   return cache.visual;
 }
+let arrowEpoch = 0;
+function currentNavigation() {
+  const epoch=arrowEpoch, view=S.view, caret=PV.caret, offset=caret.offset;
+  return () => epoch===arrowEpoch && S.view===view && PV.caret===caret && caret.offset===offset;
+}
+function landOnStop(s, page, extend = false) {
+  if (extend && PV.anchor === null) PV.anchor = PV.caret.offset;
+  PV.nearHint = {p:page,x:s.x,v:s.v};
+  setCaret(s.o,page,extend,s.generated);
+}
+
+// Outward Up/Down from within the first/last row lands on that row's
+// exterior. A page shipped by TeX can have no navigable content at all.
+async function moveToDocumentEdge(dir, extend = false) {
+  const current = currentNavigation();
+  for (let p = dir < 0 ? 1 : PV.pages; p >= 1 && p <= PV.pages; p -= dir) {
+    const pg = pageNow(PV.hashes[p]) || await getPage(PV.hashes[p]);
+    if (!current()) return;
+    const stops = pg && visualStops(pg);
+    if (stops?.length) {
+      landOnStop(dir < 0 ? stops[0] : stops[stops.length-1],p,extend);
+      return;
+    }
+  }
+}
+
 function generatedMove(e) {
   const keys = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Escape'];
   if (!keys.includes(e.key) || !PV.cd || e.altKey || e.ctrlKey || e.metaKey) return false;
@@ -5398,34 +5424,26 @@ function generatedMove(e) {
         Math.abs(nav[j].x-nav[idx].x)<.3*SP_PER_BP && ws[nav[j].k].line===line) j+=dir;
     target=nav[j];
   }
-  const land = (s,page) => {
-    PV.nearHint={p:page,x:s.x,v:s.v};
-    setCaret(s.o,page,false,s.generated);
-  };
   if (!target && e.key.startsWith('Arrow')) {
-    const q = p+dir, hash = PV.hashes[q];
-    if (hash) {
-      const first = next => {
-        const list=visualStops(next);
-        return dir<0 ? list[list.length-1] : list[0];
-      };
-      const next = pageNow(hash);
-      if (next) { target=first(next); p=q; }
-      else {
-        const caret = PV.caret;
-        e.preventDefault();
-        getPage(hash).then(next => {
-          if (!next || PV.caret!==caret || PV.hashes[q]!==hash) return;
-          const s=first(next); if (s) land(s,q);
-        });
-        return true;
+    const current = currentNavigation();
+    e.preventDefault();
+    const cross = async () => {
+      for (let q=p+dir; q>=1 && q<=PV.pages; q+=dir) {
+        const hash=PV.hashes[q], next=pageNow(hash) || await getPage(hash);
+        if (!current()) return;
+        const stops=next && visualStops(next);
+        if (stops?.length) {
+          landOnStop(dir<0 ? stops[stops.length-1] : stops[0],q);
+          return;
+        }
       }
-    }
+      landOnStop(dir<0 ? nav[0] : nav[nav.length-1],p);
+    };
+    return cross();
   }
-  if (!target && old) { e.preventDefault(); return true; }   // document edge
   if (!target || (!old && !target.generated)) return false;
   e.preventDefault();
-  land(target,p);
+  landOnStop(target,p);
   return true;
 }
 
@@ -5456,7 +5474,8 @@ async function moveHorizontal(dir, extend) {
   const text=docText(), origin=PV.caret.offset, span=nextFormula(text, origin, dir);
   // A click or a source-editor selection can leave the caret inside an equation.
   if (span && origin>span.a && origin<span.b) { moveTo(dir>0 ? span.b : span.a, extend); return; }
-  const target=await arrowTarget(dir);
+  const current=currentNavigation(), target=await arrowTarget(dir);
+  if (!current()) return;
   if (target?.span) {
     PV.caret.p=target.p;
     landOnFormula(target.span,dir,extend);
@@ -5513,7 +5532,8 @@ async function lineTarget(dir, edge) {
   // nearest the caret's x (the x kept over several presses, as in a word processor), preferring the
   // line's main text; on this page or the next/previous ones. A line with no stop is not this file's
   // text (a running head, a page number) and is passed over.
-  const at = await placeOf(PV.caret.offset, PV.cd && PV.cd.p); if (!at) return null;
+  const current=currentNavigation();
+  const at = await placeOf(PV.caret.offset, PV.cd && PV.cd.p); if (!current() || !at) return null;
   const text = docText(), w0 = pageWords(at.pg)[at.k], line0 = w0 ? w0.line : -1;
   const currentFormula = selectedFormula(text,selRange()) || mathSpan(text,PV.caret.offset);
   const gx = PV.vgoal && PV.vgoal.o === PV.caret.offset && PV.vgoal.text === text ? PV.vgoal.x : (PV.cd ? PV.cd.x : at.x);
@@ -5530,11 +5550,11 @@ async function lineTarget(dir, edge) {
     return byLine.get(lns[0]).st;
   };
   let p2 = at.p, r = best(at.pg, ln => dir > 0 ? ln > line0 : ln < line0);
-  for (let n = 0; !r && n < 3; n++) {   // over the page break
+  while (!r) {   // Skip all intervening pages without a navigable source row.
     p2 += dir; if (p2 < 1 || p2 > PV.pages) break;
     const pg2 = await getPage(PV.hashes[p2]); if (pg2) r = best(pg2, () => true);
   }
-  if (!r) return null;
+  if (!current() || !r) return null;
   // (an empty paragraph between here and there -- Enter's, not typed in yet --: to it first)
   const lo = Math.min(PV.caret.offset, r.o), hi = Math.max(PV.caret.offset, r.o);
   const ep = emptyPara(text, lo, hi, dir);
@@ -5769,6 +5789,36 @@ function exactAtom(range) {
   if (!range) return false;
   const a=edgeAtom(range[0],1);
   return a?.b===range[1] || !!selectedFormula(docText(),range) || !!fieldSpan(docText(),range[0],range[1]);
+}
+// Word stops on either side of a paragraph break can be on different pages.
+async function moveParagraph(dir, extend) {
+  const current=currentNavigation(), origin=PV.caret, text=docText(), offset=origin.offset, boundaries=[0];
+  for (const m of text.matchAll(/\n[ \t]*\n(?:[ \t]*\n)*|\\par(?![A-Za-z@])/g)) boundaries.push(m.index+m[0].length);
+  let group=0;
+  while (group+1<boundaries.length && boundaries[group+1]<=offset) group++;
+  const limit=dir>0 ? boundaries[group+1] : offset;
+  let target=null, targetGroup=-1;
+  for (let p=origin.p; limit!==undefined && p>=1 && p<=PV.pages; p+=dir) {
+    const pg=pageNow(PV.hashes[p]) || await getPage(PV.hashes[p]);
+    if (!current()) return;
+    if (!pg) continue;
+    const words=pageWordEdges(pg).words;
+    if (dir>0) {
+      const o=words.find(value=>value>=limit);
+      if (o!==undefined) { target={o,p}; break; }
+    } else {
+      for (let i=words.length-1;i>=0;i--) {
+        const o=words[i];
+        if (o>=limit) continue;
+        while (group>0 && boundaries[group]>o) group--;
+        if (group<targetGroup) break;
+        if (!target || o<target.o) { target={o,p}; targetGroup=group; }
+      }
+      if (target && words[0]<boundaries[targetGroup]) break;
+    }
+  }
+  if (target) { PV.caret.p=target.p; moveTo(target.o,extend); }
+  else await moveToDocumentEdge(dir,extend);
 }
 async function wordTarget(offset,dir) {
   for (let p=PV.caret.p;PV.hashes[p];p+=dir) {
@@ -6464,7 +6514,10 @@ async function keyDown(e) {
       (!mod && e.key.length === 1) || (mod && ['x','_','=','+','$','4'].includes(e.key.toLowerCase())))) {
     e.preventDefault(); generatedFeedback(); return;
   }
-  if (!selRange() && !e.shiftKey && generatedMove(e)) return;
+  if (!selRange() && !e.shiftKey) {
+    const handled=generatedMove(e);
+    if (handled) return handled;
+  }
   // a new formula: Alt+= (as in Word), or Ctrl+4 / Ctrl+$ (as $ in LaTeX)
   if ((e.altKey && !mod && e.key === '=') || (mod && !e.altKey && (e.code === 'Digit4' || e.key === '$'))) {
     e.preventDefault();
@@ -6486,11 +6539,17 @@ async function keyDown(e) {
       const math = inMath(docText(), selRange() ? selRange()[0] : o);
       if (e.key === '+') wrapSel(math ? '^{' : '\\textsuperscript{', '}');
       else wrapSel(math ? '_{' : '\\textsubscript{', '}');
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      await moveParagraph(e.key==='ArrowUp' ? -1 : 1,e.shiftKey);
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       const dir=e.key==='ArrowLeft' ? -1 : 1, range=selRange();
+      const current=currentNavigation();
       const target=!e.shiftKey && exactAtom(range) ? {offset:range[dir<0 ? 0 : 1],p:PV.caret.p} : await wordTarget(o,dir);
+      if (!current()) return;
       if (target.offset!==o || range) { PV.caret.p=target.p; moveTo(target.offset,e.shiftKey); }
+      else await moveToDocumentEdge(dir,e.shiftKey);
     } else if (e.key === 'Backspace' || e.key === 'Delete') {
       e.preventDefault();
       if (selRange()) { deleteSel(); return; }
@@ -6509,10 +6568,13 @@ async function keyDown(e) {
     case 'ArrowRight': e.preventDefault(); return moveHorizontal(1,e.shiftKey);
     case 'ArrowUp': case 'ArrowDown': case 'Home': case 'End': {
       e.preventDefault();
+      const current=currentNavigation();
       const t = await lineTarget(e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0,
                                  e.key === 'Home' ? -1 : e.key === 'End' ? 1 : 0);
+      if (!current()) return;
       if (typeof t === 'number') moveTo(t,e.shiftKey);
       else if (t) landOnFormula(t,e.key==='ArrowDown' ? 1 : -1,e.shiftKey);
+      else if (e.key.startsWith('Arrow')) await moveToDocumentEdge(e.key==='ArrowUp' ? -1 : 1,e.shiftKey);
       return;
     }
     // (what the page shows, never half of a command: pageDelete)
@@ -6649,7 +6711,26 @@ function bindPages() {
     } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); leaveElement(); }
     else leaveElement();
   }, true);
-  kb.addEventListener('keydown', keyDown);
+  // Page lookups can outlast the keyboard repeat interval. Run each arrow
+  // after its predecessor lands, while a click or edit starts a new gesture.
+  let pendingArrow=null;
+  const cancelArrows=()=>{ arrowEpoch++; pendingArrow=null; };
+  kb.addEventListener('blur',cancelArrows);
+  kb.addEventListener('beforeinput',cancelArrows);
+  document.addEventListener('pointerdown',cancelArrows,true);
+  kb.addEventListener('keydown',e=>{
+    if (!e.key.startsWith('Arrow') || e.altKey || e.isComposing || e.keyCode===229) {
+      if (!['Control','Meta','Shift','Alt'].includes(e.key)) cancelArrows();
+      return keyDown(e);
+    }
+    e.preventDefault();
+    const epoch=arrowEpoch;
+    const run=()=>{ if (epoch===arrowEpoch) return keyDown(e); };
+    const next=pendingArrow ? pendingArrow.then(run) : Promise.resolve(run());
+    pendingArrow=next;
+    const done=()=>{ if (pendingArrow===next) pendingArrow=null; };
+    next.then(done,done);
+  });
   kb.addEventListener('input', onInput);
   kb.addEventListener('compositionstart', () => { PV.composing = true; clearTimeout(PV.compT); PV.compT = null; });
   kb.addEventListener('compositionend', onInput);

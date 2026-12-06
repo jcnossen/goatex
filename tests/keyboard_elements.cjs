@@ -169,6 +169,20 @@ function hitCheck(spec,pos,c,text){
   // A field may place the caret on its outer edge. It still belongs to the clicked visual line.
   assert(c.cy>=pos.top-4&&c.cy<=pos.bottom+5,'caret baseline misses the clicked glyph/image by '+(c.cy-pos.y)+' px');
 }
+async function atDocumentEdge(page,c,key){
+  return page.evaluate(async({c,back})=>{
+    if(c.sel)return false;
+    for(let p=back?1:PV.pages;p>=1&&p<=PV.pages;p+=back?1:-1){
+      const pg=await getPage(PV.hashes[p]), stops=pg&&visualStops(pg);
+      if(!stops?.length)continue;
+      const edge=back?stops[0]:stops.at(-1),k=pageScale(p);
+      if(c.p!==p||Math.abs(c.v-edge.v)*k>1)return false;
+      if(edge.generated)return c.gen===edge.generated.label&&c.x>=edge.generated.x0-1&&c.x<=edge.generated.x1+1;
+      return !c.gen&&c.o===edge.o&&Math.abs(c.x-edge.x)*k<=1;
+    }
+    return false;
+  },{c,back:/Arrow(Up|Left)$/.test(key)});
+}
 async function move(page,spec,key,text,first){
   const states=[first];let current=first;
   for(let n=0;n<3;n++){
@@ -181,17 +195,14 @@ async function move(page,spec,key,text,first){
     assert.equal(await page.evaluate(()=>docText()),text,'navigation changed source');
     const changed=brief(current)!==brief(next);
     if(!changed){
-      // A repeated Up/Down after leaving the starting row may have reached the document edge.
-      if(n&&/Arrow(Up|Down)$/.test(key)&&Math.abs(current.v-first.v)>65536)break;
-      if(n&&key==='Control+ArrowLeft'&&text.includes('Startpoint')&&current.o<=text.indexOf('Startpoint'))break;
-      if(n&&key==='Control+ArrowRight'&&text.includes('Endpoint.')&&current.o>=text.indexOf('Endpoint.')+'Endpoint.'.length)break;
+      if(await atDocumentEdge(page,current,key))break;
       assert.fail(key+' held at '+brief(next));
     }
     const moved=next.p!==current.p||Math.abs(next.x-current.x)*next.scale>.25||Math.abs(next.v-current.v)*next.scale>.25;
     const visibleState=c=>[c.sel?.join('-')||'',c.peek||'',c.gen||''].join('/');
     assert(moved||visibleState(next)!==visibleState(current),'invisible jump '+brief(current)+' -> '+brief(next));
     assert(!states.some(c=>brief(c)===brief(next)),'cycle: '+states.map(brief).join(' -> ')+' -> '+brief(next));
-    if(n===0&&/Arrow(Up|Down)$/.test(key)){
+    if(n===0&&/Arrow(Up|Down)$/.test(key)&&!await atDocumentEdge(page,next,key)){
       const down=key==='ArrowDown';assert(down ? (next.p>first.p||next.p===first.p&&next.v>first.v+65536) :
         (next.p<first.p||next.p===first.p&&next.v<first.v-65536),'vertical key moved to the wrong visual row');
     }
