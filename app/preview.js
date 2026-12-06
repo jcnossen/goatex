@@ -3510,10 +3510,91 @@ function mouseUp() {
   if (PV.gap && selRange()) setGap(null);   // (a selection: the page as TeX set it, where the selection is drawn)
 }
 
+function normFigPath(p) {
+  return String(p || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\.(png|jpe?g|pdf|eps|svg|webp|gif)$/i, '').toLowerCase();
+}
+
+function imgOpBox(op) {
+  const x0 = op.h, y0 = op.v - op.ht, x1 = op.h + op.w, y1 = op.v;
+  if (!op.m) return {x0, y0, x1, y1};
+  const m = op.m;
+  const pts = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(([x, y]) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
+  return {
+    x0: Math.min(...pts.map(q => q[0])), y0: Math.min(...pts.map(q => q[1])),
+    x1: Math.max(...pts.map(q => q[0])), y1: Math.max(...pts.map(q => q[1])),
+  };
+}
+
+function figureAt(h) {
+  const imgs = h && h.pg && (h.pg.imgs || h.pg.ops.filter(op => op.t === 'i'));
+  if (!imgs || !imgs.length) return null;
+  const pad = 6 * SP_PER_BP;
+  for (let i = imgs.length - 1; i >= 0; i--) {
+    const op = imgs[i], b = imgOpBox(op);
+    if (h.x >= b.x0 - pad && h.x <= b.x1 + pad && h.y >= b.y0 - pad && h.y <= b.y1 + pad) return op;
+  }
+  return null;
+}
+
+function findFigureInText(text, wantPath, occIndex) {
+  const normWant = normFigPath(wantPath);
+  if (!normWant) return null;
+  const literals = typeof formulaIndex === 'function' ? formulaIndex(text).literals : [];
+  const figs = typeof figureFields === 'function' ? figureFields(text) : [];
+  const re = /\\includegraphics\s*(?:\[[^\]]*\]\s*)?\{([^}\n]+)\}/g;
+  const hits = [];
+  for (let m; (m = re.exec(text));) {
+    if (typeof rangeAtOffset === 'function' && rangeAtOffset(literals, m.index)) continue;
+    const np = normFigPath(m[1]);
+    if (np === normWant || np.endsWith('/' + normWant) || normWant.endsWith('/' + np)) {
+      const fig = figs.find(f => m.index >= f.start && m.index <= f.end);
+      if (fig) {
+        const closeRe = new RegExp('\\\\end\\s*\\{' + fig.env.replace('*', '\\*') + '\\}');
+        const cm = closeRe.exec(text.slice(fig.end));
+        hits.push({start: fig.start, end: fig.end + (cm ? cm[0].length : 0)});
+      } else {
+        hits.push({start: m.index, end: m.index + m[0].length});
+      }
+    }
+  }
+  if (!hits.length) return null;
+  return hits[Math.min(occIndex, hits.length - 1)];
+}
+
+async function findFigureSource(op, pageNum) {
+  const want = normFigPath(op.path);
+  let occ = 0;
+  for (let p = 1; p <= pageNum; p++) {
+    const pg = pageNow(PV.hashes[p]);
+    if (!pg || !pg.imgs) continue;
+    for (const im of pg.imgs) {
+      if (p === pageNum && im === op) break;
+      if (normFigPath(im.path) === want) occ++;
+    }
+  }
+  if (S.view && S.file && /\.(tex|ltx)$/i.test(S.file)) {
+    const hit = findFigureInText(docText(), op.path, occ);
+    if (hit) return {file: S.file, ...hit};
+  }
+  const files = (S.info && S.info.files || []).filter(f => /\.(tex|ltx)$/i.test(f) && f !== S.file);
+  for (const f of files) {
+    const r = await api('/api/file?' + new URLSearchParams({repo: S.repo, path: f}));
+    if (!r.ok || !r.d || typeof r.d.content !== 'string') continue;
+    const hit = findFigureInText(r.d.content, op.path, occ);
+    if (hit) return {file: f, ...hit};
+  }
+  return null;
+}
+
 async function dblClick(e) {
   if (e.target.closest('.fbox')) return;
   e.preventDefault();
   const h = await hit(e); if (!h || h.gap) return;
+  const figOp = figureAt(h);
+  if (figOp) {
+    const loc = await findFigureSource(figOp, h.p);
+    if (loc) { withFile(loc.file, () => select(loc.start, loc.end)); return; }
+  }
   const gr = generatedAt(h);
   if (gr) { setCaret(gr.o,h.p,false,gr); return; }
   const f = formulaAt(h); if (f) { openFormula(h.p, f); return; }   // (a formula: its LaTeX in a box)
@@ -4242,10 +4323,48 @@ function formulaPeek() {
   formulaView(g, text, o - sp.s);
 }
 
-// in Split view, scroll the source editor to the selection
+// in Split or LaTeX view, scroll the source editor to the selection
 function revealInEditor() {
-  if (mode() !== 'split' || !S.view) return;
+  if (mode() === 'doc' || !S.view) return;
   S.view.dispatch({effects: CM.EditorView.scrollIntoView(S.view.state.selection.main.head, {y: 'center'})});
+}
+
+// in Split view, double-clicking on the LaTeX side scrolls the Document view to the matching position or figure
+async function revealFromEditor(e, view) {
+  if (mode() !== 'split' || !PV.pages || !$('#pages') || !view) return;
+  const pos = view.posAtCoords({x: e.clientX, y: e.clientY});
+  if (pos == null) return;
+  const text = view.state.doc.toString();
+  // Check if double-click landed inside a figure environment or \includegraphics command
+  const figs = typeof figureFields === 'function' ? figureFields(text) : [];
+  const fig = figs.find(f => pos >= f.start && pos <= f.end + 16);
+  const scanText = fig ? text.slice(fig.start, fig.end) : text.slice(Math.max(0, pos - 120), Math.min(text.length, pos + 120));
+  const incM = /\\includegraphics\s*(?:\[[^\]]*\]\s*)?\{([^}\n]+)\}/.exec(scanText);
+  if (incM && (fig || (pos >= Math.max(0, pos - 120) + incM.index && pos <= Math.max(0, pos - 120) + incM.index + incM[0].length))) {
+    const want = normFigPath(incM[1]);
+    for (let p = 1; p <= PV.pages; p++) {
+      const pg = pageNow(PV.hashes[p]) || await getPage(PV.hashes[p]);
+      if (!pg || !pg.imgs) continue;
+      const im = pg.imgs.find(o => {
+        const np = normFigPath(o.path);
+        return np === want || np.endsWith('/' + want) || want.endsWith('/' + np);
+      });
+      if (im) {
+        const b = imgOpBox(im), el = pgEl(p), box = $('#pages');
+        if (el && box) {
+          const y = el.getBoundingClientRect().top + b.y0 * pageScale(p);
+          const br = box.getBoundingClientRect();
+          glideTo(box, box.scrollTop + y - br.top - br.height / 3);
+        }
+        return;
+      }
+    }
+  }
+  const at = await placeOf(pos);
+  if (at) {
+    const ws = pageWords(at.pg), w = ws && ws[at.k];
+    if (w) scrollToPage(at.p, w.y0 * pageScale(at.p));
+  }
 }
 
 // ---------- the LaTeX around a place: commands' groups, environments ----------

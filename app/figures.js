@@ -417,7 +417,7 @@ function editFigure() {
     }
     dialog.close();
     if (mode() === 'doc' && PV.caret?.file === file) setCaret(view.state.selection.main.head, PV.caret.p);
-    else if (mode() === 'split') view.focus();
+    else if (mode() !== 'doc') view.focus();
   };
   display();
   dialog.showModal();
