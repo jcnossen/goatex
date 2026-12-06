@@ -1926,8 +1926,19 @@ function blockStops(pg, text, ws, al, sp, list, elements, formulas, generated) {
     const k = wordOfOp.get(op) ?? wordNear(pg, (x0 + x1) / 2, (y0 + y1) / 2);
     if (k < 0) return;
     const g = {k, v, x0, x1, y0, y1, so};
-    if (span) addInk(span, g, true);
+    if (span) { if (besideFormula(span, x0, x1)) addInk(span, g, true); }
     else G.push(g);
+  };
+  // (ink with no source of its own is the formula's only where it touches the formula's own glyphs
+  // across: a radical sign, a fraction bar, a big delimiter do; lineno's line number in the margin --
+  // TeX emits it between the line's text and the display that follows -- does not)
+  const besideFormula = (span, x0, x1) => {
+    const rows = byFormula.get(span);
+    if (!rows || !rows.size) return true;
+    let lo = Infinity, hi = -Infinity;
+    for (const r of rows.values()) { lo = Math.min(lo, r.x0); hi = Math.max(hi, r.x1); }
+    const pad = 6 * SP_PER_BP;
+    return x1 >= lo - pad && x0 <= hi + pad;
   };
   {
     let left = -1;
