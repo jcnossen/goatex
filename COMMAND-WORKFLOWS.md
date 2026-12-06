@@ -45,13 +45,20 @@ Each expression below has its own pointer and keyboard test. The browser points 
 - The page picker test types a backslash, enters each registered command, accepts it with Enter, compares the full resulting document and undoes the insertion. For citation and cross-reference commands it also chooses a key. Seven reference entries cover `\autoref`, `\eqref`, `\ref`, `\cref`, `\Cref`, `\pageref` and `\nameref`. The three citation entries are `\cite`, `\citep` and `\citet`. The fixture checks the fallback for a reference command when cleveref is absent. [Command picker](tests/command_picker.cjs)
 - Text symbol workflows exercise `\ldots`, `\dots`, `\S`, `\P`, `\dag`, `\ddag`, `\copyright`, `\textregistered`, `\texttrademark`, `\pounds`, `\textdegree`, `\textbullet`, `\textemdash`, `\textendash`, `\textasciitilde`, `\textbackslash`, `\textbar`, `\textless`, `\textgreater`, `\ss`, `\ae`, `\AE`, `\oe`, `\OE`, `\o`, `\O`, `\aa`, `\AA`, `\l`, `\L`, `\i`, `\LaTeX`, `\TeX`, `\today`, `\textperthousand`, `\textmu` and `\checkmark`. [Text symbol tests](tests/text_symbol_workflows.cjs)
 - The environment picker inserts `equation`, `equation*`, `align`, `align*`, `gather`, `itemize`, `enumerate`, `description`, `quote`, `center` and a user-defined theorem with matching end commands. [Environment insertion](tests/command_picker.cjs)
-- The standalone `$\sim$` fixture checks four distinct horizontal stops and vertical entry from both neighboring paragraphs. It also checks two neighboring math symbols, whole-command selection for `\cite{ref}` and `\citep[see][p.~4]{ref,other}`, preview and edit styling, literal dollars in comments and verbatim text, and creation of a new inline fraction with Alt+=. [Element regressions](tests/element_workflows.cjs)
+- The standalone `$\sim$` fixture checks whole-formula selection, exit to either exterior edge, and vertical entry from both neighboring paragraphs. It also checks two neighboring math symbols, whole-command selection for `\cite{ref}` and `\citep[see][p.~4]{ref,other}`, preview and edit styling, literal dollars in comments and verbatim text, and creation of a new inline fraction with Alt+=. [Element regressions](tests/element_workflows.cjs)
+- Whole-equation arrows are also exercised on adjacent inline formulas, hidden conditional source, long numbered equations and multiline alignments, with Shift selection and native character movement after Enter. [Keyboard regressions](tests/atomic_arrows.cjs)
 - Add reference searches Crossref without signing in. The online smoke test performs a title search, looks up a known DOI and reads back the BibTeX record from the local project. Classic BibTeX rendering and resolved citations have a separate offline fixture. [Crossref lookup](tests/reference_lookup.cjs) · [BibTeX rendering](tests/latex_authoring.cjs)
 
 - Reopening a citation keeps one editing caret. The browser test adds an uncited BibTeX entry by title, completes a partial citation key, selects a live OpenAlex suggestion, and verifies that the original citation notes and the project bibliography survive the change. Add reference also suggests titles as you type. Recent public searches are cached for the life of the tab. [Citation re-entry](tests/citation_reentry.cjs)
 - The boundary suite traverses generated headings, numbering and cross-references, attempts edits on generated text, and checks that nearby source-backed text remains editable. [Caret boundaries](tests/caret_boundaries.cjs)
 
 - Typing `\includegraphics{` in Document or Split can temporarily stop TeX. The browser test checks that previously typeset pages stay visible, completing the filename renders the graphic, and a subsequent successful edit can shorten the document. [Incomplete image commands](tests/incomplete_graphics.cjs)
+
+## Keyboard and page geometry
+
+- The independent keyboard matrix starts with an actual click on each of 14 rendered targets. It exercises Left, Right, Up, Down, Ctrl+Left, Ctrl+Right, Delete, Backspace and backslash in both Document and Split. Targets include a real PNG, the printed command in the Science placeholder, citations, both kinds of references, inline and display math, nested formatting, an escape, punctuation, generated text, a footnote, a list item and a table cell. The checks compare source bytes and visible caret or selection state, then reload the paper. [Keyboard matrix](tests/keyboard_elements.cjs)
+- The Springer Results fixture tests clicks 2, 35 and 90 CSS pixels after sentence punctuation, including a period after formatted text. Enter above its framed figure must shift the complete frame. A two-column article checks that opening a line in the left column leaves the neighboring text and centered page number in place. [Page hit testing and layout](tests/page_hit_layout.cjs)
+- The matrix covers shared interaction behavior by element family. The command, math, package and template inventories record the separately tested workflows for individual commands.
 
 ## Editing a paper across files and packages
 
@@ -72,6 +79,9 @@ Point `GOATEX_URL` at a running editor with browser TeX assets, and make the Pla
 
 ```sh
 node tests/command_picker.cjs
+node tests/keyboard_elements.cjs
+node tests/atomic_arrows.cjs
+node tests/page_hit_layout.cjs
 node tests/element_workflows.cjs
 node tests/math_workflows.cjs
 node tests/text_symbol_workflows.cjs

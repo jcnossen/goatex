@@ -101,7 +101,7 @@ function settle(page) {
   return page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
 }
 function state(page) {
-  return page.evaluate(()=>({o:PV.caret?.offset,p:PV.cd?.p,x:PV.cd?.x,v:PV.cd?.v,focus:document.activeElement?.id,gen:PV.caret?.generated && {x0:PV.caret.generated.x0,x1:PV.caret.generated.x1}}));
+  return page.evaluate(()=>({o:PV.caret?.offset,sel:selRange(),p:PV.cd?.p,x:PV.cd?.x,v:PV.cd?.v,focus:document.activeElement?.id,gen:PV.caret?.generated && {x0:PV.caret.generated.x0,x1:PV.caret.generated.x1}}));
 }
 function onWord(c,r) {
   const horizontal = c.x >= r.x0-65536 && c.x <= r.x1+65536;
@@ -109,7 +109,7 @@ function onWord(c,r) {
   const unit = c.gen && c.gen.x1>=r.x0 && c.gen.x0<=r.x1;
   return c.p===r.p && (horizontal||unit) && c.v>=r.y0-65536 && c.v<=r.y1+65536;
 }
-function identity(c) { return [c.o,c.p,Math.round(c.x/256),Math.round(c.v/256)].join('/'); }
+function identity(c) { return [c.o,c.sel?.join(','),c.p,Math.round(c.x/256),Math.round(c.v/256)].join('/'); }
 
 async function leaveWord(page,spec,key) {
   const r = await clickWord(page,spec);

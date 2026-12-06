@@ -97,6 +97,18 @@ async function insertOnPage(c,token,inside,letter) {
   const target=token.slice(0,inside)+letter+token.slice(inside);
   await out(c,'edited rendered word '+target,s=>word(s,target));
 }
+async function clickImage(page,index) {
+  const point=await page.evaluate(index=>{
+    const pg=pageNow(PV.hashes[1]), op=pg.ops.filter(o=>o.t==='i')[index];
+    const [a,b,c,d,tx,ty]=op.m || [1,0,0,1,0,0];
+    const x=op.h+op.w/2,y=op.v-op.ht/2,el=pgEl(1),scale=el.clientWidth/pg.w;
+    const cx=(a*x+c*y+tx)*scale,cy=(b*x+d*y+ty)*scale,sc=document.querySelector('#pages');
+    sc.scrollTop+=el.getBoundingClientRect().top+cy-sc.getBoundingClientRect().top-sc.clientHeight/2;
+    const rect=el.getBoundingClientRect();
+    return [rect.left+cx,rect.top+cy];
+  },index);
+  await page.mouse.click(...point);
+}
 async function reopened(c,verify) {
   await saved(c); await c.page.reload();
   await out(c,'the reopened document',verify);
@@ -192,6 +204,61 @@ Observer.`,
       await out(c,'2.4 times wider and taller graphic',resized);
       await insertOnPage(c,'Calibration',3,'X');
       await reopened(c,s=>resized(s) && word(s,'CalXibration'));
+    },
+  },
+  {
+    name:'graphicx repeated filename across included files',
+    pre:raw`\usepackage{graphicx}`,
+    files:{
+      'calibration.png':'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP4z8AAQQxwFgBB0gX7h/C5SAAAAABJRU5ErkJggg==',
+      'other.tex':Buffer.from(raw`Foreign \includegraphics[width=14pt]{calibration.png} endforeign.`).toString('base64'),
+    },
+    body:raw`First \includegraphics[width=28pt]{calibration.png} afterfirst.
+
+\input{other}`,
+    async run(c) {
+      const both=s=>s.images.length===2 && word(s,'endforeign');
+      await out(c,'two independently sized images in two source files',both);
+      await clickImage(c.page,1);
+      await c.page.keyboard.press('Delete');
+      assert.match(await c.page.locator('#pvnote').textContent(),/source.*image/i);
+      await saved(c);
+      await clickImage(c.page,0);
+      const atom=raw`\includegraphics[width=28pt]{calibration.png}`;
+      assert.equal(await c.page.evaluate(()=>docText().slice(...selRange())),atom);
+      await c.page.keyboard.press('Delete');
+      const original=c.source; c.source=original.replace(atom,'');
+      await saved(c);
+      await out(c,'only the included image remains',s=>s.images.length===1 && Math.abs(s.images[0].w/pt-14)<.15);
+      await c.page.keyboard.press('Control+z');
+      c.source=original;
+      await reopened(c,both);
+    },
+  },
+  {
+    name:'graphicx image-only page with no glyphs',
+    pre:raw`\usepackage{graphicx}\pagestyle{empty}`,
+    files:{'calibration.png':'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP4z8AAQQxwFgBB0gX7h/C5SAAAAABJRU5ErkJggg=='},
+    body:raw`\includegraphics[width=180pt]{calibration.png}`,
+    async run(c) {
+      const loaded=width=>s=>s.images.length===1 && !s.ink && Math.abs(s.images[0].w/pt/width-1)<.005;
+      await out(c,'large image on a page without glyphs',loaded(180));
+      await clickImage(c.page,0);
+      assert.equal(await c.page.evaluate(()=>docText().slice(...selRange())),this.body);
+      await c.page.keyboard.press('Enter');
+      const input=c.page.getByRole('textbox',{name:'LaTeX source'}), next=this.body.replace('180pt','140pt');
+      assert.equal(await input.inputValue(),this.body);
+      await input.press('Control+a'); await c.page.keyboard.insertText(next); await input.press('Enter');
+      c.source=c.source.replace(this.body,next);
+      await out(c,'rendered image width edited through its source box',loaded(140));
+      await saved(c);
+      await clickImage(c.page,0);
+      await c.page.keyboard.press('Backspace');
+      const original=c.source; c.source=original.replace(next,'');
+      await saved(c);
+      await c.page.keyboard.press('Control+z');
+      c.source=original;
+      await reopened(c,loaded(140));
     },
   },
   {

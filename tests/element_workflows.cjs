@@ -56,10 +56,11 @@ async function main() {
     await page.waitForFunction(() => LT.ready && PV.hashes[1] && pageNow(PV.hashes[1]), null, {timeout:120000});
     const sim = source.indexOf('\\sim'), simPoint = await point(page,'\\sim');
     const keyAt = async key => {
-      const previous = await page.evaluate(() => PV.caret.offset);
+      const state = () => [PV.caret.offset, selRange()];
+      const previous = await page.evaluate(state);
       await page.keyboard.press(key);
-      await page.waitForFunction(o => PV.caret.offset !== o, previous);
-      return page.evaluate(() => PV.caret.offset);
+      await page.waitForFunction(old => JSON.stringify([PV.caret.offset,selRange()]) !== JSON.stringify(old), previous);
+      return page.evaluate(state);
     };
     for (const token of ['\\sim','\\cite{ref}','\\LaTeX','\\alpha','\\beta','\\citep[see][p.~4]{ref,other}']) {
       const {x,y} = await point(page,token);
@@ -84,15 +85,17 @@ async function main() {
     }
 
     await page.evaluate(o => setCaret(o,1),source.indexOf('Before.')+7);
-    const right = [], left = [];
-    for (let i=0; i<6; i++) right.push(await keyAt('ArrowRight'));
-    for (let i=0; i<6; i++) left.push(await keyAt('ArrowLeft'));
-    assert.deepEqual(right.slice(0,4),[sim-1,sim,sim+4,sim+5]);
-    assert.deepEqual(left.slice(1,5),[sim+5,sim+4,sim,sim-1]);
+    const a=sim-1, b=sim+5, after=source.indexOf('After.'), beforeEnd=source.indexOf('Before.')+7;
+    assert.deepEqual(await keyAt('ArrowRight'),[b,[a,b]]);
+    assert.deepEqual(await keyAt('ArrowRight'),[b,null]);
+    assert.deepEqual(await keyAt('ArrowRight'),[after,null]);
+    assert.deepEqual(await keyAt('ArrowLeft'),[a,[a,b]]);
+    assert.deepEqual(await keyAt('ArrowLeft'),[a,null]);
+    assert.deepEqual(await keyAt('ArrowLeft'),[beforeEnd,null]);
     await page.evaluate(o => setCaret(o,1),source.indexOf('Before.'));
-    assert.equal(await keyAt('ArrowDown'),sim-1);
-    assert(await keyAt('ArrowDown') > sim+5);
-    assert.equal(await keyAt('ArrowUp'),sim-1);
+    assert.deepEqual(await keyAt('ArrowDown'),[b,[a,b]]);
+    assert((await keyAt('ArrowDown'))[0] >= after);
+    assert.deepEqual(await keyAt('ArrowUp'),[a,[a,b]]);
     await page.mouse.click(simPoint.x,simPoint.y);
     await page.waitForFunction(() => PV.fb?.view?.textContent === '\\sim');
     await page.keyboard.press('Enter');
