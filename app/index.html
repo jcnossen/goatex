@@ -186,8 +186,54 @@
   .gitmsg .askc + a, .gop .askc + a { margin-left:4px; }
   .gop .cfl a { cursor:pointer; text-decoration:underline; margin-right:6px; }
   .ws.nogit .git { display:none; }
+  .ws.nocmt .cmt { display:none; }
   .ws.nomarks .pg .marks { display:none; }
   .btn.tog.on { background:var(--sel); border-color:var(--accent); color:var(--accent); }
+  /* comments panel & page highlights (comments.js) */
+  .cmt { border-left:1px solid var(--line); display:flex; flex-direction:column; min-width:0; overflow:hidden; background:var(--bg); font-size:13px; }
+  .cmthead { display:flex; align-items:center; gap:6px; padding:10px 12px 6px; flex:none; }
+  .cmthead h3 { font-size:11.5px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:0; }
+  .cmthead .sp { flex:1; }
+  .cmtwho { padding:0 12px 6px; flex:none; font-size:12px; color:var(--muted); }
+  .cmtwho label { display:flex; align-items:center; gap:6px; }
+  .cmtwho input { flex:1; min-width:0; padding:3px 7px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); font:inherit; }
+  .cmtfilter { display:flex; gap:4px; padding:4px 12px 8px; border-bottom:1px solid var(--line); flex:none; }
+  .cmtfilter button { flex:1; padding:4px 6px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--muted); font:12px inherit; cursor:pointer; }
+  .cmtfilter button.on { background:var(--sel); border-color:var(--accent); color:var(--accent); font-weight:600; }
+  .cmtcomp { margin:10px 10px 4px; padding:9px; border:1px solid var(--accent); border-radius:8px; background:var(--card); flex:none; display:flex; flex-direction:column; gap:6px; }
+  .cmtcmeta { display:flex; flex-direction:column; gap:3px; }
+  .cmtcomp textarea, .cmtreplyform textarea { width:100%; box-sizing:border-box; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; resize:vertical; }
+  .cmtcbtns { display:flex; gap:6px; }
+  .cmtlist { flex:1; overflow:auto; padding:8px 10px 14px; display:flex; flex-direction:column; gap:8px; }
+  .cmtempty { padding:16px 6px; text-align:center; font-size:12.5px; }
+  .cmtcard { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:9px 10px; cursor:pointer; display:flex; flex-direction:column; gap:5px; }
+  .cmtcard:hover { border-color:var(--muted); }
+  .cmtcard.active { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+  .cmtcard.resolved { opacity:.72; }
+  .cmtbar { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; }
+  .cmtbar .sp { flex:1; }
+  .cmtauth { font-size:12.5px; font-weight:600; }
+  .cmttime { font-size:11.5px; }
+  .cmtloc { border:1px solid var(--line); background:var(--hover); color:var(--fg); border-radius:5px; padding:1px 6px; font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; cursor:pointer; }
+  .cmtloc:hover { border-color:var(--accent); color:var(--accent); }
+  .cmtquote { font-size:12px; color:var(--muted); border-left:2px solid #e0a800; padding:1px 0 1px 7px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .cmttext { white-space:pre-wrap; word-break:break-word; line-height:1.4; }
+  .cmtacts { display:flex; gap:10px; font-size:12px; }
+  .cmtlink { border:0; background:none; padding:0; color:var(--accent); cursor:pointer; font:inherit; }
+  .cmtlink:hover { text-decoration:underline; }
+  .cmtlink.danger { color:var(--muted); }
+  .cmtlink.danger:hover { color:var(--err); }
+  .cmtreplies { border-top:1px solid var(--line); padding-top:6px; margin-top:2px; display:flex; flex-direction:column; gap:6px; }
+  .cmtrep { padding-left:8px; border-left:2px solid var(--line); display:flex; flex-direction:column; gap:2px; }
+  .cmtreplyform { display:flex; gap:5px; align-items:flex-end; margin-top:2px; }
+  .cmtreplyform textarea { flex:1; min-height:28px; max-height:90px; font-size:12.5px; padding:4px 7px; }
+  .cmtbadge { display:inline-block; min-width:16px; padding:0 5px; border-radius:9px; background:var(--accent); color:#fff; font-size:11px; line-height:16px; text-align:center; font-weight:600; }
+  .pg .cmtlayer { position:absolute; left:0; top:0; right:0; bottom:0; pointer-events:none; z-index:2; }
+  .pg .cmthl { position:absolute; background:rgba(255,204,0,.28); border-bottom:1.5px solid rgba(217,145,0,.7); border-radius:2px; pointer-events:none; }
+  .pg .cmthl.active { background:rgba(255,193,7,.46); border-bottom-color:#c77700; }
+  .pg .cmthl.resolved { background:rgba(128,128,128,.16); border-bottom-color:rgba(128,128,128,.45); }
+  .pg .cmtpin { position:absolute; pointer-events:auto; z-index:4; min-width:18px; height:18px; padding:0 4px; border:1px solid #d49600; border-radius:9px; background:#fff6cc; color:#6b4700; font:600 10.5px/16px system-ui,sans-serif; cursor:pointer; box-shadow:0 1px 3px rgba(0,0,0,.15); }
+  .pg .cmtpin:hover, .pg .cmtpin.active { background:#ffcb2b; color:#1d1d1f; border-color:#b37400; }
   /* a project kept in this browser (localproj.js): its name renames on click; the file list takes drops */
   /* a phone (narrow screen): the page the screen's width; the file list (and the commits) a drawer
      over it, behind the Files (Git) button; Split: the source above the pages */
@@ -204,11 +250,12 @@
     .ribbon .stat { font-size:12px; }
     .narrowonly { display:flex !important; }
     .ws { position:relative; }
-    .ws .side, .ws .git { display:none; }
-    .ws.showside .side, .ws.showgit .git { display:block; position:absolute; top:0; bottom:0; z-index:30; background:var(--bg);
+    .ws .side, .ws .git, .ws .cmt { display:none; }
+    .ws.showside .side, .ws.showgit .git, .ws.showcmt .cmt { display:flex; position:absolute; top:0; bottom:0; z-index:30; background:var(--bg);
       width:min(82vw, 300px); box-shadow:0 4px 18px rgba(0,0,0,.25); }
+    .ws.showside .side, .ws.showgit .git { display:block; }
     .ws.showside .side { left:0; }
-    .ws.showgit .git { right:0; }
+    .ws.showgit .git, .ws.showcmt .cmt { right:0; }
     .ed { border-right:0; border-bottom:1px solid var(--line); }
     .gutter { display:none; }
     #pages { padding:8px; gap:10px; }
@@ -549,6 +596,7 @@ const S = {repo: null, info: null, file: null, view: null, doc: null, sending: f
 const BIN = /\.(png|jpe?g|gif|pdf|eps|svg|zip|gz|tar|ico|webp|tiff?|ps|mp4|mov)$/i;
 const ICON_REFERENCE = `<svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 25V7a3 3 0 0 1 3-3h14v11M7 25a3 3 0 0 1 3-3h5M7 25a3 3 0 0 0 3 3h7M12 9h8M12 13h6M24 18v10M19 23h10"/></svg>`;
 const ICON_FIGURE = `<svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="5" width="26" height="22" rx="2"/><circle cx="11" cy="12" r="2"/><path d="m4 24 8-8 5 5 4-6 7 9"/></svg>`;
+const ICON_COMMENT = `<svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7a2 2 0 0 1 2-2h18a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H13l-5 5v-5H7a2 2 0 0 1-2-2z"/><path d="M11 11h10M11 16h6"/></svg>`;
 const ICON_DOC = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="3" width="18" height="26" rx="2"/><path d="M11 9h10M11 13h10M11 17h10M11 21h6"/></svg>`;
 const ICON_FILES = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 8a2 2 0 0 1 2-2h7l3 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
 const narrow = () => window.matchMedia('(max-width: 700px)').matches;
@@ -590,6 +638,7 @@ function layout(file) {
   // ribbon, its files' tools and drops in the file list, its name renamed in the header)
   const local = LP.is(S.repo);
   const gitOn = !local && localStorage.getItem('gtxGit') !== '0';
+  const cmtOn = localStorage.getItem('gtxCmt') === '1';
   const marksOn = localStorage.getItem('gtxMarks') !== '0';   // (the marks of what changed on the pages)
   const m = withDoc ? mode() : 'split';
   $('#crumb').innerHTML = local ? LP.crumbHtml()
@@ -604,10 +653,12 @@ function layout(file) {
     <span class="sep"></span>` : ''}
     ${(withDoc || /\.bib$/i.test(file || '')) ? `<button class="vbtn" id="addref" type="button" title="Look up a paper and add it to the bibliography" disabled>${ICON_REFERENCE}Add reference</button>` : ''}
     ${withDoc && /\.tex$/i.test(file) ? `<button class="vbtn" id="editfig" type="button" title="Edit a figure caption and label" disabled>${ICON_FIGURE}Edit figure</button>` : ''}
+    ${file && !BIN.test(file) ? `<button class="vbtn" id="addcmt" type="button" title="Add a comment on selection or cursor (Ctrl+Alt+M)" disabled>${ICON_COMMENT}Comment</button>` : ''}
     <span class="stat basebar" id="pbase" style="display:none"></span>
     <span class="stat muted" id="pstat"></span>
     <span class="sp"></span>
     <span class="stat muted" id="estat"></span>
+    <button class="btn small tog ${cmtOn ? 'on' : ''}" id="ctog" type="button" aria-pressed="${cmtOn}" title="Show or hide the comments panel">Comments <span id="cmtbadge" class="cmtbadge" style="display:none"></span></button>
     ${local ? `<button class="btn small" id="lpzip" type="button" title="Download the project's files as a .zip">Download .zip</button>
     ${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser)">Download PDF</a>'
               : `<button class="btn small" type="button" disabled title="Open the document (its .tex file) to make its PDF">Download PDF</button>`}`
@@ -615,7 +666,7 @@ function layout(file) {
     ${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser; Shift-click: the server\'s PDF)">PDF</a>' : ''}
     <button class="btn small" id="gtog" title="Show or hide the commits panel">Git</button>`}
   </div>
-  <div class="ws ${withDoc ? '' : 'nopv'} ${m === 'doc' ? 'docview' : ''} ${gitOn ? '' : 'nogit'} ${marksOn || local ? '' : 'nomarks'}">
+  <div class="ws ${withDoc ? '' : 'nopv'} ${m === 'doc' ? 'docview' : ''} ${gitOn ? '' : 'nogit'} ${cmtOn ? '' : 'nocmt'} ${marksOn || local ? '' : 'nomarks'}">
     <nav class="side">${sideHtml(file)}</nav>
     <section class="ed">
       <div class="bar"><b>${esc(file || '')}</b></div>
@@ -623,6 +674,7 @@ function layout(file) {
     </section>
     ${withDoc ? `<section class="pv"><div class="gutter" id="gutter" title="Drag to resize; double-click to reset"></div>
       <div id="pages" tabindex="0"></div></section>` : ''}
+    <aside class="cmt" id="cmtpanel"></aside>
     ${local ? '' : `<aside class="git">
       <div id="gop" class="gop" style="display:none"></div>
       <h3>Changes <span id="gchg" class="muted"></span></h3>
@@ -647,7 +699,7 @@ function layout(file) {
   if (!local) {
     $('#gtog').onclick = () => {
       const ws = $('.ws');
-      if (narrow()) { ws.classList.remove('showside'); ws.classList.toggle('showgit'); return; }
+      if (narrow()) { ws.classList.remove('showside', 'showcmt'); ws.classList.toggle('showgit'); return; }
       ws.classList.toggle('nogit');
       localStorage.setItem('gtxGit', ws.classList.contains('nogit') ? '0' : '1');
       applyCols(); if ($('#pages')) pvRelayout();
@@ -661,17 +713,19 @@ function layout(file) {
     $('#gbranch').onclick = branchMenu;
     gitRefresh(true);
   }
-  $('#vfiles').onclick = () => { const ws = $('.ws'); ws.classList.remove('showgit'); ws.classList.toggle('showside'); };
+  if ($('#ctog')) $('#ctog').onclick = () => { if (typeof Comments !== 'undefined') Comments.openPanel(); };
+  $('#vfiles').onclick = () => { const ws = $('.ws'); ws.classList.remove('showgit', 'showcmt'); ws.classList.toggle('showside'); };
   // (a drawer closes on a tap beside it)
-  $('.ws').addEventListener('pointerdown', (e) => { if (narrow() && !e.target.closest('.side, .git')) $('.ws').classList.remove('showside', 'showgit'); });
+  $('.ws').addEventListener('pointerdown', (e) => { if (narrow() && !e.target.closest('.side, .git, .cmt')) $('.ws').classList.remove('showside', 'showgit', 'showcmt'); });
   applyCols();
   bindSide();
+  if (typeof Comments !== 'undefined') { Comments.load(S.repo); Comments.render(true); }
   if (file) loadFile(file, mainDoc);
 }
 
 // the file list: the documents, then the other files (file: the open one)
 function sideHtml(file) {
-  const local = LP.is(S.repo), others = S.info.files.filter(f => !docs().includes(f));
+  const local = LP.is(S.repo), others = S.info.files.filter(f => !docs().includes(f) && !f.startsWith('.goatex/'));
   return `
       <h3>Documents</h3>
       ${docs().length ? docs().map(f => `<div class="f doc ${f === file ? 'cur' : ''}" data-f="${esc(f)}" title="${esc(f)}">${esc(f)}</div>`).join('')
@@ -713,12 +767,13 @@ function applyCols(r) {
   const cols = ['230px'];
   if (!docview) cols.push(pv ? `minmax(0,${r}fr)` : 'minmax(0,1fr)');
   if (pv) cols.push(docview ? 'minmax(0,1fr)' : `minmax(0,${1 - r}fr)`);
+  if (!ws.classList.contains('nocmt')) cols.push('280px');
   if (!ws.classList.contains('nogit')) cols.push('270px');
   ws.style.gridTemplateColumns = cols.join(' ');
 }
 { const mq = window.matchMedia('(max-width: 700px)'), f = () => {
     const ws = $('.ws'); if (!ws) return;
-    ws.classList.remove('showside', 'showgit'); applyCols(); if ($('#pages')) pvRelayout();
+    ws.classList.remove('showside', 'showgit', 'showcmt'); applyCols(); if ($('#pages')) pvRelayout();
   };
   mq.addEventListener ? mq.addEventListener('change', f) : mq.addListener(f); }
 function bindGutter() {
@@ -755,7 +810,7 @@ async function loadFile(file, mainDoc) {
                 CM.keymap.of([CM.indentWithTab, {key: 'Mod-Shift-z', run: CM.redo, preventDefault: true}]), CM.EditorView.lineWrapping,
                 CM.EditorView.domEventHandlers({paste: e => FigurePaste.handle(e, false)}),
                 CM.EditorView.updateListener.of(u => {
-                  if (u.docChanged) { FigurePaste.mapped(u); changed(u); }
+                  if (u.docChanged) { FigurePaste.mapped(u); if (typeof Comments !== 'undefined') Comments.mapped(u); changed(u); }
                   else if (u.selectionSet) cursorMoved();
                 })];
   // the LaTeX highlighting only while the source pane shows (in the page view it would be
@@ -788,6 +843,8 @@ async function loadFile(file, mainDoc) {
   S.view = new CM.EditorView({state: CM.EditorState.create({doc: content, extensions: exts}), dispatchTransactions:dispatchFigureHistory, parent: $('#cm')});
   if ($('#editfig')) { $('#editfig').disabled = false; $('#editfig').onclick = editFigure; }
   if ($('#addref')) { $('#addref').disabled = false; $('#addref').onclick = References.open; }
+  if ($('#addcmt')) { $('#addcmt').disabled = false; $('#addcmt').onclick = () => { if (typeof Comments !== 'undefined') Comments.startNew(); }; }
+  if (typeof Comments !== 'undefined') Comments.onFileLoaded(file, content);
   if (content !== r.d.content) S.lastSent = undefined;
   pvLoadHead();   // to underline what changed since the last commit
   if (!withDoc || mode() === 'split') S.view.focus();
@@ -824,6 +881,7 @@ async function saveFile() {
 // (unsaved text here: its save merges both)
 let watchBusy = false;
 async function watchFile() {
+  if (typeof Comments !== 'undefined' && !document.hidden) Comments.watch();
   if (watchBusy || document.hidden || !S.repo || !S.file || !S.view || figureSaving || BIN.test(S.file)) return;
   const repo = S.repo, file = S.file, k = repo + ':' + file;
   const previousBase = LT.base[k];
@@ -1030,6 +1088,7 @@ document.addEventListener('keydown', (e) => {
   (async () => {
     if (S.saveT) { clearTimeout(S.saveT); S.saveT = null; if (S.file) await saveFile(); }
     if (LT.unsaved) { clearTimeout(LT.saveT); LT.save(); }
+    if (typeof Comments !== 'undefined') await Comments.flush();
     for (let i = 0; i < 40 && (LT.saving || LT.unsaved || S.sending || S.pending); i++) await new Promise((r) => setTimeout(r, 100));
     const ok = !LT.unsaved && !LT.saving;
     savedMark(ok ? (LP.is(S.repo) ? 'Saved in this browser' : 'Saved') : 'Not saved yet: kept in this browser, saved when the server is reached', ok);
@@ -1194,6 +1253,7 @@ async function gitSwitch(branch, create) {
 async function gitFlush() {
   if (S.saveT) { clearTimeout(S.saveT); S.saveT = null; if (S.view && S.file) await saveFile(); }
   if (LT.unsaved) { clearTimeout(LT.saveT); LT.save(); }
+  if (typeof Comments !== 'undefined') await Comments.flush();
   for (let i = 0; i < 40 && (S.sending || S.pending || LT.saving || LT.unsaved); i++) await new Promise(r => setTimeout(r, 150));
 }
 // a merge or rebase left half done (by Claude, or git on the server): what, the files in conflict,
@@ -1262,6 +1322,7 @@ async function refreshProject(doc) {
   const o = await api('/api/open', {repo});
   if (S.repo !== repo) return;
   if (o.ok) { S.info = o.d; if ($('.side')) { $('.side').innerHTML = sideHtml(S.file); bindSide(); } }
+  if (typeof Comments !== 'undefined') Comments.load(repo);
   let same = true;   // (the open file's text unchanged: the caret can stay where it is)
   if (file && S.file === file && S.view && !BIN.test(file)) {
     const k = repo + ':' + file;
@@ -1310,6 +1371,7 @@ window.addEventListener('load', start);
 <script src="/static/references.js"></script>
 <script src="/static/localtex.js"></script>
 <script src="/static/conflicts.js"></script>
+<script src="/static/comments.js"></script>
 <script src="/static/agentview.js"></script>
 </body>
 </html>

@@ -1125,6 +1125,7 @@ function drawMarks(p, pg) {
   if (PV.fb && PV.fb.p === p && PV.fb.place) PV.fb.place(false);
   const cs = typeof cfNow === 'function' ? cfNow() : [];
   if (pg && (cs.length || el.querySelector('.cfl'))) cfDrawPage(p, pg, el, pageWords(pg), alignPage(pg), el.clientWidth / pg.w);
+  if (pg && typeof Comments !== 'undefined') Comments.drawPage(p, pg, el, pageWords(pg), alignPage(pg), el.clientWidth / pg.w);
   const chg = PV.chg && PV.chg.for === PV.tokText ? PV.chg.map : (scheduleChanges(), null);
   let box = el.querySelector('.marks');
   if (!pg || !chg || !chg.size) { if (box && box.firstChild) box.textContent = ''; return; }
