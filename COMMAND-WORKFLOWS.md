@@ -62,7 +62,7 @@ Each expression below has its own pointer and keyboard test. The browser points 
 
 ## Templates and limits
 
-Article, Two-column, Preprint, Beamer, Letter, Optica, Science, Springer and PNAS each go through New paper, a Split edit inserting `\textit{Quasar}`, rendering, saving and reopening. The templates also exercise `\address`, `\affil`, `\and`, `\bigskip`, `\closing`, `\columnwidth`, `\normalsize`, `\onehalfspacing`, `\opening`, `\parbox`, `\signature`, `\string`, `\textwidth`, `\thanks`, `\titlepage` and `\usetheme`, along with the `letter` environment. These checks cover each shipped template as a whole. [Template tests](tests/template_workflows.cjs)
+Article, Two-column, Preprint, Beamer, Letter, Optica, Science, Springer, PNAS, MNRAS, Scientific Reports and PLOS ONE each go through New paper, a Split edit inserting `\textit{Quasar}`, rendering, saving and reopening. The templates also exercise `\address`, `\affil`, `\and`, `\bigskip`, `\closing`, `\columnwidth`, `\normalsize`, `\onehalfspacing`, `\opening`, `\parbox`, `\signature`, `\string`, `\textwidth`, `\thanks`, `\titlepage` and `\usetheme`, along with the `letter` environment. These checks cover each shipped template as a whole. [Template tests](tests/template_workflows.cjs)
 
 The inventory covers the named commands, environments, templates and editing routes. TeX supports arbitrary package and user-defined commands. A custom macro is exercised in the multifile fixture. External toolchains such as Biber, shell-escape workflows and XeLaTeX/LuaLaTeX require separate integration tests.
 

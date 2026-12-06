@@ -572,6 +572,127 @@ Data will be made available on request.
 
 \end{document}
 `, 'references.bib': LP_BIB}},
+  mnras: {label: 'Monthly Notices of the Royal Astronomical Society', note: 'MNRAS class, astronomy keywords and author-year citations', group: 'journal', files: {'main.tex': String.raw`% MNRAS manuscript. Author instructions:
+% https://academic.oup.com/mnras/pages/General_Instructions
+\documentclass[fleqn,usenatbib]{mnras}
+\usepackage{graphicx}
+\title[Short title]{Title of the paper}
+\author[A. Author]{A. Author\\Institution, City, Country}
+\date{}
+\begin{document}
+\maketitle
+\begin{abstract}
+A short summary of the observations, analysis and principal finding.
+\end{abstract}
+\begin{keywords}
+methods: data analysis -- techniques: photometric
+\end{keywords}
+
+\section{Introduction}
+Introduce the astronomical question. An example citation is \citet{shannon1948}.
+
+\section{Observations and methods}
+Describe the sample, observing conditions and analysis.
+
+\section{Results}
+Present the measurements and their uncertainties.
+
+\section{Discussion and conclusions}
+Explain what the measurements imply.
+
+\section*{Acknowledgements}
+Credit the facilities, funding and contributors.
+
+\section*{Data availability}
+Give the archive and persistent identifiers for the observations and code.
+
+\bibliographystyle{mnras}
+\bibliography{references}
+\end{document}
+`, 'references.bib': LP_BIB}},
+
+  scientificreports: {label: 'Scientific Reports', note: 'Article-class manuscript starter with Nature-style references', group: 'journal', files: {'main.tex': String.raw`% GOATeX drafting starter using the standard article class.
+% Journal guidance and the recommended Springer Nature submission template:
+% https://www.nature.com/srep/author-instructions/submission-guidelines
+\documentclass[11pt]{article}
+\usepackage{graphicx}
+\usepackage[superscript]{cite}
+\title{Title of the paper}
+\author{A. Author\\Institution, City, Country}
+\date{}
+\begin{document}
+\maketitle
+\begin{abstract}
+A short summary of the question, approach and main result.
+\end{abstract}
+
+\section*{Introduction}
+Explain the question and its context. An example citation follows\cite{maiman1960}.
+
+\section*{Results}
+Present the findings.
+
+\section*{Discussion}
+Explain the implications and limitations.
+
+\section*{Methods}
+Describe how the work can be reproduced.
+
+\section*{Data availability}
+State where the underlying data can be accessed.
+
+\bibliographystyle{naturemag}
+\bibliography{references}
+
+\section*{Author contributions}
+Describe each author's contribution.
+
+\section*{Competing interests}
+Disclose any competing interests.
+\end{document}
+`, 'references.bib': LP_BIB}},
+
+  plosone: {label: 'PLOS ONE', note: 'Article-class manuscript starter with numbered lines and Vancouver references', group: 'journal', files: {'main.tex': String.raw`% GOATeX drafting starter using the standard article class.
+% For the publisher's submission template and bibliography files, see:
+% https://journals.plos.org/plosone/s/latex
+\documentclass[12pt]{article}
+\usepackage{setspace}
+\usepackage{lineno}
+\usepackage{graphicx}
+\title{Title of the paper}
+\author{A. Author\\Institution, City, Country}
+\date{}
+\begin{document}
+\doublespacing
+\maketitle
+\linenumbers
+\begin{abstract}
+A short summary of the objective, methods, results and conclusions.
+\end{abstract}
+
+\section*{Introduction}
+Describe the problem and earlier work \cite{maiman1960}.
+
+\section*{Materials and methods}
+Describe the study design, materials and analysis.
+
+\section*{Results}
+Report the findings.
+
+\section*{Discussion}
+Interpret the findings and their limitations.
+
+\section*{Acknowledgments}
+Credit contributors who are not listed as authors.
+
+\bibliographystyle{vancouver}
+\bibliography{references}
+
+\section*{Supporting information}
+List the titles and captions for accompanying files.
+\end{document}
+`, 'references.bib': LP_BIB}},
+
   springer: {label: 'Springer Nature', note: 'Springer Nature journals: one column, declarations, numbered references', group: 'journal', files: {'main.tex': String.raw`% An article for Springer Nature's journals, laid out after their submission guidelines on the
 % standard article class (Springer Nature's own LaTeX template is not included). The
 % declarations at the end are required by most of their journals.

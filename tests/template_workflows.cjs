@@ -13,7 +13,7 @@ async function rendered(page) {
   await page.waitForFunction(() => LT.ready && PV.hashes[1] && pageNow(PV.hashes[1]) &&
     pageWords(pageNow(PV.hashes[1])).some(w => w.n.length > 1), null, {timeout});
 }
-async function renderedMarker(page) {
+async function renderedWord(page, word) {
   await waitForBrowserCheck(page, async mark => {
     for (const hash of PV.hashes.slice(1)) {
       if (!hash) continue;
@@ -21,7 +21,7 @@ async function renderedMarker(page) {
       if (pg && pageWords(pg).some(w => w.n === mark)) return true;
     }
     return false;
-  }, marker.toLowerCase(), {timeout, polling: 300});
+  }, word.toLowerCase(), {timeout, polling: 300});
 }
 async function run(context, template) {
   const page = await context.newPage();
@@ -50,7 +50,7 @@ async function run(context, template) {
     await page.keyboard.insertText(insertion);
     assert.equal(await page.evaluate(() => docText()), expected);
     step = 'render and save';
-    await renderedMarker(page);
+    await renderedWord(page, marker);
     await waitForBrowserCheck(page, async expected => {
       const file = await LP.readFile(LP.cur.id, 'main.tex');
       return file && new TextDecoder().decode(file) === expected;
@@ -59,10 +59,16 @@ async function run(context, template) {
     await page.reload();
     await rendered(page);
     assert.equal(await page.evaluate(() => docText()), expected);
-    await renderedMarker(page);
+    await renderedWord(page, marker);
+    const journalWord = {mnras:'Bell', scientificreports:'Nature', plosone:'Nature'}[template];
+    if (journalWord) {
+      step = 'typeset the cited bibliography entry after reload';
+      await renderedWord(page, journalWord);
+    }
     console.log('PASS', template, 'open -> render -> Split source edit -> rendered edit -> stored file -> reload');
   } catch (e) {
-    const status = await page.locator('#estat').textContent({timeout:1500}).catch(()=>'');
+    const status = await page.evaluate(() => [document.querySelector('#pstat')?.textContent,
+      document.querySelector('#estat')?.textContent, typeof LT !== 'undefined' && LT.diagnostic].filter(Boolean).join(' / ')).catch(()=>'');
     throw Error(template+' at '+step+': '+e.message+' ('+status+')');
   } finally { await page.close(); }
 }
@@ -74,9 +80,10 @@ async function run(context, template) {
     const home = await context.newPage();
     await home.goto(url.href);
     await home.locator('#lpnew').click();
-    const keys = await home.locator('input[name=lpt]').evaluateAll(els => els.map(e=>e.value));
+    const offered = await home.locator('input[name=lpt]').evaluateAll(els => els.map(e=>e.value));
     await home.close();
-    assert(keys.length > 0);
+    const keys = process.argv.length > 2 ? process.argv.slice(2) : offered;
+    for (const key of [...keys, 'mnras', 'scientificreports', 'plosone']) assert(offered.includes(key), key + ' missing from New paper');
     const failures = [];
     for (const key of keys) {
       try { await run(context, key); }
