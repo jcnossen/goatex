@@ -1207,7 +1207,7 @@ async function pvOnView(v) {
   const complete = v.kind === 'done' && !v.status && !v.stale;
   const n = complete ? hs.length : Math.max(PV.pages, hs.length);
   const prevN = PV.pages, rebuild = n !== prevN;
-  const changed = [], prevPg = {};
+  const changed = [], srcNew = [], prevPg = {};
   for (let p = 1; p <= hs.length; p++) prevPg[p] = pageNow(PV.hashes[p]);
   // a view of older text (edits were made since it was asked for): pages showing a prediction
   // of the newer text keep it; otherwise TeX's page replaces the prediction
@@ -1219,7 +1219,14 @@ async function pvOnView(v) {
     // (and the open file's text that run read, which the positions are in: srcPg)
     // (tex: the text TeX read, when it was not the editor's -- conflict markers commented out, the
     // same length in UTF-16, not always in bytes: its own byte offsets)
-    (PV.srct = PV.srct || [])[p] = v.srcb && v.srcPath && v.text !== undefined ? {text: v.text, tex: v.tex, path: v.srcPath, b: v.srcb[p - 1]} : null;
+    const was = (PV.srct = PV.srct || [])[p];
+    PV.srct[p] = v.srcb && v.srcPath && v.text !== undefined ? {text: v.text, tex: v.tex, path: v.srcPath, b: v.srcb[p - 1]} : null;
+    // (a page's source positions coming after the page itself -- TeX's page first, then the run's
+    // text: the same hash --: its stops change, the caret on it is placed again; else a caret drawn
+    // without them stays where the text before a new formula ended, $\alpha$ typed in a title)
+    const now = PV.srct[p];
+    const same = !was ? !now : !!now && was.b === now.b && was.text === now.text && was.path === now.path;
+    if (!same && !v.stale && !changed.includes(p)) srcNew.push(p);
   }
   if (!v.stale) {
     for (const p in PV.pred) if (PV.hashes[p] !== PV.pred[p]) delete DL[PV.pred[p]];
@@ -1230,10 +1237,10 @@ async function pvOnView(v) {
   if (rebuild && !pvResizePages(prevN, n)) { /* pvBuild rebuilt all pages */ }
   else await Promise.all(changed.filter(visible).map(p => drawPage(p, false, sameOutside(prevPg[p], pageNow(PV.hashes[p])))));
   // the caret moves with the page it is on: one update per edit (none while more are coming)
-  if (PV.caret && (PV.caretStale || (PV.cd && changed.includes(PV.cd.p))) && !S.pending && !S.sending) {
+  if (PV.caret && (PV.caretStale || (PV.cd && (changed.includes(PV.cd.p) || srcNew.includes(PV.cd.p)))) && !S.pending && !S.sending) {
     PV.caretStale = false; drawCaret(false);
   }
-  if (PV.anchor !== null && changed.length) drawSelection();
+  if (PV.anchor !== null && (changed.length || srcNew.length)) drawSelection();
 }
 
 // TeX's own lines of the edited paragraph, before its page is done (texworker 'para'): drawn
