@@ -1,6 +1,6 @@
 // Rename through the visible dialog, then undo and redo across the active paper's linked TeX files.
 const assert=require('node:assert/strict');
-const {waitForBrowserCheck}=require('./browser_check.cjs');
+const {waitForBrowserCheck,openSideFile}=require('./browser_check.cjs');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const url=process.env.GOATEX_URL||'http://localhost:8000';
 const oldKey='fig:panel',newKey='fig:coast',control='fig:panel-wide';
@@ -57,7 +57,7 @@ async function check(browser,inChapter){
     await page.waitForFunction(()=>LT.ready&&LT.coldDone&&pageNow(PV.hashes[1]),null,{timeout:120000});
     await numbers(page);
     if(inChapter){
-      await page.locator('#vsplit').click();await page.locator('.side [data-f="parts/section.tex"]').click();
+      await page.locator('#vsplit').click();await openSideFile(page,'parts/section.tex');
       await page.waitForFunction(()=>S.file==='parts/section.tex'&&docText().startsWith('ChildTarget'));
       await page.locator('.cm-line').filter({hasText:'ChildTarget'}).click();
     }else{
@@ -80,7 +80,7 @@ async function check(browser,inChapter){
     if(!inChapter){
       const otherTab=await context.newPage();await otherTab.goto(page.url());
       await otherTab.waitForFunction(()=>S.doc==='main.tex'&&LT.ready);
-      await otherTab.locator('#vsplit').click();await otherTab.locator('.side [data-f="parts/inner.tex"]').click();
+      await otherTab.locator('#vsplit').click();await openSideFile(otherTab,'parts/inner.tex');
       await otherTab.waitForFunction(()=>S.file==='parts/inner.tex'&&docText().startsWith('NestedTarget'));
       await otherTab.locator('.cm-line').filter({hasText:'NestedTarget'}).click();await otherTab.keyboard.press('Control+End');
       await otherTab.keyboard.press('Enter');await otherTab.keyboard.insertText('External edit.');
@@ -99,8 +99,8 @@ async function check(browser,inChapter){
     if(inChapter){
       const second=await context.newPage();await second.goto(page.url());
       await second.waitForFunction(()=>S.doc==='main.tex'&&LT.ready);
-      await second.locator('.side [data-f="other.tex"]').click();await second.waitForFunction(()=>S.doc==='other.tex'&&LT.ready);
-      for(const tab of [second,page])await tab.locator('.side [data-f="shared.tex"]').click();
+      await openSideFile(second,'other.tex');await second.waitForFunction(()=>S.doc==='other.tex'&&LT.ready);
+      for(const tab of [second,page])await openSideFile(tab,'shared.tex');
       await Promise.all([second.reload(),page.reload()]);
       for(const [tab,doc] of [[second,'other.tex'],[page,'main.tex']]){
         await tab.waitForFunction(doc=>S.file==='shared.tex'&&S.doc===doc&&LT.ready,doc,{timeout:120000});

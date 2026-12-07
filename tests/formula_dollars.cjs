@@ -1,7 +1,7 @@
 // Browser regression for creating math from a page caret and finishing with the matching dollars.
 // GOATEX_URL=http://localhost:8000 PLAYWRIGHT_MODULE=playwright node tests/formula_dollars.cjs
 const assert = require('node:assert/strict');
-const {waitForBrowserCheck} = require('./browser_check.cjs');
+const {waitForBrowserCheck, openSideFile} = require('./browser_check.cjs');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 // Click the last glyph of the word instead of assigning PV.caret directly: setCaret
@@ -91,11 +91,11 @@ async function main() {
     }, {main,preamble,chapter,childPath});
     await page.waitForFunction(doc => S.file === 'main.tex' && LT.ready && LT.coldDone && PV.srct[1]?.text === doc,main);
     assert.equal(await page.evaluate(() => envHere(docText(),docText().indexOf('preamble'))),false);
-    await page.locator('.side [data-f="preamble.tex"]').click();
+    await openSideFile(page, 'preamble.tex');
     await page.waitForFunction(([file, source]) => S.file === file && S.view && docText() === source, ['preamble.tex', preamble]);
     await clickAfterWord(page,'Titleword',preamble.indexOf('Titleword') + 9);
     assert.equal(await page.evaluate(() => envHere(docText(),PV.caret.offset)),false,'Preamble title metadata');
-    await page.locator('.side [data-f="chapters/one.tex"]').click();
+    await openSideFile(page, childPath);
     await page.waitForFunction(([file, source]) => S.file === file && S.view && docText() === source, [childPath, chapter]);
     const marker = 'Chapterword', at = chapter.indexOf(marker) + marker.length;
     await clickAfterWord(page,marker,at);

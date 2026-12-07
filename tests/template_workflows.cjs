@@ -1,5 +1,7 @@
 // Run against a local GOATeX instance with Playwright and its Chromium browser installed.
 // Usage: GOATEX_URL=http://127.0.0.1:8080 node tests/template_workflows.cjs
+// The APS, AIP, IEEE and Elsevier templates need a TeX server that serves the site's added
+// TeX tree (TEXMFLOCAL: REVTeX, IEEEtran, elsarticle); an older one reports the class missing.
 const assert = require('node:assert/strict');
 const {waitForBrowserCheck} = require('./browser_check.cjs');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
