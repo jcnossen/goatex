@@ -194,6 +194,10 @@
   @media (pointer: coarse) { #pvmenu .k { display:none; } }   /* (no keyboard shortcuts on a phone) */
   #pvmenu .it .k { margin-left:auto; padding-left:28px; color:var(--muted); font-weight:400; }
   #pvmenu .sep { height:1px; background:var(--line); margin:4px 6px; }
+  #pvmenu .it .arr { margin-left:auto; padding-left:28px; color:var(--muted); font-weight:400; }
+  #pvmenu .it.has[aria-expanded="true"] { background:var(--sel); }
+  #pvmenu .subm { display:none; position:absolute; min-width:180px; background:var(--card); color:var(--fg); border:1px solid var(--line);
+                  border-radius:8px; padding:4px; box-shadow:0 6px 20px rgba(0,0,0,.22); }
   #pvmenu .sub { padding:4px 10px 6px; color:var(--muted); font-size:12.5px; }
   @keyframes blink { 50% { opacity:0; } }
   .gutter { position:absolute; left:-4px; top:0; bottom:0; width:8px; cursor:col-resize; z-index:10; }

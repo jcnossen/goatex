@@ -3349,7 +3349,7 @@ async function contextMenu(e) {
   m.innerHTML = (H ? item('revert', 'Undo this change', true) + `<div class="sub">${showOld(H)}</div><div class="sep"></div>` : '') +
     item('cut', 'Cut', !!r, 'X') + item('copy', 'Copy', !!r, 'C') + item('paste', 'Paste', on, 'V') + '<div class="sep"></div>' +
     item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A') +
-    '<div class="sep"></div>' + item('ref', 'Insert reference…', on && !!PV.cd) + insertItems(item, on) + styleItems(item, on);
+    '<div class="sep"></div>' + insertItems(item, on) + commentItem(item, on) + styleItems(item, on);
   document.body.appendChild(m);
   const w = m.offsetWidth, h = m.offsetHeight, my = e.menuY != null ? e.menuY : e.clientY;   // (by touch: under the finger's word)
   Object.assign(m.style, {left: Math.max(4, Math.min(e.clientX, innerWidth - w - 4)) + 'px',
@@ -3357,18 +3357,57 @@ async function contextMenu(e) {
   if (!e.touch) m.focus({preventScroll: true});   // (by touch: the keyboard field keeps it -- typing replaces the selection)
   m.addEventListener('keydown', menuKey);
   m.addEventListener('contextmenu', (ev) => ev.preventDefault());
-  m.addEventListener('mousemove', (ev) => { const it = ev.target.closest('.it:not(.off)'); if (it && document.activeElement !== it) it.focus({preventScroll: true}); });
-  m.addEventListener('click', (ev) => { const it = ev.target.closest('.it:not(.off)'); if (it) menuDo(it.dataset.a, e, c, at); });
+  // (the pointer over an item: it has the focus; over Insert, its submenu opens -- over another item, it closes)
+  m.addEventListener('mousemove', (ev) => {
+    const it = ev.target.closest('.it'); if (!it) return;
+    if (!it.classList.contains('has') && !it.closest('.subm')) subClose(m);   // (a greyed-out one too)
+    if (it.classList.contains('off')) return;
+    if (document.activeElement !== it) it.focus({preventScroll: true});
+    if (it.classList.contains('has')) subOpen(it, false);
+  });
+  m.addEventListener('click', (ev) => {
+    const it = ev.target.closest('.it:not(.off)'); if (!it) return;
+    if (it.classList.contains('has')) { subOpen(it, true); return; }   // (by touch, or a click: the submenu, its first item focused)
+    menuDo(it.dataset.a, e, c, at);
+  });
 }
 
-// the menu's styles for the paragraph at the caret: Section, Subsection, Subsubsection, Normal text
-// (a slide's text: Slide title) -- the one it has now marked, those it cannot have off
-// the menu's equation and lists: where the caret (the selection) can have them
+// the menu's Insert submenu: a reference, an equation, a list -- where the caret (the selection) can
+// have them; Insert itself off when none can be
 function insertItems(item, on) {
   const text = on && PV.caret.file === S.file ? docText() : null, r = text ? selRange() : null, o = PV.caret ? PV.caret.offset : 0;
+  const ref = on && !!PV.cd;
   const eq = !!text && !!PV.cd && envOk(text, r ? r[0] : o) && !(r && !selOk(text, r[0], r[1]));
   const ls = !!text && !!listTarget(text, r ? r[0] : o, r ? r[1] : o);
-  return item('eq', 'Insert equation', eq) + item('ul', 'Bulleted list', ls) + item('ol', 'Numbered list', ls);
+  const any = ref || eq || ls;
+  return `<div class="it has${any ? '' : ' off'}" role="menuitem" data-a="insert" aria-haspopup="menu" aria-expanded="false"${any ? ' tabindex="-1"' : ' aria-disabled="true"'}>` +
+    `Insert<span class="arr">▸</span><div class="subm" role="menu">` +
+    item('ref', 'Reference…', ref) + item('eq', 'Equation', eq) + item('ul', 'Bulleted list', ls) + item('ol', 'Numbered list', ls) + '</div></div>';
+}
+// the submenu beside its item: to the right, or to the left where the window has no room for it
+function subOpen(it, focus) {
+  const m = it.closest('#pvmenu'), s = it.querySelector('.subm');
+  if (it.getAttribute('aria-expanded') !== 'true') {
+    subClose(m);
+    it.setAttribute('aria-expanded', 'true');
+    s.style.display = 'block';
+    const ir = it.getBoundingClientRect(), mr = m.getBoundingClientRect(), w = s.offsetWidth, h = s.offsetHeight;
+    const left = mr.right + w + 2 <= innerWidth - 4 ? mr.width - 4 : -w + 4;
+    s.style.left = left + 'px';
+    s.style.top = Math.max(4 - mr.top, Math.min(ir.top - mr.top - 5, innerHeight - 4 - h - mr.top)) + 'px';
+  }
+  if (focus) { const f = s.querySelector('.it:not(.off)'); if (f) f.focus({preventScroll: true}); }
+}
+function subClose(m) {
+  for (const it of m.querySelectorAll('.it.has[aria-expanded="true"]')) {
+    it.setAttribute('aria-expanded', 'false');
+    it.querySelector('.subm').style.display = 'none';
+  }
+}
+// the menu's Add comment: only while the comments are shown (the Comments button on)
+function commentItem(item, on) {
+  if (typeof Comments === 'undefined' || !Comments.shown()) return '';
+  return item('comment', 'Add comment', on && !!S.file, MODK === '⌘' ? '⌥M' : 'Alt+M');
 }
 function styleItems(item, on) {
   const t = on ? styleTarget(docText(), PV.caret.offset, selRange()) : null;
@@ -3379,9 +3418,15 @@ function styleItems(item, on) {
   return '<div class="sep"></div>' + one(1, 'Section') + one(2, 'Subsection') + one(3, 'Subsubsection') + one(0, 'Normal text');
 }
 
-// the menu by keyboard: arrows (Home, End) choose, Enter or Space does it, Escape or Tab closes it
+// the menu by keyboard: arrows (Home, End) choose, Enter or Space does it, Escape or Tab closes it; on
+// Insert, Right (Enter, Space) opens its submenu, and there Left or Escape goes back to Insert
 function menuKey(ev) {
-  const its = [...$('#pvmenu').querySelectorAll('.it:not(.off)')], i = its.indexOf(document.activeElement), n = its.length;
+  const m = $('#pvmenu'), a = document.activeElement, sub = a && a.closest ? a.closest('.subm') : null;
+  const its = [...(sub || m).querySelectorAll(sub ? '.it:not(.off)' : ':scope > .it:not(.off)')], i = its.indexOf(a), n = its.length;
+  if (sub && (ev.key === 'ArrowLeft' || ev.key === 'Escape')) {
+    ev.preventDefault(); const it = sub.closest('.it'); subClose(m); it.focus({preventScroll: true}); return;
+  }
+  if (!sub && i >= 0 && its[i].classList.contains('has') && ['ArrowRight', 'Enter', ' '].includes(ev.key)) { ev.preventDefault(); subOpen(its[i], true); return; }
   if (ev.key === 'Escape' || ev.key === 'Tab') { ev.preventDefault(); closeMenu(true); }
   else if (!n) return;
   else if (ev.key === 'ArrowDown') { ev.preventDefault(); its[(i + 1) % n].focus(); }
@@ -3427,7 +3472,8 @@ async function menuDo(a, e, c, at) {
     PV.anchor = s; setCaret(end, PV.caret.p, true);
   } else if (a === 'ref') {   // (a label chosen in a box at the caret: utoref{..}, or as the document can have it)
     cmdBox('label', bestRef(docPackages(docText())));
-  } else if (a === 'eq') envStart('equation', 'f');   // (a selection: the equation's LaTeX)
+  } else if (a === 'comment') { if (typeof Comments !== 'undefined') Comments.startNew(); }
+  else if (a === 'eq') envStart('equation', 'f');   // (a selection: the equation's LaTeX)
   else if (a === 'ul' || a === 'ol') listMake(a === 'ul' ? 'itemize' : 'enumerate');
   else if (a.startsWith('style')) {
     applyStyle(a === 'style-slide' ? -1 : +a.slice(5));

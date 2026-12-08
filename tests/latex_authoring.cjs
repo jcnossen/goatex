@@ -263,6 +263,8 @@ async function runCase(browser,c) {
       const menu=async(word,action)=>{
         const point=await markedWord(page,word);
         await page.mouse.click(point.x,point.y,{button:'right'});
+        // (a reference, an equation, a list: in the Insert submenu)
+        if(['ref','eq','ul','ol'].includes(action)) await page.locator('#pvmenu [data-a="insert"]:not(.off)').click({timeout:3000});
         await page.locator('#pvmenu [data-a="'+action+'"]:not(.off)').click({timeout:3000});
       };
       await menu('Headingword','style1');

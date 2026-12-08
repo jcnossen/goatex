@@ -962,6 +962,7 @@ const Comments = (() => {
     redrawPages,
     openPanel,
     toggle,
+    shown: () => !hidden(),
     startNew,
     createRoot,
     addReply,
