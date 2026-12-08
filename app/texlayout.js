@@ -3317,8 +3317,10 @@ function texParaLines(pg, X, near) {
     const pt = 65536, nd = P.open ? Math.min(set.length, P.lines.length) : set.length;
     // (the column's margins: a list item's label is out of its text, not of the column)
     const cl = Math.min(P.L, P.col ? P.col.L : P.L), cr = Math.max(P.R, P.col ? P.col.R : P.R);
+    // (only the margin the numbers are in: an overfull line out in the other one is TeX's as it is)
+    const ns = lines.filter(l => l.num), numL = ns.some(n => n.x1 <= cl), numR = ns.some(n => n.x0 >= cr);
     if (nd !== P.lines.length || P.lines.some((l, li) => Math.abs(vOf(li) - lineBase(l)) >= 0.05 * pt) ||
-        tl.slice(j, j + nd).some(l => l.cs.some(c => x00 + c.h < cl - 3 * pt || x00 + c.h + (cwidth(fdOf(c.f), c.c) || 0) > cr + 3 * pt))) {
+        tl.slice(j, j + nd).some(l => l.cs.some(c => (numL && x00 + c.h < cl - 3 * pt) || (numR && x00 + c.h + (cwidth(fdOf(c.f), c.c) || 0) > cr + 3 * pt)))) {
       LEARN.why = 'TeX lines: lines moved where lines are numbered'; return null;
     }
   }

@@ -1323,8 +1323,10 @@ static int para_send(halfword pre, halfword from, int nested, int display) {
        * \nopagebreak typed into it come as \vadjust{\penalty..}, after the line and before TeX's own
        * interline penalty. The page may break elsewhere then, the lines unchanged: not for the host.
        * TeX's own -- \interlinepenalty, club, widow, broken -- are one per line and not negative in
-       * the classes) */
-      if (display == 0 && nl && (P_WD(p) < 0 || lastpen)) pbad = 1;
+       * the classes; with lineno's line numbers -- PLOS ONE's -- \interlinepenalty is advanced by its
+       * \linenopenalty, -100000, so that its output routine numbers each line: those are TeX's own too,
+       * one per line in -100000's band) */
+      if (display == 0 && nl && ((P_WD(p) < 0 && (P_WD(p) > -32000 || P_WD(p) < -200000)) || lastpen)) pbad = 1;
       break;
     default: break;
     }
