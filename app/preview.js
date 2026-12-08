@@ -270,10 +270,6 @@ function getVf(name) {
   return VFQ[name] = fetch('/api/doc/vf?' + new URLSearchParams({name}))
     .then(r => r.ok ? r.json() : null).then(j => { VF[name] = j; }).catch(() => { VF[name] = null; });
 }
-function loadHyph() {
-  if (HYPH || PV.hyphQ) return;
-  PV.hyphQ = fetch('/api/doc/hyph?' + new URLSearchParams({repo: S.repo || ''})).then(r => r.ok ? r.json() : null).then(j => { if (j) HYPH = j; }).catch(() => {});
-}
 
 // the parsed page with this hash, its fonts loaded (text: the display list, if at hand)
 async function getPage(h, text) {
@@ -714,7 +710,18 @@ function pageOf(p) {
 // page pg's source positions in the open file: {fi (its file id), base, tb, sh, n}, or null (none: a
 // server's page, a run of another file's text, the open file not on the page)
 function srcPg(pg) {
-  if (pg.pred) return pg.texBase && pg.texBase !== pg ? srcPg(pg.texBase) : null;
+  if (pg.pred) {
+    const base = pg.texBase && pg.texBase !== pg ? srcPg(pg.texBase) : null;
+    if (!pg.tparaText || !S.view || typeof LT === 'undefined' || !LT.rel) return base;
+    const text = docText(), c = pg._tp;
+    if (c && c.text === text && c.file === S.file && c.base === base) return c.sp;
+    const rel = LT.rel(S.file), want = rel ? rel.replace(/^\.\//, '') : '';
+    const tpara = {want, tb: u8Table(pg.tparaTex && pg.tparaTex.length === pg.tparaText.length ? pg.tparaTex : pg.tparaText),
+                   sh: textShift(pg.tparaText, text), n: text.length};
+    const sp = base ? Object.assign({}, base, {tpara}) : {fi: -1, base: 0, tb: null, sh: null, n: text.length, tpara};
+    pg._tp = {text, file: S.file, base, sp};
+    return sp;
+  }
   if (!pg.srcFiles || !PV.srct || !S.view || typeof LT === 'undefined' || !LT.rel) { pg._sp = null; return null; }
   const text = docText(), c = pg._sp;
   if (c && c.text === text && c.file === S.file && c.st && PV.srct[c.p] === c.st && pageOf(c.p) === pg) return c.sp;
@@ -751,7 +758,15 @@ const sameSt = (a, b) => a === b || (!!a && !!b && a.b === b.b && a.path === b.p
 // the offset in the open file's text (as it is now) of the first source character of glyph op; -1:
 // not known (no position, another file, in what changed since TeX's run)
 function srcOff(sp, op) {
-  if (!sp || !op || op.fi !== sp.fi) return -1;
+  if (!sp || !op) return -1;
+  if (op.tf !== undefined && sp.tpara) {
+    const tp = sp.tpara;
+    if (op.tf !== tp.want && op.tf !== tp.want + '.tex' && op.tf + '.tex' !== tp.want) return -1;
+    const u0 = u16At(tp.tb, op.to), sh = tp.sh;
+    const o = !sh ? u0 : u16At(tp.tb, op.to + (op.tol || 0) + 1) <= sh.P ? u0 : u0 >= sh.E ? u0 + sh.d : -1;
+    return o < tp.n ? o : -1;
+  }
+  if (op.fi !== sp.fi) return -1;
   const b0 = sp.base + op.o, u0 = u16At(sp.tb, b0), sh = sp.sh;
   const o = !sh ? u0 : u16At(sp.tb, b0 + op.ol + 1) <= sh.P ? u0 : u0 >= sh.E ? u0 + sh.d : -1;
   return o < sp.n ? o : -1;
@@ -815,7 +830,7 @@ function srcWord(sp, w, text, toks) {
 // the words of pg.align marked -2 (newly added or in an edited token span) are looked for again;
 // words already known unaligned (-1) outside the edit are skipped
 function realign(pg, ws, toks) {
-  const out = pg.align;
+  const out = pg.align, sp = srcPg(pg), text = sp ? docText() : null;
   let j = -1, miss = 0;
   for (let k = 0; k < ws.length; k++) {
     const cur = out[k];
@@ -824,12 +839,17 @@ function realign(pg, ws, toks) {
     out[k] = -1;
     const w = ws[k];
     if (w.cont || !w.n) continue;
-    let f = -1;
+    let f = sp ? srcWord(sp, w, text, toks) : -1, at = -1;
+    if (f === GEN) { out[k] = GEN; if (w.hy && k + 1 < ws.length) out[k + 1] = GEN; continue; }
+    if (f >= 0) { out[k] = f; j = f; miss = 0; if (w.hy && k + 1 < ws.length) out[k + 1] = f; continue; }
+    if (f === CMD) at = srcWord.at;
+    f = -1;
     const reach = w.n.length <= 1 || /^\d+$/.test(w.n) ? 3 : 30;
     if (j >= 0) for (let i = j + 1; i < Math.min(toks.length, j + reach); i++) if (toks[i].n === w.n && !toks[i].hid) { f = i; break; }
     if (f < 0 && (j < 0 || miss >= 3)) { const loc = locateLocal(pg, k); if (loc) f = loc.i; }
+    if (at >= 0 && f >= 0 && Math.abs(toks[f].s - at) > CMD_REACH) f = -1;
     if (f >= 0) { out[k] = f; j = f; miss = 0; if (w.hy && k + 1 < ws.length) out[k + 1] = f; }
-    else miss++;
+    else { miss++; if (at >= 0) { out[k] = GEN; if (w.hy && k + 1 < ws.length) out[k + 1] = GEN; } }
   }
   pg.alignFor = PV.tokText; pg.alignVer = PV.tokVer;
   return out;
@@ -920,9 +940,8 @@ const NARROW = window.matchMedia('(max-width: 700px)');
 function pageSize(p) { const pg = pageNow(PV.hashes[p]); return pg ? [pg.w, pg.h] : PV.size; }
 
 async function pvAttach(hashes) {
-  if (PV.hyphRepo !== S.repo) { HYPH = null; PV.hyphQ = null; PV.hyphRepo = S.repo; }   // (the document's own exceptions)
-  loadHyph();
-  PV.hashes = [null, ...hashes]; PV.pages = hashes.length; PV.pred = {}; PV.final = false;   // (whether its run got to the end: not known)
+  PV.hashes = [null, ...hashes]; PV.pages = hashes.length; PV.pred = {}; PV.predAt = {}; PV.predOrig = {};
+  PV.shownAt = {}; PV.shownVseq = {}; PV.viewSeq = (PV.viewSeq || 0) + 1; PV.final = false;   // (whether its run got to the end: not known)
   PV.srct = null; PV.srcb = null;   // (the source positions' texts and bases: the old document's)
   PV.of = S.repo + ':' + S.doc;   // (whose pages: agentview.js answers only for these)
   PV.caret = null; PV.anchor = null; PV.echo = null; PV.cd = null;
@@ -1191,30 +1210,48 @@ async function pvOnView(v) {
   if (!v.hashes) return;
   for (const h in (v.dl || {})) if (v.dl[h] && !DL[h]) RAW[h] = v.dl[h];   // parsed when needed
   const hs = v.hashes;
-  // the pages to show now parsed first (never shown or predicted from before they are at hand);
+  const vseq = PV.viewSeq = (PV.viewSeq || 0) + 1;
+  const attachOf = PV.of;
+  // Never let an older view overwrite a newer TeX page or a newer fast-view (even when async
+  // getPage fetches finish out of order). Refresh runs carry the same v.at and still apply.
+  const skipPage = (p) => {
+    if (v.at !== undefined) {
+      if (PV.shownAt && PV.shownAt[p] !== undefined && v.at < PV.shownAt[p]) return true;
+      if (PV.pred[p] && PV.predAt && PV.predAt[p] !== undefined && v.at < PV.predAt[p]) return true;
+      return false;
+    }
+    if (PV.shownAt && PV.shownAt[p] > 0) return true;
+    if (PV.shownVseq && PV.shownVseq[p] > vseq) return true;
+    const outdated = v.text !== undefined && S.view && docText() !== v.text;
+    return !!(outdated && PV.pred[p]);
+  };
+  // the pages to show now parsed first (never shown before they are at hand);
   // the others when they are scrolled to
-  // (a view of text that has changed since does not replace a predicted page: not even parsed)
-  const outdated = v.text !== undefined && S.view && docText() !== v.text;
-  // (v.at: the edit count of its text; a view of text at least as new as a prediction's replaces it,
-  // also when typing went on: else, keys that are not predicted would leave an older prediction up)
-  const keeps = (p) => PV.pred[p] && !(v.at !== undefined && PV.predAt && PV.predAt[p] !== undefined && v.at >= PV.predAt[p]);
-  const need = (i) => (visible(i + 1) || (PV.cd && PV.cd.p === i + 1)) && !(outdated && keeps(i + 1));
+  const need = (i) => (visible(i + 1) || (PV.cd && PV.cd.p === i + 1)) && !skipPage(i + 1);
   await Promise.all(hs.map((h, i) => (PV.hashes[i + 1] !== h && need(i) ? getPage(h) : null)));
+  if (PV.of !== attachOf) return;
   // is it a view of the text as it is now? (decided after the wait: typing may have gone on)
   if (v.text !== undefined && S.view) v.stale = docText() !== v.text;
   // An unfinished command can stop TeX before it ships even one page. Keep the
   // previous pages past that point until a successful current run gives the final count.
-  const complete = v.kind === 'done' && !v.status && !v.stale;
+  const newest = vseq === PV.viewSeq;
+  const complete = v.kind === 'done' && !v.status && !v.stale && newest;
   const n = complete ? hs.length : Math.max(PV.pages, hs.length);
   const prevN = PV.pages, rebuild = n !== prevN;
   const changed = [], srcNew = [], prevPg = {};
   for (let p = 1; p <= hs.length; p++) prevPg[p] = pageNow(PV.hashes[p]);
-  // a view of older text (edits were made since it was asked for): pages showing a prediction
-  // of the newer text keep it; otherwise TeX's page replaces the prediction
+  PV.shownAt = PV.shownAt || {}; PV.shownVseq = PV.shownVseq || {};
   for (let p = 1; p <= hs.length; p++) {
-    if (v.stale && keeps(p)) continue;
-    if (v.stale && PV.pred[p]) { if (PV.pred[p] !== hs[p - 1]) delete DL[PV.pred[p]]; delete PV.pred[p]; }
+    if (skipPage(p)) continue;
+    if (PV.pred[p]) {
+      if (PV.pred[p] !== hs[p - 1]) delete DL[PV.pred[p]];
+      delete PV.pred[p];
+      if (PV.predAt) delete PV.predAt[p];
+      if (PV.predOrig) delete PV.predOrig[p];
+    }
     if (PV.hashes[p] !== hs[p - 1]) { PV.hashes[p] = hs[p - 1]; changed.push(p); }
+    if (v.at !== undefined) PV.shownAt[p] = Math.max(PV.shownAt[p] || 0, v.at);
+    PV.shownVseq[p] = Math.max(PV.shownVseq[p] || 0, vseq);
     if (v.srcb) (PV.srcb = PV.srcb || [])[p] = v.srcb[p - 1];   // (the pages' source bases: texlayout.js srcAt)
     // (and the open file's text that run read, which the positions are in: srcPg)
     // (tex: the text TeX read, when it was not the editor's -- conflict markers commented out, the
@@ -1228,39 +1265,51 @@ async function pvOnView(v) {
     const same = !was ? !now : !!now && was.b === now.b && was.text === now.text && was.path === now.path;
     if (!same && !v.stale && !changed.includes(p)) srcNew.push(p);
   }
-  if (!v.stale) {
+  if (complete) {
     for (const p in PV.pred) if (PV.hashes[p] !== PV.pred[p]) delete DL[PV.pred[p]];
-    PV.pred = {};
+    PV.pred = {}; PV.predAt = {}; PV.predOrig = {};
   }
   PV.hashes.length = n + 1;
   PV.pages = n;
   // (all the document's pages: a run that got to its end -- not one under way, nor one that stopped at an
   // error, which may ship fewer --; then PV.pages is the last. texlayout.js's texParaPage takes the last page
   // so: lines taken from its last paragraph bring nothing back)
-  PV.final = complete;
+  if (newest && !v.stale) PV.final = complete;
   if (rebuild && !pvResizePages(prevN, n)) { /* pvBuild rebuilt all pages */ }
   else await Promise.all(changed.filter(visible).map(p => drawPage(p, false, sameOutside(prevPg[p], pageNow(PV.hashes[p])))));
-  // the caret moves with the page it is on: one update per edit (none while more are coming)
-  if (PV.caret && (PV.caretStale || (PV.cd && (changed.includes(PV.cd.p) || srcNew.includes(PV.cd.p)))) && !S.pending && !S.sending) {
+  // the caret moves with the page it is on: one update per edit (never on a stale view while
+  // newer edits are in flight, which would misplace the caret onto another occurrence of the word)
+  if (!v.stale && PV.caret && (PV.caretStale || (PV.cd && (changed.includes(PV.cd.p) || srcNew.includes(PV.cd.p)))) && !S.pending && !S.sending) {
     PV.caretStale = false; drawCaret(false);
   }
   if (PV.anchor !== null && (changed.length || srcNew.length)) drawSelection();
 }
 
 // TeX's own lines of the edited paragraph, before its page is done (texworker 'para'): drawn
-// in place of the paragraph's lines on the page shown (a prediction of the same text, or TeX's
-// page before the edit); TeX's page replaces it when it comes. Only for the text as it is now.
-function pvTexPara(text, ofText, seq) {
+// in place of the paragraph's lines on TeX's page before the edit; TeX's page replaces it when it
+// comes. Only for the text as it is now, and never behind a newer page or fast-view.
+function pvTexPara(text, ofText, seq, tex) {
   if (!S.view || !PV.cd || docText() !== ofText) return;
   const p = PV.cd.p, cur = pageNow(PV.hashes[p]);
   if (!cur) return;
+  if (seq !== undefined) {
+    if (PV.shownAt && PV.shownAt[p] !== undefined && seq <= PV.shownAt[p]) return;
+    if (PV.predAt && PV.predAt[p] !== undefined && seq < PV.predAt[p]) return;
+  }
   // (one edit's run may send several paragraphs -- one in a box, then the next of the main text --:
   // each is put on the page the one before made; else on TeX's page)
   const base = seq !== undefined && cur.tparaSeq === seq ? cur : (cur.texBase || cur);
-  const nested = /(^|\n)n /.test(text);
   const t0 = performance.now();
-  // the caret's line on that page (in its column)
-  const near = caretLine(base, PV.cd.v, PV.cd.x);
+  // the caret's line on base (mapping coordinates back if cur shifted/grew lines on an earlier key)
+  let cv = PV.cd.v;
+  if (cur !== base && cur.tparaBand) {
+    const b = cur.tparaBand, pt = 65536;
+    if (PV.cd.x >= b.L - 12 * pt && PV.cd.x <= b.R + 12 * pt) {
+      if (cv >= b.y0 - pt && cv <= b.y1 + pt) cv = b.baseY0;
+      else if (b.dv && cv > b.y1 + pt) cv -= b.dv;
+    }
+  }
+  const near = caretLine(base, cv, PV.cd.x);
   LEARN.why = null;
   // (and the page after: a paragraph going on there is drawn on both; and those after it, k pages on:
   // past a page of floats, the paragraph goes on on the one after)
@@ -1274,24 +1323,22 @@ function pvTexPara(text, ofText, seq) {
   const ms = performance.now() - t0;
   PV.tparaMs = PV.tparaMs === undefined ? ms : 0.7 * PV.tparaMs + 0.3 * ms;
   if (window.GTX) GTX.mark(pg ? 'tpara' : 'notpara', {why: LEARN.why, ms: Math.round(ms)});
-  const w = PV.waitPred;
-  // (TeX's lines came: no prediction; or they do not fit: predicted now -- a paragraph in a box that
-  // does not fit may be a package's trial: the edited one may still come, the wait goes on)
-  // (lines the page shows already: of a paragraph the edit did not change -- nothing to draw, and no
-  // reason to end the wait either)
   const unchanged = !pg && LEARN.why === 'TeX lines: unchanged';
-  if (w && w.seq === S.editSeq && !(nested && !pg) && !unchanged) { clearTimeout(w.t); PV.waitPred = null; if (!pg) w.run(); }
-  if (unchanged && PV.pred[p] && PV.predAt && PV.predAt[p] !== seq && PV.predOrig && PV.predOrig[p]) {
-    // (TeX's lines are its page's again -- a key undone, a letter typed and deleted --: an earlier key's
-    // prediction there shows text that is gone; TeX's page as it was)
-    delete DL[PV.pred[p]]; delete PV.pred[p];
-    PV.hashes[p] = PV.predOrig[p];
+  // Only revert to the base page when the document text genuinely returned to that base page's exact
+  // text (e.g. a typed letter was backspaced); an unrelated unchanged box/paragraph must never revert.
+  if (unchanged && PV.pred[p] && PV.predAt && PV.predAt[p] !== seq && PV.predOrig && PV.predOrig[p] &&
+      PV.srct && PV.srct[p] && PV.srct[p].text === ofText) {
+    delete DL[PV.pred[p]]; delete PV.pred[p]; delete PV.predAt[p];
+    PV.hashes[p] = PV.predOrig[p]; delete PV.predOrig[p];
     drawPage(p, true);
+    if (PV.caret) { PV.caretStale = false; drawCaret(false); }
   }
   if (!pg) return;
   const put = (q, g) => {
     if (!PV.pred[q]) (PV.predOrig = PV.predOrig || {})[q] = PV.hashes[q];   // (the page it stands for)
     g.tparaSeq = seq;
+    g.tparaText = ofText;
+    g.tparaTex = tex;
     const key = 'pred' + (++PV.predN);
     DL[key] = g;
     if (PV.pred[q] && PV.pred[q] !== key) delete DL[PV.pred[q]];
@@ -1304,8 +1351,8 @@ function pvTexPara(text, ofText, seq) {
   if (nx) put(p + 1, nx);
   else if (PV.pred[p + 1] && PV.predAt[p + 1] !== seq && PV.predOrig && PV.predOrig[p + 1]) {
     // (an earlier key's lines went on there; this one's do not: the page after as it was)
-    delete DL[PV.pred[p + 1]]; delete PV.pred[p + 1];
-    PV.hashes[p + 1] = PV.predOrig[p + 1];
+    delete DL[PV.pred[p + 1]]; delete PV.pred[p + 1]; delete PV.predAt[p + 1];
+    PV.hashes[p + 1] = PV.predOrig[p + 1]; delete PV.predOrig[p + 1];
     drawPage(p + 1, true);
   }
   if (PV.caret) { PV.caretStale = false; drawCaret(false); }
@@ -1313,12 +1360,13 @@ function pvTexPara(text, ofText, seq) {
 
 function pvRelayout() { pvBuild(); }
 
-// TeX's page b replaces predicted page a: if they hold the same glyphs and rules outside the
-// band the prediction redrew, only that band needs drawing again (returns it), else null
+// TeX's page b replaces fast-view page a: if they hold the same glyphs and rules outside the
+// band the fast-view redrew, only that band needs drawing again (returns it), else null
 function sameOutside(a, b) {
-  if (!a || !b || !a.pred || !a.band) return null;
-  const hasX = a.band.x0 !== undefined && a.band.x1 !== undefined;
-  const band = hasX ? {y0: a.band.y0, y1: a.band.y1, x0: a.band.x0, x1: a.band.x1} : {y0: a.band.y0, y1: a.band.y1};
+  const bnd = a && (a.diff || a.band);
+  if (!a || !b || !a.pred || !bnd) return null;
+  const hasX = bnd.x0 !== undefined && bnd.x1 !== undefined;
+  const band = hasX ? {y0: bnd.y0, y1: bnd.y1, x0: bnd.x0, x1: bnd.x1} : {y0: bnd.y0, y1: bnd.y1};
   const sig = (pg) => {
     let n = 0, s1 = 0, s2 = 0;
     for (const op of pg.ops) {
@@ -2646,7 +2694,6 @@ async function drawCaret(scroll) {
     const w = pageWords(gs.pg)[gs.s.k];
     PV.nearHint = null; PV.caret.p = gs.p;
     PV.cd = {p: gs.p, x: gs.s.x + sp * spaceWidth(gs.pg, gs.s.k, gs.s), y0: gs.s.y0, y1: gs.s.y1, v: gs.s.v, f: w.f, h: PV.hashes[gs.p], nx: w.nx, m: w.m};
-    schedulePrep();
     paintCaret();
     if (scroll) scrollToPage(gs.p, gs.s.y0 * pageScale(gs.p));
     return;
@@ -2664,7 +2711,6 @@ async function drawCaret(scroll) {
   PV.caret.p = pos.p;
   const g = xyOf(pos.pg, pos.k, pos.c);
   PV.cd = {p: pos.p, x: g.x + (sp ? sp * spaceWidth(pos.pg, pos.k, g) : 0), y0: g.y0, y1: g.y1, v: g.v, f: g.f, h: PV.hashes[pos.p], nx: g.w.nx, m: g.w.m};
-  schedulePrep();
   paintCaret();
   if (scroll) scrollToPage(pos.p, g.y0 * pageScale(pos.p));
 }
@@ -5471,17 +5517,7 @@ function edit(from, to, text) {
   if (generatedFeedback()) return;
   if (window.GTX) GTX.mark('key', {text});
   PV.lastKey = performance.now();
-  // where the edit is on the page shown: found with the old text (the page's words are matched
-  // with it); the typesetting waits until the edit has gone to TeX
-  const t0 = performance.now();
   const old = docText();
-  // (the caret and its page now: the prediction is planned on them, after the edit has gone to TeX)
-  const at = PV.cd ? {cd: Object.assign({}, PV.cd), h: PV.hashes[PV.cd.p]} : null;
-  // (planned on the text and tokens before the edit: its words are matched with them)
-  let plan = null;
-  if (at) { try { plan = planEdit(from, to, text, old, at); } catch (e) { console.warn('predict', e); } }
-  else PV.predWhy = 'no caret';
-  const t1 = performance.now();
   const newText = old.slice(0, from) + text + old.slice(to);
   // userEvent: the editor's history groups a burst of typing (or deleting) into one undo step
   S.editHint = {file: S.file, text: newText, from, to, insert: text};
@@ -5491,189 +5527,16 @@ function edit(from, to, text) {
   } finally { S.editHint = null; }
   { const d = S.view.state.doc;   // (the new text is known: no toString of it)
     if (DOCMEMO.doc !== d && d.length === newText.length && d.sliceString(from, from + text.length) === text) { DOCMEMO.doc = d; DOCMEMO.text = newText; } }
-  const t2 = performance.now();
   tokensEdit(old, from, to, text, newText);
-  const t3 = performance.now();
   PV.anchor = null;
   PV.caret.offset = from + text.length;
+  PV.caretStale = true;
   drawSelection();
-  // TeX in the browser sends the edited paragraph's own lines within tens of milliseconds (pvTexPara):
-  // they get a head start, and the model predicts only if they do not come in time (its layout
-  // would hold up the page's thread: up to ~100 ms on a two-column page)
-  const predictNow = () => {
-    PV.waitPred = null;
-    const tP = performance.now();
-    // (TeX's page came meanwhile: no prediction over it)
-    if (at && PV.hashes[at.cd.p] !== at.h) { if (window.GTX) GTX.mark('nopred', {why: 'page came'}); return; }
-    const tL = performance.now();
-    let pg = null;
-    if (plan) {
-      try { pg = predictPage(plan.pg, plan.P, plan.items, plan.tex, plan.at); } catch (e) { console.warn('predict', e); }
-      if (!pg) PV.predWhy = LEARN.why || 'layout failed';
-      // (a costly refusal is remembered for the paragraph: see the wait below)
-      PV.lastFail = pg ? null : {id: paraId(plan), ms: performance.now() - tL};
-    }
-    const t4 = performance.now();
-    if (pg && pg.plan) {
-      // the words of the predicted paragraph and their places in the new source: the old ones
-      // before and after the edit (those after moved by its length), the edited ones new
-      const g = [];
-      let cur = null;
-      pg.plan.items.forEach((it, k) => {
-        if (it.t === 'glue') { cur = null; return; }
-        if (it.t === 'pen') return;
-        if (!cur) { cur = {i0: k, i1: k, boxes: []}; g.push(cur); }
-        cur.i1 = k; cur.boxes.push(it);
-      });
-      const before = plan.groups.slice(0, plan.g0), after = plan.groups.slice(plan.g1 + 1);
-      PV.planDbg = [g.length, before.length, plan.spans.length, after.length];
-      if (g.length === before.length + plan.spans.length + after.length) {
-        const sp = before.map(x => (x.s === undefined ? null : [x.s, x.e])).concat(plan.spans,
-                     after.map(x => (x.s === undefined ? null : [x.s + plan.delta, x.e + plan.delta])));
-        g.forEach((x, k) => { if (sp[k]) { x.s = sp[k][0]; x.e = sp[k][1]; } });
-        pg.plan.groups = g;
-        pg.plan.text = PV.tokText === newText ? newText : docText();
-      }
-    }
-    if (pg) {
-      // drawn at once; TeX's page replaces it when it comes (usually identical)
-      const key = 'pred' + (++PV.predN), p = plan.p;
-      DL[key] = pg;
-      if (PV.pred[p] && PV.pred[p] !== key) delete DL[PV.pred[p]];
-      PV.pred[p] = key; PV.hashes[p] = key; (PV.predAt = PV.predAt || {})[p] = S.editSeq || 0;
-      drawPage(p, false, pg.band);
-      PV.caretStale = false;
-      drawCaret(false);
-      const t5 = performance.now();
-      PV.lastPred = {p, pg, ms: t5 - t0, phases: {plan: t1 - t0, dispatch: t2 - t1, tokens: t3 - t2, layout: t4 - tL, draw: t5 - t4}};
-      const cost = t5 - tP + (t1 - t0);   // (what predicting holds up the page's thread: planning, layout, drawing)
-      PV.predCost = PV.predCost === undefined ? cost : 0.7 * PV.predCost + 0.3 * cost;
-      // (the layout's cost per paragraph item: what the next prediction is expected to take)
-      const per = (t4 - tL) / Math.max(1, plan.items.length);
-      PV.layPerItem = PV.layPerItem === undefined ? per : 0.7 * PV.layPerItem + 0.3 * per;
-      if (PV.phaseLog) PV.phaseLog.push(PV.lastPred.phases);
-      if (window.GTX) GTX.mark('pred', {p, ms: Math.round(t5 - t0)});
-    } else {
-      // no prediction: the page (and the caret on it) changes once, when TeX's page arrives
-      PV.caretStale = true;
-      if (window.GTX) GTX.mark('nopred', {why: PV.predWhy});
-    }
-  };
-  if (PV.waitPred) { clearTimeout(PV.waitPred.t); PV.waitPred = null; }   // (an earlier key's: its text is gone)
-  // A prediction is drawn at once if its layout is expected to be done before TeX's lines would be
-  // (they come LT.paraMs after the edit was sent, and take PV.tparaMs to put on the page); TeX's lines
-  // replace it then. One expected to take longer would hold them up: it waits for them, and is made
-  // only if they do not come (in time) or do not fit. (Expected: the layout's recent cost per
-  // paragraph item; not known yet: at once.)
-  // A paragraph where the last keystroke's prediction was refused after a costly layout (a near tie,
-  // a ripple: typing there usually goes on in the same state) waits for TeX's lines first, so as not
-  // to hold them up by another refusal.
-  const failedHere = plan && PV.lastFail && PV.lastFail.ms > 15 && PV.lastFail.id === paraId(plan);
-  const est = failedHere ? Infinity : plan && PV.layPerItem !== undefined ? PV.layPerItem * plan.items.length : 0;
-  const texAt = (LT.paraMs === undefined ? 70 : LT.paraMs) + (PV.tparaMs === undefined ? 10 : PV.tparaMs) - (t3 - t1);
-  PV.predEst = {est, texAt};
-  const wait = plan && LT.ready && est > texAt ? LT.paraWait() : 0;
-  if (wait > 0) PV.waitPred = {t: setTimeout(predictNow, wait), run: predictNow, seq: S.editSeq};
-  else predictNow();
 }
 
-// a plan's paragraph, the same on the pages that follow from typing in it: its page and first baseline
-function paraId(plan) { return plan.p + ':' + Math.round(plan.P.lines[0].v / 65536); }
-
-// ---------- predicting the page after an edit (texlayout.js does the typesetting) ----------
-const TEXFORM = [[/\u2019/g, "'"], [/\u2018/g, '`'], [/\u201c/g, '``'], [/\u201d/g, "''"], [/\u2013/g, '--'], [/\u2014/g, '---'], [/\u00a0/g, '~']];
-function texForm(t) { t = t.normalize('NFKC'); for (const [re, r] of TEXFORM) t = t.replace(re, r); return t; }
-
-// the paragraph's words (boxes joined by discretionaries) with their spans in the source
-function groupSpans(pg, items, text) {
-  const ws = pageWords(pg), al = alignPage(pg), toks = srcTokens();
-  if (!pg.byLine || pg.byLineFor !== ws) {   // the page's words by baseline (pt)
-    pg.byLine = new Map(); pg.byLineFor = ws;
-    ws.forEach((w, k) => { const key = Math.round(w.lv / 65536); (pg.byLine.get(key) || pg.byLine.set(key, []).get(key)).push(k); });
-  }
-  const byLine = pg.byLine;
-  const groups = [];
-  let g = null;
-  items.forEach((it, k) => {
-    if (it.t === 'glue') { g = null; return; }
-    if (it.t === 'pen') return;
-    if (!g) { g = {i0: k, i1: k, boxes: []}; groups.push(g); }
-    g.i1 = k; g.boxes.push(it);
-  });
-  for (const g of groups) {
-    const tk = [];
-    let ok = true;
-    for (const b of g.boxes) {
-      const a = b.cs[0], z = b.cs[b.cs.length - 1];
-      if (!a.src || !z.src) { ok = false; break; }
-      const v = a.src.v - a.dv, x0 = a.src.h, x1 = z.src.h + z.src.w;
-      for (let d = -1; d <= 1; d++) for (const k of (byLine.get(Math.round(v / 65536) + d) || []))
-        { const w = ws[k]; if (al[k] >= 0 && Math.abs(w.lv - v) < 2 * 65536 && w.x0 >= x0 - 65536 && w.x1 <= x1 + 65536) tk.push(al[k]); }
-    }
-    if (!ok || !tk.length) continue;
-    const form = texForm(g.boxes.map(b => b.cs.map(c => c.t).join('')).join(''));
-    const i = form.search(/[\p{L}\p{N}]/u);
-    let j = form.length; while (j > 0 && !/[\p{L}\p{N}]/u.test(form[j - 1])) j--;
-    if (i < 0) continue;
-    const s = toks[Math.min(...tk)].s - i, e = toks[Math.max(...tk)].e + (form.length - j);
-    if (text.slice(s, e) === form) { g.s = s; g.e = e; }
-  }
-  // punctuation on its own (no word to find it by): right after the previous word, or right
-  // before the next one, in the source too
-  groups.forEach((g, k) => {
-    if (g.s !== undefined) return;
-    const form = texForm(g.boxes.map(b => b.cs.map(c => c.t).join('')).join(''));
-    if (!form || /[\p{L}\p{N}]/u.test(form)) return;
-    const prev = groups[k - 1], next = groups[k + 1];
-    if (prev && prev.s !== undefined) {
-      let q = prev.e; while (q < text.length && /[ \t\n]/.test(text[q])) q++;
-      if (q > prev.e && !/\n\s*\n/.test(text.slice(prev.e, q)) && text.slice(q, q + form.length) === form) { g.s = q; g.e = q + form.length; return; }
-    }
-    if (next && next.s !== undefined) {
-      let q = next.s; while (q > 0 && /[ \t\n]/.test(text[q - 1])) q--;
-      if (q < next.s && text.slice(q - form.length, q) === form) { g.s = q - form.length; g.e = q; }
-    }
-  });
-  // a word not found in the source between two that are, with just one plain word between them
-  // there: that one (a page of an older text -- typing went on before TeX's page came, the keys
-  // since were not predicted -- shows the word as it was)
-  groups.forEach((g, k) => {
-    const prev = groups[k - 1], next = groups[k + 1];
-    if (g.s !== undefined || !prev || !next || prev.s === undefined || next.s === undefined) return;
-    const m = text.slice(prev.e, next.s).match(/^([ \t]*\n?[ \t]*)([^\s\\{}$%&#^_~]+)([ \t]*\n?[ \t]*)$/);
-    if (m && m[1] && m[3]) { g.s = prev.e + m[1].length; g.e = g.s + m[2].length; }
-  });
-  return groups;
-}
-
-// where on the page shown the edit [from, to) -> ins is: {p, pg, P, items, tex, at} for
-// predictPage, or null (PV.predWhy says why)
-function planEdit(from, to, ins, preText, at) {
-  PV.predWhy = null;
-  const why = (w) => { PV.predWhy = w; return null; };
-  const cd = at ? at.cd : PV.cd;   // (the caret and page when the key was pressed)
-  if (!cd || !S.view) return why('no caret');
-  const p = cd.p, pg = pageNow(at ? at.h : PV.hashes[p]);
-  if (!pg || !pg.chars || !pg.chars.length) return why('no page');
-  const text = preText !== undefined ? preText : docText();
-  const pl = pg.plan;
-  if (pl && pl.groups && pl.text === text) {   // typing goes on in the paragraph just predicted
-    const L = pl.P.lines;
-    PV.planTries = (PV.planTries || 0) + 1;
-    // (the caret in its lines: also in its column, on a page of two)
-    if (cd.v >= L[0].v - 65536 && cd.v <= L[L.length - 1].v + 65536 && !(cd.x < pl.P.L - 12 * 65536 || cd.x > pl.P.R + 12 * 65536)) { PV.planHits = (PV.planHits || 0) + 1; return planFrom(p, pg, pl.P, pl.items, pl.tex, pl.groups, text, from, to, ins); }
-  }
-  const b = planBase(p, pg, cd, text);
-  if (!b) return null;
-  return planFrom(p, pg, b.P, b.items, b.tex, b.groups, text, from, to, ins);
-}
-
-// the caret's paragraph on page pg (its lines, items, words in the source) for text: prepared
-// when the page and caret came (prepPlan, in idle time), else made now. A prepared plan serves
-// one keystroke (predicting rewrites its items' characters to the predicted page).
 // the character line of the caret (baseline v, x): the nearest by baseline among those it is
 // beside (on a page of two columns, the lines of both are at the same heights); none if it is
-// beside none (text the model does not see, e.g. in a box: not a line of the other column).
+// beside none (text the layout does not see, e.g. in a box: not a line of the other column).
 // Without x: the nearest by baseline.
 function caretLine(pg, v, x) {
   const lines = charLines(pg), pt = 65536, hasX = Number.isFinite(x);
@@ -5685,92 +5548,6 @@ function caretLine(pg, v, x) {
     if (hasX && x >= L.x0 - 12 * pt && x <= L.x1 + 12 * pt && d < bestX) { bestX = d; lx = k; }
   }
   return hasX ? lx : li;
-}
-function planBase(p, pg, cd, text) {
-  const why = (w) => { PV.predWhy = w; return null; };
-  const li = caretLine(pg, cd.v, cd.x);
-  if (li < 0) return why('no line');
-  const c = PV.prep;
-  // (prepared with the same pages around: its parts in other columns are worked out from them)
-  const prevPg = () => pageNow(PV.hashes[p - 1]) || null, nextPg = () => pageNow(PV.hashes[p + 1]) || null;
-  if (c && c.pg === pg && c.text === text && li >= c.P.l0 && li <= c.P.l1 &&
-      (!c.P.top || c.P.prevPg === prevPg()) && (!c.P.open || c.P.nextPg === nextPg())) {
-    PV.prep = null; PV.prepHits = (PV.prepHits || 0) + 1;
-    usePage(pg, c.P);
-    return c;
-  }
-  if (c && c.pg === pg) PV.prep = null;
-  const P = paraAround(pg, li); if (!P) return why('no paragraph');
-  P.tokSet = PV.tokSet;
-  // (its parts on the pages before and after, if at hand: a paragraph over a page break)
-  if (P.top) P.prevPg = prevPg();
-  if (P.open) P.nextPg = nextPg();
-  usePage(pg, P);
-  const {items, tex} = paraItems(pg, P.lines, PV.tokSet);
-  const groups = groupSpans(pg, items, text);
-  return {pg, text, P, items, tex, groups};
-}
-
-// in idle time after the caret is placed or its page changes: the caret's paragraph planned
-// (planBase) and the model checked on it (prepModel), so that a keystroke there only lays the
-// paragraph out again. Nothing it computes depends on more than the page and the text.
-function schedulePrep() {
-  if (PV.prepT) return;
-  const run = () => { PV.prepT = null; try { prepPlan(); } catch (e) { console.warn('prep', e); } };
-  PV.prepT = window.requestIdleCallback ? requestIdleCallback(run, {timeout: 200}) : setTimeout(run, 30);
-  PV.prepIdle = !!window.requestIdleCallback;
-}
-function prepPlan() {
-  if (!PV.cd || !S.view || PV.anchor !== null) return;
-  const p = PV.cd.p, pg = pageNow(PV.hashes[p]);
-  if (!pg || !pg.chars || !pg.chars.length) return;
-  const text = docText();
-  if (pg.plan && pg.plan.groups && pg.plan.text === text) return;   // (typing goes on in a predicted paragraph)
-  const li = caretLine(pg, PV.cd.v, PV.cd.x);
-  if (li < 0) return;
-  const c = PV.prep;
-  if (c && c.pg === pg && c.text === text && li >= c.P.l0 && li <= c.P.l1) return;
-  const t0 = performance.now();
-  PV.prep = null;
-  const why = PV.predWhy;
-  const b = planBase(p, pg, PV.cd, text);
-  PV.predWhy = why;
-  if (!b) return;
-  prepModel(pg, b.P, b.items, b.tex);
-  prepWhole(pg, b.P, b.items, b.tex);
-  usePage(pg, b.P);
-  PV.prep = b;
-  PV.prepMs = performance.now() - t0;
-  if (window.GTX) GTX.mark('prep', {p, ms: Math.round(PV.prepMs)});
-}
-
-function planFrom(p, pg, P, items, tex, groups, text, from, to, ins) {
-  const why = (w) => { PV.predWhy = w; return null; };
-  const has = (g) => g.s !== undefined;
-  let g0 = -1, g1 = -1;
-  groups.forEach((g, k) => { if (has(g) && g.s <= to && g.e >= from) { if (g0 < 0) g0 = k; g1 = k; } });
-  if (g0 < 0) {   // between two words
-    groups.forEach((g, k) => { if (has(g) && g.e <= from) g0 = k; });
-    if (g0 < 0 || g0 + 1 >= groups.length || !has(groups[g0 + 1]) || groups[g0 + 1].s < to) return why('not in the paragraph');
-    g1 = g0 + 1;
-  }
-  for (let k = g0; k <= g1; k++) {
-    if (!has(groups[k])) return why('unmapped word');
-    if (k < g1) {
-      if (!/^\s+$/.test(text.slice(groups[k].e, groups[k + 1].s)) || /\n\s*\n/.test(text.slice(groups[k].e, groups[k + 1].s))) return why('markup between words');
-      for (let i = groups[k].i1 + 1; i < groups[k + 1].i0; i++) if (items[i].t !== 'glue') return why('not text');
-    }
-  }
-  const Sx = groups[g0].s, Ex = groups[g1].e;
-  if (from < Sx || to > Ex) return why('beyond the words');
-  const nt = text.slice(Sx, from) + ins + text.slice(to, Ex);
-  if (/[\\{}$%&#^_~]/.test(nt) || /\n\s*\n/.test(nt)) return why('markup');
-  const c0 = groups[g0].boxes[0].cs.find(c => !c.sub && c.src) || groups[g0].boxes[0].cs[0];
-  // the new words and where they are in the new text (for the next keystroke's plan)
-  const words = [], spans = [];
-  for (const m of nt.matchAll(/\S+/g)) { words.push(m[0]); spans.push([Sx + m.index, Sx + m.index + m[0].length]); }
-  return {p, pg, P, items, tex, groups, g0, g1, spans, delta: ins.length - (to - from),
-          at: {i0: groups[g0].i0, i1: groups[g1].i1, words, f: c0.f}};
 }
 
 // Keep page reading order separate from source order: TOC copies, floats,
@@ -7158,8 +6935,24 @@ function onInput(e) {
   if (t === '$' && typedDollar()) return;   // (a formula: its box open in a new one -- typedDollar)
   if (t === ' ' && !selRange() && autoList()) return;   // ("- " at a paragraph's start: a list -- autoList)
   // LaTeX collapses spaces: a space next to a space would change nothing on the page. As in a word
-  // processor it is shown: typed as ~ (a space TeX keeps; one character, one Backspace)
-  if (t === ' ' && !selRange() && extraSpace(docText(), PV.caret.offset)) { replaceSel('~'); return; }
+  // processor it is shown: typed as ~ (a space TeX keeps; one character, one Backspace). When a
+  // non-space character is then typed after a ~ placed right before an existing space ("word| next"
+  // -> "word~| next" -> "word a| next"), turn that temporary ~ back into a normal breakable space so
+  // inserted words still wrap naturally in TeX.
+  const o0 = PV.caret.offset, curText = docText();
+  if (t === ' ' && !selRange() && extraSpace(curText, o0)) {
+    const beforeSp = !/\s/.test(curText.slice(o0 - 1, o0)) && /[ \t]/.test(curText.slice(o0, o0 + 1));
+    replaceSel('~');
+    PV.autoTie = beforeSp ? o0 : null;
+    return;
+  }
+  const tie = PV.autoTie;
+  PV.autoTie = null;
+  if (tie !== null && tie !== undefined && !selRange() && t && !/^\s/.test(t) && o0 === tie + 1 &&
+      curText[tie] === '~' && !/\s/.test(curText.slice(tie - 1, tie))) {
+    edit(tie, o0, ' ' + t);
+    return;
+  }
   replaceSel(t);
 }
 

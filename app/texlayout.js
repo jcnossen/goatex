@@ -1,30 +1,21 @@
-// texlayout.js -- TeX's paragraph layout, recomputed in the browser from a typeset page.
+// texlayout.js -- display-list parsing, page geometry, and fast-view splicing of TeX's own lines.
 //
-// A page is a pdfTeX display list (jit/gtxdl.c). Besides the glyphs it is drawn from, it lists
-// every character as TeX set it (font, code, position), so the page can be read back as TeX's own
-// material: boxes (runs of characters), interword glue (from the font's parameters and the space
-// factor), discretionary breaks. With the fonts' metrics (TFM: widths, kerns, ligatures) and
-// LaTeX's hyphenation patterns, a paragraph can be laid out again after an edit the way TeX
-// would: Knuth-Plass line breaking (two passes: without, then with hyphenation), pdfTeX's font
-// expansion (fonts stretch first, up to the limit, the glue takes the rest) and character
-// protrusion (learned from the page: how far each character hangs into the margin).
-// The prediction is drawn at once; TeX's real page replaces it when it arrives.
+// A page is a pdfTeX display list (build/gtxdl.c). During live editing, pdfTeX in WebAssembly sends
+// the edited paragraph's real typeset lines (build/gtxwasm.c gtx_para_done) before the full page
+// finishes; texParaPage splices those exact TeX lines (with their source positions) onto the current
+// page, and TeX's full page replaces it when it arrives.
 //
-// Plain functions, no DOM: preview.js uses them in the browser, a Node harness to compare the
-// model with TeX's real pages. Globals: TFM (base name -> metrics), HYPH (patterns), LEARN.
+// Plain functions, no DOM: preview.js uses them in the browser, Node tests offline.
+// Globals: TFM (base name -> metrics), VF (virtual fonts), LEARN (session font/space cache).
 
 const SP_PER_BP = 65781.76;
 const TFM = {};          // tfm base name -> {ds, w: {code: width/size}, lk: {code: [[next, op, val]]}, p: [...]}
 const VF = {};           // virtual font base name -> {fonts, chars: {code: [[real font, code, dh/size, dv/size]]}} (null: none)
-let HYPH = null;         // {pat: {letters: digits}, exc: {word: positions}}
 const LEARN = {           // what the pages taught (shared by all pages of the session)
   vf: {},                 // "vfbase|code" -> [[rawbase, rawcode, dh/size, dv/size], ...]
   text: {},               // "base|code" -> unicode text of the character
   code: {},               // "base|text" -> code
-  pr: {},                 // "base|code" -> [right protrusion / width, count]
-  pl: {},                 // "base|code" -> [left protrusion / width, count]
-  exp: {},                // base -> max |expansion| seen (font expansion limit)
-  sp: {},                 // "base|size" -> [space, stretch, shrink] (sp): ontdimen2-4 a class set anew (learnSpace)
+  sp: {},                 // "base|size" -> [space, stretch, shrink] (sp): \fontdimen2-4 a class set anew (learnSpace)
   spFam: {},              // "family|ratios" of a family whose fonts a class sets so (learnSpace)
 };
 const LB = {pretolerance: 100, tolerance: 200, linepenalty: 10, hyphenpenalty: 50, exhyphenpenalty: 50,
@@ -274,17 +265,6 @@ const fontParam = (fd, k) => {
   if (k >= 2 && k <= 4) { const o = spaceOf(fd); if (o) return o[k - 2]; }
   const t = TFM[fd.base]; return t.P ? scaledFix(t.P[k - 1], fd.size) : t.p[k - 1] * fd.size;
 };
-// the TFM kern between characters a and b of font fd (sp; null: none)
-function tfmKern(fd, a, b) {
-  const t = TFM[fd.base]; if (!t) return null;
-  const list = t.lk[a];
-  if (!list) return null;
-  for (let i = 0; i < list.length; i++) {
-    const e = list[i];
-    if (e[0] === b) return e[1] === 0 ? (e[3] !== undefined ? scaledFix(e[3], fd.size) : e[2] * fd.size) : null;
-  }
-  return null;
-}
 // pdfTeX's width of a character in the font expanded by e thousandths
 const expandedW = (w, e) => Math.round(w * (1000 + e) / 1000);
 const cwidth = (fd, c) => (fd.e ? expandedW(tfmW(fd, c), fd.e) : tfmW(fd, c));
@@ -528,32 +508,15 @@ function learnSpace(pg, lines) {
   }
 }
 
-// learn from a page: protrusion of the characters that end/start lines, expansion limits, interword
-// spaces a class set anew
+// learn from a page: virtual font glyphs (via charLines) and interword spaces a class set anew
 function learnPage(pg) {
-  for (const fd of Object.values(pg.fonts)) if (fd.e) LEARN.exp[fd.base] = Math.max(LEARN.exp[fd.base] || 0, Math.abs(fd.e));
-  { const ls = charLines(pg); if (geometry(pg, ls)) learnSpace(pg, ls); }
-  if (pg.mt) return;   // pdfTeX's own protrusion codes are in the display list: nothing to learn
-  const lines = charLines(pg);
-  const geo = geometry(pg, lines);
-  if (!geo) return;
-  for (const L of lines) {
-    if (!L.justified) continue;
-    const last = L.cs[L.cs.length - 1], first = L.cs[0];
-    const fdl = pg.fonts[last.f], fdf = pg.fonts[first.f];
-    const add = (tab, fd, ch, amt) => {
-      const w = cwidth(fd, ch.c); if (!w) return;
-      const k = fd.base + '|' + ch.c, r = tab[k] || [0, 0];
-      tab[k] = [(r[0] * r[1] + amt / w) / (r[1] + 1), r[1] + 1];
-    };
-    const c = geo.cols[L.col];
-    add(LEARN.pr, fdl, last, L.x1 - c.R);
-    if (!L.indented) add(LEARN.pl, fdf, first, c.L - L.x0);
-  }
+  const ls = charLines(pg);
+  if (geometry(pg, ls)) learnSpace(pg, ls);
 }
 
 // the text columns of a page (one, or two for twocolumn, plus full-width blocks such as an
-// abstract): {L, R, indent} each, found from the lines' edges; every line gets .col (index),
+// abstract): {L, R, indent} each, found from the lines' edges (and, on sparse starter pages with
+// few full lines, from TeX's \hsize in pg.pars and shared left margins); every line gets .col,
 // .justified (reaches the column's right edge, give or take protrusion) and .indented
 function geometry(pg, lines) {
   if (pg.geo !== undefined) return pg.geo;
@@ -563,9 +526,12 @@ function geometry(pg, lines) {
     for (const x of xs) { const k = bin(x); const e = m.get(k); if (e) e[1]++; else m.set(k, [x, 1]); }
     return [...m.values()].sort((a, b) => b[1] - a[1]);
   };
-  const body = lines.filter(L => L.cs.length >= 12);
-  if (body.length < 3) { pg.geo = null; return null; }
-  const pt = 65536, size = body[0].size;
+  const body = lines.filter(L => !L.num && L.cs.length >= 12);
+  const candLines = lines.filter(L => !L.num && L.cs.length >= 4);
+  if (body.length < 3 && !(pg.pars && pg.pars.length && candLines.length >= 2)) { pg.geo = null; return null; }
+  const pt = 65536;
+  const szM = modes((body.length ? body : candLines).map(l => l.size));
+  const size = szM.length ? szM[0][0] : (body[0] || candLines[0]).size;
   // right edges shared by several lines, then the left edges of the lines ending there
   const cols = [];
   for (const [R, n] of modes(body.map(l => l.x1))) {
@@ -600,6 +566,24 @@ function geometry(pg, lines) {
       if (flat && flat.length && flat[0][1] >= 2) {
         const rs = bR.map(re).sort((a, b) => a - b);
         cols.push({L: flat[0][0], R: rs[rs.length >> 1]});
+      }
+    }
+  }
+  // (sparse starter pages -- e.g. Scientific Reports, Science, Springer, PNAS, MNRAS -- have mostly
+  // 1-line paragraphs, so fewer than 2 lines share the column's right edge; TeX's own \hsize in
+  // pg.pars plus the shared left margin of the lines gives the exact column edges)
+  if (pg.pars) {
+    const finW = (g) => (g && !(g.yo > 0 && g.y) ? g.w : 0);
+    for (const ps of pg.pars) {
+      if (!ps || !ps.par || !(ps.par.hsize > 60 * pt)) continue;
+      const w = ps.par.hsize - finW(ps.glue.leftskip) - finW(ps.glue.rightskip);
+      if (w <= 60 * pt || cols.some(c => Math.abs((c.R - c.L) - w) < 2 * pt)) continue;
+      const ls = candLines.filter(l => l.x0 >= 0 && !cols.some(c => Math.abs(l.x0 - c.L) < 2 * pt) &&
+        (pg.w === 0 || l.x0 + w <= pg.w + 2 * pt) && l.x1 <= l.x0 + w + 0.5 * l.size);
+      for (const [L0, m] of modes(ls.map(l => l.x0))) {
+        if (m < 2 && !(cols.length === 0 && ls.some(l => Math.abs(l.x0 - L0) < pt && l.cs.length >= 12))) break;
+        if (cols.some(c => Math.abs(c.R - (L0 + w)) < 2 * pt && Math.abs(c.L - L0) < 30 * pt)) continue;
+        cols.push({L: L0, R: L0 + w});
       }
     }
   }
@@ -659,14 +643,14 @@ function geometry(pg, lines) {
     }
     prev = l;
   }
-  // the baseline distance of each text size (captions and footnotes are set smaller)
+  // the baseline distance of each text size (captions, footnotes, \onehalfspacing, \doublespacing)
   const bsBy = {};
   const per = {};
   for (let k = 1; k < lines.length; k++) {
     const a = lines[k - 1], b = lines[k];
     if (Math.abs(a.size - b.size) > 0.02 * a.size || a.col !== b.col) continue;
     const d = b.v - a.v;
-    if (d > 0.9 * a.size && d < 1.8 * a.size) (per[a.size] = per[a.size] || []).push(d);
+    if (d > 0.9 * a.size && d < 2.6 * a.size) (per[a.size] = per[a.size] || []).push(d);
   }
   for (const sz in per) { const m = modes(per[sz]); if (m.length) bsBy[sz] = m[0][0]; }
   const main = cols[0];
@@ -726,21 +710,8 @@ function usePage(pg, P, chosen) {
 const glueP = (name) => PAGE.glue[name] || ZG;
 const nonzero = (g) => !!(g.w || g.y || g.z);
 const codesOf = (fd, c) => (fd && fd.mt && fd.mt.codes[c]) || null;
-const efOf = (c) => { const k = codesOf(c.fd, c.c); return k ? k[2] : 1000; };
-function limits(fd) {
-  if (fd.mt) return {st: fd.mt.st, sh: fd.mt.sh, step: fd.mt.step || 1};
-  const e = LEARN.exp[fd.base] || 0;
-  return {st: e, sh: e, step: 1};
-}
-const expandable = (fd) => { const l = limits(fd); return l.st > 0 || l.sh > 0; };
-const fixStep = (e, step) => { const s = Math.max(1, step); return Math.round(e / s) * s; };
 
-// ---------- items: TeX's material for a paragraph ----------
-// box: {t: 'box', cs: [{fd, c, f, w0 (unexpanded width), k0 (unexpanded kern after), dv, t, src}],
-//       w (natural width), fst/fsh (how much its fonts can stretch/shrink)}
-// glue: {t: 'glue', w, y, z, brk}, penalty: {t: 'pen', p, w (width if broken), flag, hy (hyphen char)}
-
-const SCRIPTSPACE = 32768;   // LaTeX's \scriptspace: 0.5pt after a sub- or superscript
+// ---------- interword spacing (for setJustified) ----------
 const SF = {'.': 3000, '?': 3000, '!': 3000, ':': 2000, ';': 1500, ',': 1250, ')': 0, ']': 0, "'": 0, '’': 0, '”': 0};
 // the space factor after a box (TeX: from the \sfcode of each character typed; closing quotes
 // and brackets leave it alone)
@@ -790,43 +761,6 @@ function glueAfter(pg, box, textCh, fd) {
   return {t: 'glue', w: g.w, y: g.y, z: g.z, brk: true};
 }
 
-function boxMetrics(b) {
-  let w = 0, fst = 0, fsh = 0;
-  b.cs.forEach((c, k) => {
-    const kern = k < b.cs.length - 1 ? c.k0 : 0;
-    w += c.w0 + kern;
-    if (!c.noexp && expandable(c.fd)) {   // pdfTeX's char_stretch/char_shrink and kern_stretch/kern_shrink
-      const l = limits(c.fd), ef = efOf(c);
-      fst += Math.round((expandedW(c.w0, l.st) - c.w0) * ef / 1000);
-      fsh += Math.round((c.w0 - expandedW(c.w0, -l.sh)) * ef / 1000);
-      if (kern) { fst += expandedW(kern, l.st) - kern; fsh += kern - expandedW(kern, -l.sh); }
-    }
-  });
-  b.w = w + (b.tail || 0); b.fst = fst; b.fsh = fsh;
-  return b;
-}
-
-// a page box as item: characters with their unexpanded widths and kerns
-function boxItem(pg, box, lineV, lineE) {
-  const cs = box.cs.map((ch, k) => {
-    const fd = pg.fonts[ch.f];
-    const next = box.cs[k + 1];
-    const e = 1 + fd.e / 1000;
-    let k0 = next ? (next.h - (ch.h + ch.w)) / e : 0;
-    if (next && next.f === ch.f) {   // the font's own kern, exactly, where the page agrees
-      const tk = tfmKern(fd, ch.c, next.c);
-      if (tk !== null && Math.abs(tk - k0) < 0.05 * 65536) k0 = tk;
-      else if (tk === null && Math.abs(k0) < 0.02 * 65536) k0 = 0;
-    } else if (next && Math.abs(k0) < 0.02 * 65536) k0 = 0;
-    const sub = Math.abs(ch.v - lineV) > 0.1 * fd.size;
-    // not expanded with the line: a character in a box of its own (a \textsuperscript mark);
-    // the page shows which: an expanded line's characters carry its expanded font
-    const noexp = lineE ? (fd.e !== lineE && expandable(fd) && !fd.e) || !expandable(fd) : sub;
-    return {f: ch.f, fd, c: ch.c, w0: tfmW(fd, ch.c), k0, dv: ch.v - lineV, t: ch.t, src: ch, sub, noexp};
-  });
-  return boxMetrics({t: 'box', cs, math: box.math, text: box.text});
-}
-
 const hyphenCode = (fd) => (fd.mt ? fd.mt.hy : 45);
 
 // how much a line's interword glue is stretched (> 0) or shrunk (< 0), as a ratio of its
@@ -838,7 +772,8 @@ function lineRatio(pg, L) {
     if (a.math || b.math) continue;
     const ch = a.cs[a.cs.length - 1], fd = pg.fonts[ch.f];
     if (!fd || isMathFont(fd)) continue;
-    const it = boxItem(pg, a, L.v), g = glueAfter(pg, it);
+    const cs = a.cs.map(c => ({fd: pg.fonts[c.f], c: c.c, t: c.t, sub: Math.abs(c.v - L.v) > 0.1 * pg.fonts[c.f].size}));
+    const g = glueAfter(pg, {cs, math: a.math});
     const d = b.gap - g.w;
     const r = d >= 0 ? (g.y > 0 ? d / g.y : 0) : (g.z > 0 ? d / g.z : 0);
     rs.push(r);
@@ -849,621 +784,6 @@ function lineRatio(pg, L) {
   rs.sort((a, b) => a - b);
   const m = rs.length >> 1;
   return rs.length % 2 ? rs[m] : (rs[m - 1] + rs[m]) / 2;
-}
-
-// The glue of a gap of TeX's page: the model's (g), if it gives the gap at the line's glue ratio;
-// else the glue that does: the space with another space factor (a period TeX did not take as a
-// sentence end, or did), or a fixed skip of the gap's width (a label's \enskip, \newblock's skip)
-function fitGlue(g, gap, r, ch) {
-  const pt = 65536, at = (x) => x.w + (r > 0 ? r * x.y : r * x.z);
-  // (small differences are the page's own noise -- expansion, kerns --, not another glue: kept)
-  if (gap === undefined || gap === null || Math.abs(at(g) - gap) <= 0.5 * pt) return g;
-  if (ch && ch.fd && !glueP('spaceskip').w) {
-    const w = fontParam(ch.fd, 2), y = fontParam(ch.fd, 3), z = fontParam(ch.fd, 4), x7 = fontParam(ch.fd, 7) || 0;
-    for (const sf of [1000, 1250, 1500, 2000, 3000]) {
-      const v = {w: w + (sf >= 2000 ? x7 : 0), y: Math.floor(y * sf / 1000), z: Math.floor(z * 1000 / sf)};
-      if (Math.abs(at(v) - gap) <= 0.2 * pt) return {t: 'glue', w: v.w, y: v.y, z: v.z, brk: true, fit: sf};
-    }
-  }
-  // within a point: this space, its natural width set so it makes the gap at the line's ratio
-  // (its stretch a guess: 'adj', checked when the line's ratio changes)
-  if (Math.abs(at(g) - gap) <= 1.0 * pt) return {t: 'glue', w: gap - (r > 0 ? r * g.y : r * g.z), y: g.y, z: g.z, brk: true, fit: 'adj'};
-  // else a skip of its own (a label's \enskip; \newblock's): fixed, its width the gap's
-  return {t: 'glue', w: gap, y: 0, z: 0, brk: true, fit: 'rigid'};
-}
-
-// TeX's spacing between the atoms of a formula, from what the page shows: thin (3mu), medium
-// (4mu plus 2mu minus 4mu) or thick (5mu plus 5mu), at the line's glue ratio; mu = 1/18 em of
-// the formula's size. A gap that is none of them (a kern) stays as it is.
-function mathGlue(gap, L, box) {
-  const mu = (box.cs[0] ? box.cs[0].fd.size : L.size) / 18, r = L.ratio || 0, pt = 65536;
-  // a gap is one of the spaces plus, possibly, a kern (an italic correction): the space with
-  // the smallest kern that fits, else (no space fits) a kern
-  let best = null;
-  for (const [w, y, z] of [[3, 0, 0], [4, 2, 4], [5, 5, 0]]) {
-    const nat = gap - (r > 0 ? r * y * mu : r * z * mu), kern = nat - w * mu;
-    if (kern < -0.25 * pt || kern > 1.5 * pt) continue;
-    if (!best || Math.abs(kern) < Math.abs(best.kern)) best = {kern, w: w * mu, y: y * mu, z: z * mu};
-  }
-  if (best) return {t: 'glue', w: best.w + best.kern, y: best.y, z: best.z, brk: false};
-  return {t: 'glue', w: gap, y: 0, z: 0, brk: false};
-}
-// a paragraph's items from its page lines, as TeX had them before breaking: words that TeX
-// hyphenated at a line end are whole again (their hyphen gone); a word continuing after an
-// explicit hyphen is marked (TeX does not hyphenate it). tex: where TeX broke the lines, as
-// character counts (charBreaks)
-function paraItems(pg, lines, tokSet) {
-  const items = [], tex = [], joined = new Set();
-  let textCh = null;
-  for (const L of lines) { if (textCh) break; for (const b of L.boxes) { const c = !b.math && b.cs.find(x => !isMathFont(pg.fonts[x.f])); if (c) { textCh = {fd: pg.fonts[c.f], c: c.c, t: c.t}; break; } } }
-  const lineBoxItems = new Array(lines.length);
-  for (let li = 0; li < lines.length; li++) {
-    const L = lines[li];
-    const n = new Map();
-    for (const c of L.cs) { const e = pg.fonts[c.f].e; if (e) n.set(e, (n.get(e) || 0) + 1); }
-    L.e = 0; let best = 0;
-    for (const [e, k] of n) if (k > best) { best = k; L.e = e; }
-    // build each boxItem once and reuse for both lineRatio and item assembly
-    const bIts = new Array(L.boxes.length);
-    for (let bi = 0; bi < L.boxes.length; bi++) bIts[bi] = boxItem(pg, L.boxes[bi], L.v, L.e);
-    lineBoxItems[li] = bIts;
-    const rs = [];
-    for (let k = 1; k < L.boxes.length; k++) {
-      const a = L.boxes[k - 1], b = L.boxes[k];
-      if (a.math || b.math) continue;
-      const ch = a.cs[a.cs.length - 1], fd = pg.fonts[ch.f];
-      if (!fd || isMathFont(fd)) continue;
-      const g = glueAfter(pg, bIts[k - 1]);
-      const d = b.gap - g.w;
-      rs.push(d >= 0 ? (g.y > 0 ? d / g.y : 0) : (g.z > 0 ? d / g.z : 0));
-    }
-    if (!rs.length) L.ratio = 0;
-    else { rs.sort((a, b) => a - b); const m = rs.length >> 1; L.ratio = rs.length % 2 ? rs[m] : (rs[m - 1] + rs[m]) / 2; }
-  }
-  let nch = 0, nBoxes = 0;
-  const count = (b) => { nch += b.cs.length; nBoxes++; };
-  for (let li = 0; li < lines.length; li++) {
-    const L = lines[li], bIts = lineBoxItems[li];
-    for (let bi = 0; bi < L.boxes.length; bi++) {
-      if (bi === 0 && joined.has(li)) continue;   // the second half of a word broken at the line end
-      const b = L.boxes[bi], it = bIts[bi];
-      if (items.length && bi > 0) {
-        const prev = items[items.length - 1];
-        if (prev.math && it.math) items.push(mathGlue(b.gap, L, it));   // inside a formula
-        else {
-          let last = textCh;
-          for (let q = prev.cs.length - 1; q >= 0; q--) if (!isMathFont(prev.cs[q].fd)) { last = prev.cs[q]; break; }
-          // (a formula ending in a sub- or superscript -- $x_6$; its digit in a text font, cmr7 --: TeX's
-          // \scriptspace (0.5pt) after the script, part of the formula's width, not the space's: taken so where the
-          // gap less it is nearer the space at the line's ratio -- a fraction's raised and lowered characters
-          // have none)
-          const base = glueAfter(pg, prev, textCh), r = L.ratio, at = (x) => x.w + (r > 0 ? r * x.y : r * x.z);
-          let gap = b.gap;
-          if (!prev.tail && prev.cs.length && prev.cs[prev.cs.length - 1].sub && prev.cs.some(c => isMathFont(c.fd)) &&
-              Math.abs(at(base) - (gap - SCRIPTSPACE)) < Math.abs(at(base) - gap)) { gap -= SCRIPTSPACE; prev.tail = SCRIPTSPACE; boxMetrics(prev); }
-          let g = fitGlue(base, gap, r, last);
-          // a space after a group in another font (\texttt{...} and): TeX set it in the font
-          // around the group, the next word's
-          let nc = null;
-          if (!it.math) for (let q = 0; q < it.cs.length; q++) if (!isMathFont(it.cs[q].fd)) { nc = it.cs[q]; break; }
-          if (g.fit === 'rigid' && nc && last && last.fd && nc.fd.base !== last.fd.base) {
-            const g2 = fitGlue(glueAfter(pg, prev, textCh, nc.fd), gap, L.ratio, {fd: nc.fd});
-            if (g2.fit !== 'rigid') g = g2;
-          }
-          // (a guess right only at this line's ratio: a gap next to a formula (an accent's kern, a
-          // math space), or near a paragraph's start a space of another space factor than TeX gives
-          // after that character (a run-in head's skip: theorem, \paragraph))
-          if ((g.fit === 'rigid' && (prev.math || it.math)) || g.fit === 'adj' || (typeof g.fit === 'number' && nBoxes <= 4 && !prev.math && g.fit !== spaceFactor(prev))) g.r0 = L.ratio;
-          items.push(g);
-        }
-      }
-      items.push(it); count(it);
-      // (the text's font: from the box's text before any formula in it -- a formula's script or digit is in
-      // a text font, cmr7, not the text's)
-      if (!it.math) for (let q = 0; q < it.cs.length; q++) { if (isMathFont(it.cs[q].fd)) break; textCh = it.cs[q]; break; }
-    }
-    if (li === lines.length - 1) break;
-    // the line break: a hyphenated word, an explicit hyphen, or interword glue
-    const last = items[items.length - 1], lc = last.cs[last.cs.length - 1];
-    const nb = lines[li + 1].boxes[0];
-    if (lc && (lc.c === hyphenCode(lc.fd) || lc.c === 45 || lc.c === 127) && nb && !nb.math) {
-      const pre = last.text.replace(/[-\u00ad\u2010]$/, ''), word = (pre.split(/[^\p{L}\p{N}]/u).pop() + (nb.text.match(/^[\p{L}\p{N}]+/u) || [''])[0]).toLowerCase();
-      const hyphenated = !tokSet || tokSet.has(word.normalize('NFKC'));
-      const next = lineBoxItems[li + 1][0];
-      if (hyphenated) {   // one word again: TeX's hyphen only existed at the break
-        last.cs.pop(); nch--;
-        last.cs[last.cs.length - 1].k0 = 0;
-        tex.push(nch);
-        last.cs.push(...next.cs); last.text = pre + nb.text; boxMetrics(last);
-        nch += next.cs.length;
-      } else {   // an explicit hyphen: TeX may break after it; the rest is not hyphenated
-        tex.push(nch);
-        items.push({t: 'pen', p: LB.exhyphenpenalty, w: 0, flag: true});
-        next.cont = true;
-        items.push(next); count(next);
-      }
-      joined.add(li + 1);
-    } else {
-      tex.push(nch);
-      items.push(glueAfter(pg, last, textCh));
-    }
-  }
-  tex.push(nch);
-  return {items, tex};
-}
-
-// where breaks (item indices) end the lines, in characters from the start of the paragraph
-function charBreaks(items, breaks) {
-  const out = [];
-  let n = 0, k = 0;
-  for (const b of breaks) {
-    for (; k < b && k < items.length; k++) if (items[k].t === 'box') n += items[k].cs.length;
-    out.push(n);
-  }
-  return out;
-}
-// the item index of a break at character count n (glue or penalty there), or -1
-function breakAt(items, n) {
-  let c = 0;
-  for (let k = 0; k < items.length; k++) {
-    if (items[k].t === 'box') c += items[k].cs.length;
-    else if (c === n && (items[k].t === 'pen' || (items[k].t === 'glue' && items[k].brk))) return k;
-    if (c > n) return -1;
-  }
-  return -1;
-}
-
-// ---------- hyphenation (Liang) ----------
-const HYCACHE = new Map();
-let HYFOR = null, HYMAX = 10, HYVER = 0;
-function hyphenate(word) {
-  if (!HYPH) return [];
-  if (HYFOR !== HYPH) {
-    HYCACHE.clear(); HYFOR = HYPH; HYVER++;
-    let mx = 1;
-    for (const k in HYPH.pat) if (k.length > mx) mx = k.length;
-    HYMAX = Math.min(10, mx);
-  }   // another document's patterns
-  const key = word + '|' + LB.lefthyphenmin + '|' + LB.righthyphenmin;
-  let r = HYCACHE.get(key);
-  if (!r) { r = hyphenate1(word); HYCACHE.set(key, r); }
-  return r;
-}
-function hyphenate1(word) {
-  const w = word.toLowerCase();
-  if (HYPH.exc[w]) return HYPH.exc[w];
-  const s = '.' + w + '.', n = s.length, v = new Int8Array(n + 1), pat = HYPH.pat;
-  for (let i = 0; i < n; i++) {
-    const end = n < i + HYMAX ? n : i + HYMAX;
-    for (let j = i + 1; j <= end; j++) {
-      const p = pat[s.slice(i, j)];
-      if (p) for (let k = 0; k < p.length; k++) if (p[k] > v[i + k]) v[i + k] = p[k];
-    }
-  }
-  const out = [];
-  for (let k = LB.lefthyphenmin; k <= w.length - LB.righthyphenmin; k++) if (v[k + 1] & 1) out.push(k);
-  return out;
-}
-
-// split word boxes at their hyphenation points (TeX's second pass)
-// TeX's breaks after explicit hyphens: after a font's \hyphenchar in a word (control-well) TeX puts
-// an empty discretionary (\exhyphenpenalty, a hyphen break): the box is split there; the part after
-// it is not hyphenated (TeX's hyphenation starts at a word after glue)
-function explicitHyphens(items) {
-  let any = false;
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    if (it.t === 'box' && !it.math && it.cs.length > 2) {
-      const cs = it.cs;
-      for (let k = 1; k < cs.length - 1; k++) if (cs[k].c === hyphenCode(cs[k].fd)) { any = true; break; }
-      if (any) break;
-    }
-  }
-  if (!any) return items;
-  const out = [];
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    if (it.t !== 'box' || it.math) { out.push(it); continue; }
-    let start = 0, cont = !!it.cont;
-    for (let k = 1; k < it.cs.length - 1; k++) {
-      if (it.cs[k].c !== hyphenCode(it.cs[k].fd)) continue;
-      out.push(boxMetrics({t: 'box', cs: it.cs.slice(start, k + 1), text: '', math: false, cont}));
-      out.push({t: 'pen', p: LB.exhyphenpenalty, w: 0, flag: true});
-      start = k + 1; cont = true;
-    }
-    if (start === 0) { out.push(it); continue; }
-    out.push(boxMetrics({t: 'box', cs: it.cs.slice(start), text: '', math: false, cont: true, tail: it.tail}));
-  }
-  return out;
-}
-
-const HYBOX = new WeakMap();   // box -> {sig, parts: [box, ...], hy} (penalties created fresh: nearTie mutates .p)
-const WORD_HY_RE = /^([^\p{L}]*)(\p{L}+)([^\p{L}]*)$/u;
-const UPPER_RE = /^\p{Lu}/u;
-function withHyphens(items) {
-  items = explicitHyphens(items);
-  const out = [];
-  if (HYPH && HYFOR !== HYPH) hyphenate('');   // keep HYVER fresh
-  const sig = `${HYVER}|${LB.lefthyphenmin}|${LB.righthyphenmin}|${LB.uchyph > 0 ? 1 : 0}`;
-  const hp = LB.hyphenpenalty, minLen = LB.lefthyphenmin + LB.righthyphenmin;
-  for (let ii = 0; ii < items.length; ii++) {
-    const it = items[ii];
-    if (it.t !== 'box' || it.math || it.cont) { out.push(it); continue; }
-    let cached = HYBOX.get(it);
-    if (!cached || cached.sig !== sig) {
-      let parts = null, hy = null;
-      const cs = it.cs, ncs = cs.length;
-      if (ncs >= minLen) {
-        let text = '';
-        for (let k = 0; k < ncs; k++) text += cs[k].t;
-        const m = text.match(WORD_HY_RE);
-        const hc = hyphenCode(cs[0].fd);
-        if (m && m[2].length >= minLen && hc >= 0 && hc <= 255 && (LB.uchyph > 0 || !UPPER_RE.test(m[2]))) {
-          const pos = hyphenate(m[2]);
-          if (pos.length) {
-            const cuts = [], lead = m[1].length;
-            let n = 0;
-            for (let k = 0; k < ncs; k++) {
-              const before = n, t = cs[k].t || '';
-              n += t.length <= 1 ? t.length : [...t].length;
-              if (before < n) for (let pi = 0; pi < pos.length; pi++) if (pos[pi] + lead === n) cuts.push(k);
-            }
-            if (cuts.length) {
-              hy = hyphenChar(cs[0], hc);
-              parts = [];
-              let start = 0;
-              for (let ci = 0; ci < cuts.length; ci++) {
-                const k = cuts[ci];
-                parts.push(boxMetrics({t: 'box', cs: cs.slice(start, k + 1), text: '', math: false}));
-                start = k + 1;
-              }
-              parts.push(boxMetrics({t: 'box', cs: cs.slice(start), text: '', math: false, tail: it.tail}));
-            }
-          }
-        }
-      }
-      cached = {sig, parts, hy};
-      HYBOX.set(it, cached);
-    }
-    if (!cached.parts) { out.push(it); continue; }
-    const parts = cached.parts, hy = cached.hy, hyW = hy ? hy.w0 : 0;
-    for (let pi = 0; pi < parts.length; pi++) {
-      if (pi > 0) out.push({t: 'pen', p: hp, w: hyW, flag: true, hy, auto: true});
-      out.push(parts[pi]);
-    }
-  }
-  return out;
-}
-function hyphenChar(c, code) {
-  if (code === undefined) code = hyphenCode(c.fd);
-  if (!tfmW(c.fd, code)) return null;
-  return {f: c.f, fd: c.fd, c: code, w0: tfmW(c.fd, code), k0: 0, dv: 0, t: '-'};
-}
-
-// ---------- Knuth-Plass ----------
-function badness(t, s) {
-  if (t === 0) return 0;
-  if (s <= 0) return 10000;
-  let r;
-  if (t <= 7230584) r = Math.floor((t * 297) / s);
-  else if (s >= 1663497) r = Math.floor(t / Math.floor(s / 297));
-  else r = t;
-  if (r > 1290) return 10000;
-  return Math.floor((r * r * r + 0x20000) / 0x40000);
-}
-// character protrusion into the margins (\lpcode/\rpcode x quad; or as learned from the page)
-function protrusion(c, right) {
-  if (!c || LB.protrudechars <= 0) return 0;
-  if (PAGE.exact || c.fd.mt) {
-    const k = codesOf(c.fd, c.c);
-    return k && k[right ? 1 : 0] ? Math.round(c.fd.mt.quad * k[right ? 1 : 0] / 1000) : 0;
-  }
-  const r = (right ? LEARN.pr : LEARN.pl)[c.fd.base + '|' + c.c];
-  return r && r[0] > 0 ? r[0] * c.w0 : 0;
-}
-const protR = (c) => protrusion(c, true), protL = (c) => protrusion(c, false);
-
-// prefix sums over items (width, stretch, shrink, font stretch, font shrink), cached per items array
-const SUMS_CACHE = new WeakMap();
-function sums(items) {
-  const n = items.length;
-  const cached = SUMS_CACHE.get(items);
-  if (cached && cached.n === n) return cached;
-  const W = new Float64Array(n + 1), Y = new Float64Array(n + 1), Z = new Float64Array(n + 1);
-  const FST = new Float64Array(n + 1), FSH = new Float64Array(n + 1);
-  let w = 0, y = 0, z = 0, fst = 0, fsh = 0;
-  for (let i = 0; i < n; i++) {
-    const it = items[i], t = it.t;
-    if (t === 'box') { w += it.w; fst += it.fst; fsh += it.fsh; }
-    else if (t === 'glue') { w += it.w; y += it.y; z += it.z; }
-    W[i + 1] = w; Y[i + 1] = y; Z[i + 1] = z; FST[i + 1] = fst; FSH[i + 1] = fsh;
-  }
-  const out = {W, Y, Z, FST, FSH, n};
-  SUMS_CACHE.set(items, out);
-  return out;
-}
-// after a break at b, the line starts at the first box (glue and penalties are discarded)
-function startAfter(items, b) { let k = b + 1; while (k < items.length && items[k].t !== 'box') k++; return k; }
-
-// the material of the line from the break after item a to the break at item b
-// (b = items.length: the end of the paragraph): widths, stretch, protrusion
-function lineMaterial(items, S, a, b, width, lineNo, open, extra) {
-  const n = items.length, last = b === n && !open, it = items[b];
-  const s = startAfter(items, a);
-  let w = S.W[b] - S.W[s], y = S.Y[b] - S.Y[s] + (extra || 0), z = S.Z[b] - S.Z[s];
-  let fst = S.FST[b] - S.FST[s], fsh = S.FSH[b] - S.FSH[s];
-  let lastC = null;
-  if (b < n && it.t === 'pen') {
-    w += it.w; lastC = it.hy || null;
-    if (it.hy && expandable(it.hy.fd)) { const l = limits(it.hy.fd); fst += it.hy.w0 * l.st / 1000; fsh += it.hy.w0 * l.sh / 1000; }
-  }
-  if (!lastC) for (let k = b - 1; k >= s; k--) if (items[k].t === 'box') { const cs = items[k].cs; lastC = cs[cs.length - 1]; break; }
-  // an indented first line starts with the (empty) indent box: nothing protrudes on the left
-  const firstC = lineNo === 0 && width.indented ? null : items[s] && items[s].t === 'box' ? items[s].cs[0] : null;
-  // \leftskip, \rightskip, and \parfillskip on the last line
-  const bg = last ? PAGE.bgLast : PAGE.bg;
-  return {w: w + bg.w, y: y + bg.y, z: z + bg.z, fst, fsh, firstC, lastC, inf: bg.inf, last, s};
-}
-
-// badness and fitness class of a line, as pdfTeX's try_break computes them
-function lineBadness(items, S, a, b, width, lineNo, open, extra) {
-  const M = lineMaterial(items, S, a, b, width, lineNo, open, extra);
-  let L = width(lineNo);
-  if (LB.protrudechars > 1) L += protL(M.firstC) + (M.last ? 0 : protR(M.lastC));
-  let d = Math.round(L - M.w);
-  // pdfTeX (\pdfadjustspacing=2): the fonts take the shortfall first; if they can take all of
-  // it, what is left is half an expansion step's worth
-  if (LB.adjustspacing > 1 && d !== 0) {
-    const fst = Math.round(M.fst), fsh = Math.round(M.fsh);
-    if (d > 0 && fst > 0) d = fst > d ? Math.floor(Math.floor(fst / Math.max(1, Math.floor(LB.st / LB.step))) / 2) : d - fst;
-    else if (d < 0 && fsh > 0) d = fsh > -d ? -Math.floor(Math.floor(fsh / Math.max(1, Math.floor(LB.sh / LB.step))) / 2) : d + fsh;
-  }
-  if (d > 0) {
-    if (M.inf) return {bad: 0, fit: 2};
-    const bad = badness(d, M.y); return {bad, fit: bad > 99 ? 0 : bad > 12 ? 1 : 2};
-  }
-  const bad = -d > M.z ? 10001 : badness(-d, M.z);
-  return {bad, fit: bad > 12 ? 3 : 2};
-}
-
-function demerits(items, b, bad, fit, prev) {
-  const last = b === items.length, it = items[b];
-  const pi = last ? -10000 : it.t === 'pen' ? it.p : 0;
-  const flag = !last && it.t === 'pen' && !!it.flag;
-  const lb = LB.linepenalty + Math.min(bad, 10000);
-  let dem = Math.abs(lb) >= 10000 ? 100000000 : lb * lb;
-  if (pi > 0) dem += pi * pi; else if (pi > -10000) dem -= pi * pi;
-  if (flag && prev.flag) dem += LB.doublehyphendemerits;
-  if (last && prev.flag) dem += LB.finalhyphendemerits;
-  if (Math.abs(fit - prev.fit) > 1) dem += LB.adjdemerits;
-  return {dem, flag, pi};
-}
-
-// total demerits of given breaks
-function scoreBreaks(items, breaks, width, threshold) {
-  setLimits(items);
-  const S = sums(items);
-  let prev = {b: -1, fit: 2, flag: false}, total = 0;
-  const lines = [];
-  breaks.forEach((b, li) => {
-    const {bad, fit} = lineBadness(items, S, prev.b, b, width, li);
-    const {dem, flag} = demerits(items, b, bad, fit, prev);
-    lines.push({bad, fit, dem});
-    total += dem;
-    prev = {b, fit, flag};
-  });
-  return {total, lines, ok: lines.every(l => l.bad <= threshold)};
-}
-
-// break items into lines of widths width(line) (the last line ends the paragraph).
-// Returns the break indices (item index; the last one is items.length) or null.
-function knuthPlass(items, width, threshold, final, open, extra, track, starts, first) {
-  const n = items.length, S = sums(items);
-  const SW = S.W, SY = S.Y, SZ = S.Z, SFST = S.FST, SFSH = S.FSH;
-  const ex = extra || 0;
-  const doProt = LB.protrudechars > 1, doAdj = LB.adjustspacing > 1;
-  const stSteps = doAdj ? Math.max(1, Math.floor(LB.st / LB.step)) : 1;
-  const shSteps = doAdj ? Math.max(1, Math.floor(LB.sh / LB.step)) : 1;
-  const linePen = LB.linepenalty, dblHy = LB.doublehyphendemerits, finHy = LB.finalhyphendemerits, adjDem = LB.adjdemerits;
-  const indented = !!width.indented;
-
-  // precompute nextBox[k + 1] = startAfter(items, k) and prevBox[k] = last box index < k
-  const nextBox = new Int32Array(n + 2);
-  let nb = n;
-  nextBox[n + 1] = n;
-  for (let k = n - 1; k >= 0; k--) { if (items[k].t === 'box') nb = k; nextBox[k + 1] = nb; }
-  nextBox[0] = nb;
-
-  const prevBox = new Int32Array(n + 1);
-  let pb = -1;
-  for (let k = 0; k <= n; k++) { prevBox[k] = pb; if (k < n && items[k].t === 'box') pb = k; }
-
-  const makeNode = (b, line, fit, dem, prev, flag) => {
-    const s = nextBox[b + 1];
-    let lw = width(line);
-    if (doProt && !(line === 0 && indented) && s < n && items[s].t === 'box') lw += protL(items[s].cs[0]);
-    return {b, line, fit, dem, prev, flag, s, sw: SW[s], sy: SY[s], sz: SZ[s], sfst: SFST[s], sfsh: SFSH[s], lw};
-  };
-
-  // (starts: the paragraph may begin after any of these breaks, the best of them wins)
-  let active = [];
-  const initStarts = starts || [-1];
-  for (let i = 0; i < initStarts.length; i++) active.push(makeNode(initStarts[i], 0, 2, 0, null, false));
-  let nextActive = [];
-
-  const legal = [];
-  for (let k = 0; k < n; k++) {
-    const it = items[k];
-    if (it.t === 'glue' && it.brk && k > 0 && items[k - 1].t === 'box') legal.push(k);
-    else if (it.t === 'pen' && it.p < 10000) legal.push(k);
-  }
-  legal.push(n);   // the end of the paragraph (forced)
-
-  for (let li = 0; li < legal.length; li++) {
-    const b = legal[li];
-    const isEnd = b === n, last = isEnd && !open, it = isEnd ? null : items[b];
-    const isPen = !isEnd && it.t === 'pen';
-    const pi = isEnd ? -10000 : isPen ? it.p : 0;
-    const flag = isPen && !!it.flag;
-    const piDem = pi > 0 ? pi * pi : pi > -10000 ? -(pi * pi) : 0;
-    const bg = last ? PAGE.bgLast : PAGE.bg;
-    let penW = bg.w, penFst = 0, penFsh = 0, hasHy = false, prVal = 0;
-    if (isPen) {
-      penW += it.w;
-      const hy = it.hy;
-      if (hy) {
-        hasHy = true;
-        if (doProt && !last) prVal = protR(hy);
-        if (expandable(hy.fd)) { const l = limits(hy.fd); penFst = hy.w0 * l.st / 1000; penFsh = hy.w0 * l.sh / 1000; }
-      }
-    }
-    const pbi = prevBox[b];
-    if (!hasHy && doProt && !last && pbi >= 0) {
-      const pcs = items[pbi].cs;
-      prVal = protR(pcs[pcs.length - 1]);
-    }
-    const bw = SW[b] + penW, by = SY[b] + ex + bg.y, bz = SZ[b] + bg.z;
-    const bfst = SFST[b] + penFst, bfsh = SFSH[b] + penFsh, bgInf = bg.inf;
-
-    let best0 = null, best1 = null, best2 = null, best3 = null;
-    nextActive.length = 0;
-    const alen = active.length;
-    for (let ai = 0; ai < alen; ai++) {
-      const a = active[ai];
-      const s = a.s;
-      if (s > b) { nextActive.push(a); continue; }
-      let L = a.lw;
-      if (doProt && !last && (hasHy || pbi >= s)) L += prVal;
-      let d = Math.round(L - (bw - a.sw));
-      if (doAdj && d !== 0) {
-        if (d > 0) {
-          const fst = Math.round(bfst - a.sfst);
-          if (fst > 0) d = fst > d ? Math.floor(Math.floor(fst / stSteps) / 2) : d - fst;
-        } else {
-          const fsh = Math.round(bfsh - a.sfsh);
-          if (fsh > 0) d = fsh > -d ? -Math.floor(Math.floor(fsh / shSteps) / 2) : d + fsh;
-        }
-      }
-      let bad, fit;
-      if (d > 0) {
-        if (bgInf) { bad = 0; fit = 2; }
-        else { bad = badness(d, by - a.sy); fit = bad > 99 ? 0 : bad > 12 ? 1 : 2; }
-      } else {
-        const mz = bz - a.sz;
-        bad = -d > mz ? 10001 : badness(-d, mz);
-        fit = bad > 12 ? 3 : 2;
-      }
-      if (!(bad > 10000 || pi === -10000)) nextActive.push(a);   // else: deactivate (overfull, or past a forced break)
-      if (bad <= threshold || (final && bad > 10000 && alen === 1)) {
-        if (first && a.line === 0 && !first.has(b)) continue;
-        const lb = linePen + (bad < 10000 ? bad : 10000);
-        let dem = (lb >= 10000 || lb <= -10000 ? 100000000 : lb * lb) + piDem;
-        if (flag && a.flag) dem += dblHy;
-        if (isEnd && a.flag) dem += finHy;
-        const df = fit - a.fit;
-        if (df > 1 || df < -1) dem += adjDem;
-        const tot = dem + a.dem;
-        // TeX: d <= minimal_demerits (a later active node wins a tie); new nodes go at the end
-        if (fit === 0) { if (!best0 || tot <= best0.dem) best0 = {dem: tot, a}; }
-        else if (fit === 1) { if (!best1 || tot <= best1.dem) best1 = {dem: tot, a}; }
-        else if (fit === 2) { if (!best2 || tot <= best2.dem) best2 = {dem: tot, a}; }
-        else { if (!best3 || tot <= best3.dem) best3 = {dem: tot, a}; }
-        // (track: the best demerits of track.m lines ending at each break, for openEnds)
-        if (track && a.line + 1 === track.m && !(tot >= track.ends.get(b))) track.ends.set(b, tot);
-      }
-    }
-    if (best0) nextActive.push(makeNode(b, best0.a.line + 1, 0, best0.dem, best0.a, flag));
-    if (best1) nextActive.push(makeNode(b, best1.a.line + 1, 1, best1.dem, best1.a, flag));
-    if (best2) nextActive.push(makeNode(b, best2.a.line + 1, 2, best2.dem, best2.a, flag));
-    if (best3) nextActive.push(makeNode(b, best3.a.line + 1, 3, best3.dem, best3.a, flag));
-    const tmp = active; active = nextActive; nextActive = tmp;
-    if (!active.length) return null;
-  }
-  let best = null;
-  for (let i = 0; i < active.length; i++) {
-    const a = active[i];
-    if (a.b === n && (!best || a.dem < best.dem)) best = a;
-  }
-  if (!best) return null;
-  const out = [];
-  for (let a = best; a && a.b >= 0; a = a.prev) out.push(a.b);
-  return out.reverse();
-}
-
-// the expansion limits line_break works with (max_stretch_ratio, cur_font_step): the
-// paragraph's first expandable font's
-function setLimits(items) {
-  LB.st = LB.sh = LB.expand; LB.step = 1;
-  for (const it of items) if (it.t === 'box') for (const c of it.cs) if (!c.noexp && expandable(c.fd)) {
-    const l = limits(c.fd); LB.st = l.st; LB.sh = l.sh; LB.step = l.step; return;
-  }
-}
-
-// TeX's line breaking: \pretolerance pass without hyphenation, \tolerance pass with, then
-// (\emergencystretch > 0) a final pass with that much more stretch on every line
-// is there a layout without break k of result r (from breakParagraph) nearly as good as r's?
-const BEFORE = (typeof process !== 'undefined' && process.env && process.env.GTX_BEFORE !== undefined) ? +process.env.GTX_BEFORE : 1;
-const TIE = (typeof process !== 'undefined' && process.env && process.env.GTX_TIE !== undefined) ? +process.env.GTX_TIE : 0;
-function nearTie(r, k, width, open) {
-  // when r came from knuthPlass (pass > 0) and TIE === 0, forbidding a break cannot produce a
-  // strictly lower demerit layout (same objective, strict subset of feasible paths)
-  if (r.pass > 0 && TIE <= 0 && !open && !r.extra && (r.pass !== 2 || LB.emergencystretch <= 0)) return false;
-  const its = r.items, b = r.breaks[k], it = its[b];
-  if (!it || (it.t !== 'glue' && it.t !== 'pen')) return false;
-  const tol = r.pass === 1 ? LB.pretolerance : Math.min(LB.tolerance, 10000);
-  const save = it.t === 'glue' ? it.brk : it.p;
-  if (it.t === 'glue') it.brk = false; else it.p = 10000;
-  let alt = null;
-  try { alt = knuthPlass(its, width, tol, r.pass !== 1, open, r.extra); } finally { if (it.t === 'glue') it.brk = save; else it.p = save; }
-  if (!alt) return false;
-  const a = scoreBreaks(its, r.breaks, width, 10000).total, c = scoreBreaks(its, alt, width, 10000).total;
-  // (TeX's breaks kept -- the model does not find them itself --: only when the model knows of no
-  // better layout either; else TeX very likely breaks anew)
-  return c - a < (r.pass === 0 ? 0 : TIE);
-}
-
-// a paragraph that goes on past the page: m lines may also end before the page's last word (the
-// rest goes over to the next page). For each such end (as a character count), how much better
-// (demerits) its lines are than the layout ending where the page ends now
-function openEnds(items, width, m, r) {
-  const tol = r.pass === 1 ? LB.pretolerance : r.pass === 4 ? 10000 : Math.min(LB.tolerance, 10000);
-  setLimits(items);
-  const track = {m, ends: new Map()};
-  knuthPlass(items, width, tol, r.pass !== 1 && r.pass !== 2, true, r.extra, track);
-  const atN = track.ends.get(items.length), out = new Map();
-  if (atN === undefined) return out;
-  const cb = charBreaks(items, [...track.ends.keys()]);
-  [...track.ends.entries()].forEach(([b, d], k) => { if (b < items.length) out.set(cb[k], atN - d); });
-  return out;
-}
-
-// a paragraph that began before this page (or column): TeX may also start this page's part later
-// (its first words go back to the column before) or earlier (the last words there come over).
-// items: this page's part, after the last line before (pre items, ending with the glue its break
-// discarded: base) when known. How much better (demerits) the best m lines from another start are
-// than those from base (-Infinity: no other start). One run for base, one for all the others
-const CONT_SLACK = typeof process !== 'undefined' && process.env && process.env.GTX_SLACK !== undefined ? +process.env.GTX_SLACK : 0;
-const CONT_STARTS = 6, CONT_LINES = 30, CONT_OLD = new WeakMap();
-const count0 = (its, b) => { let n = 0; for (let k = 0; k < b; k++) if (its[k].t === 'box') n += its[k].cs.length; return n; };
-function contGain(items, width, m, r, open, base, first) {
-  const tol = r.pass === 1 ? LB.pretolerance : r.pass === 4 ? 10000 : Math.min(LB.tolerance, 10000);
-  const final = r.pass !== 1 && r.pass !== 2;
-  setLimits(items);
-  const legal = (k) => { const it = items[k]; return (it.t === 'glue' && it.brk && k > 0 && items[k - 1].t === 'box') || (it.t === 'pen' && it.p < 10000); };
-  const alts = [];
-  for (let k = base - 1, n = 0; k >= 0 && n < CONT_STARTS; k--) if (legal(k)) { alts.push(k); n++; }   // earlier
-  for (let k = base + 1, n = 0; k < first && n < CONT_STARTS; k++) if (legal(k)) { alts.push(k); n++; }   // later
-  if (!alts.length) return -Infinity;
-  // with the line before (base >= 0): whole layouts from its start, its end at base or at another
-  // start (the lines before it stay as they are: the totals compare as TeX's do)
-  if (base >= 0) {
-    const best = (fs) => { const t = {m: m + 1, ends: new Map()}; knuthPlass(items, width, tol, final, open, r.extra, t, null, new Set(fs)); return t.ends.get(items.length); };
-    const at0 = best([base]), alt = best(alts);
-    return at0 === undefined ? Infinity : alt === undefined ? -Infinity : at0 - alt;
-  }
-  const best = (st) => { const t = {m, ends: new Map()}; knuthPlass(items, width, tol, final, open, r.extra, t, st); return t.ends.get(items.length); };
-  const at0 = best([base]), alt = best(alts.sort((x, y) => x - y));
-  return at0 === undefined || alt === undefined ? -Infinity : at0 - alt;
 }
 
 // the column before (dir -1) or after (+1) P's in reading order, of the same width: on this page
@@ -1484,155 +804,6 @@ function sideCol(pg, P, dir) {
   const o2 = order(G2);
   return o2.length ? {src: other, lines: L2, col: dir < 0 ? o2[o2.length - 1] : o2[0]} : null;
 }
-// a paragraph's part in another column: its items and TeX's breaks there (page state kept)
-function partItems(src, Q, P) {
-  const saveLB = Object.assign({}, LB), savePAGE = PAGE;
-  try { usePage(src, Q); const r = paraItems(src, Q.lines, P.tokSet); r.joint = null; const lb = [...r.items].reverse().find((it) => it.t === 'box'); if (lb) r.joint = glueAfter(src, lb, null); return r; }
-  finally { Object.assign(LB, saveLB); PAGE = savePAGE; }
-}
-const endsWord = (b) => { const c = b && b.t === 'box' && !b.math && b.cs[b.cs.length - 1]; return !!c && c.c !== hyphenCode(c.fd) && c.c !== 45; };
-// the part of P's paragraph in the column before (P begins at a column's top)
-function prevPart(pg, P) {
-  if (P.prevDone) return P.prev;
-  P.prevDone = true; P.prev = null;
-  const sc = sideCol(pg, P, -1);
-  if (!sc) return null;
-  const size = P.lines[0].size;
-  let k = -1;   // (its last line of text: not a page number or running foot)
-  for (let i = 0; i < sc.lines.length; i++) if (sc.lines[i].col === sc.col && Math.abs(sc.lines[i].size - size) < 0.05 * size && sc.lines[i].cs.length >= 12) k = i;
-  if (k < 0) return null;
-  const Q = paraAround(sc.src, k);
-  if (!Q || !Q.open || Q.align !== 'j' || Q.l1 !== k) return null;
-  const r = partItems(sc.src, Q, P), lb = [...r.items].reverse().find((it) => it.t === 'box');
-  if (!endsWord(lb) || !r.joint) return null;   // (a word going on over the break)
-  P.prev = {items: r.items, tex: r.tex, indent: Q.indent, joint: r.joint};
-  return P.prev;
-}
-// the part of P's paragraph in the column after (P goes on past its column)
-function nextPart(pg, P) {
-  if (P.nextDone) return P.next;
-  P.nextDone = true; P.next = null;
-  const sc = sideCol(pg, P, 1);
-  if (!sc) return null;
-  const size = P.lines[0].size;
-  const k = sc.lines.findIndex((l) => l.col === sc.col && Math.abs(l.size - size) < 0.05 * size);
-  if (k < 0) return null;
-  const Q = paraAround(sc.src, k);
-  if (!Q || Q.l0 !== k || Q.align !== 'j' || Q.indent > 0 || sc.lines[k].indented) return null;
-  const r = partItems(sc.src, Q, P);
-  P.next = {items: r.items, tex: r.tex, open: Q.open};
-  return P.next;
-}
-// A paragraph broken over columns or pages: all of it broken as TeX does (the lines in each column
-// stay as many). true: the model breaks it as TeX did before the edit, and after it keeps the lines
-// in the other columns and breaks this part as r; false (LEARN.why): not; null: no other part at
-// hand, or the model does not break all of it as TeX did
-const WHOLE_OLD = new WeakMap();
-function wholeCheck(pg, P, items, oldItems, oldTex, r, width) {
-  const W = wholeParts(pg, P, oldItems, oldTex, width);
-  if (!W) return null;
-  if (W.nx && !endsWord(W.lastBox(items))) return null;
-  if (!W.ok0) return null;   // (the model does not break all of it as TeX did: the checks of this part only)
-  if (W.brk(items) !== W.want(items, charBreaks(r.items, r.breaks))) { LEARN.why = 'breaks change across the column break'; return false; }
-  return true;
-}
-// wholeCheck's parts that do not depend on the edit: the paragraph's parts in the other columns,
-// and whether the model breaks all of it as TeX did before the edit (cached by oldItems); null if
-// no other part is at hand. Also worked out ahead of a keystroke (prepWhole).
-function wholeParts(pg, P, oldItems, oldTex, width) {
-  const pv = P.top ? prevPart(pg, P) : null, nx = P.open ? nextPart(pg, P) : null;
-  if (!pv && !nx) return null;
-  const lastBox = (its) => { for (let k = its.length - 1; k >= 0; k--) if (its[k].t === 'box') return its[k]; return null; };
-  const qc = pv ? count0(pv.items, pv.items.length) : 0;
-  const join = (its) => (pv ? pv.items.concat([pv.joint]) : []).concat(its, nx ? [glueAfter(pg, lastBox(its), null)].concat(nx.items) : []);
-  const want = (its, tex) => JSON.stringify((pv ? pv.tex : []).concat(tex.map((t) => t + qc), nx ? nx.tex.map((t) => t + qc + count0(its, its.length)) : []));
-  let w = width;
-  if (pv) { w = (li) => width(1) - (li === 0 ? pv.indent : 0); w.indented = pv.indent > 0; }
-  const open = nx ? nx.open : P.open;
-  const brk = (its) => { const b = breakParagraph(join(its), w, open); return b ? JSON.stringify(charBreaks(b.items, b.breaks)) : null; };
-  let ok0 = WHOLE_OLD.get(oldItems);
-  if (ok0 === undefined) { ok0 = brk(oldItems) === want(oldItems, oldTex); WHOLE_OLD.set(oldItems, ok0); }
-  return {pv, nx, lastBox, want, brk, ok0};
-}
-
-function breakParagraph(items, width, open) {
-  items = explicitHyphens(items);
-  setLimits(items);
-  let br = LB.pretolerance >= 0 ? knuthPlass(items, width, LB.pretolerance, false, open) : null;
-  if (br) return {items, breaks: br, pass: 1};
-  const hy = withHyphens(items);
-  const tol = Math.min(LB.tolerance, 10000);
-  br = knuthPlass(hy, width, tol, LB.emergencystretch <= 0, open);
-  if (br) return {items: hy, breaks: br, pass: 2};
-  if (LB.emergencystretch > 0) {
-    br = knuthPlass(hy, width, tol, true, open, LB.emergencystretch);
-    if (br) return {items: hy, breaks: br, pass: 3, extra: LB.emergencystretch};
-  }
-  br = knuthPlass(hy, width, 10000, true, open);
-  return br ? {items: hy, breaks: br, pass: 4} : null;
-}
-
-// ---------- setting the lines ----------
-// lines: [{cs: [{src (item char), x, dv, e (expansion; null: not expanded)}], e}] from the chosen
-// breaks, justified to width(line) like pdfTeX's hpack: fonts stretch first (up to their limit,
-// in whole steps), the glue takes the rest
-function setLines(items, breaks, width, open) {
-  setLimits(items);
-  const out = [], S = sums(items);
-  let prevB = -1;
-  breaks.forEach((b, li) => {
-    const M = lineMaterial(items, S, prevB, b, width, li, open);
-    const parts = items.slice(M.s, b);
-    const tail = b < items.length && items[b].t === 'pen' && items[b].hy ? items[b].hy : null;
-    let L = width(li);
-    const pl = LB.protrudechars > 0 ? protL(M.firstC) : 0, pr = LB.protrudechars > 0 && !M.last ? protR(M.lastC) : 0;
-    L += pl + pr;
-    let d = L - M.w, ratio = 0;
-    if (LB.adjustspacing > 0) {
-      if (d > 0 && M.fst > 0 && !M.inf) ratio = Math.min(1, d / M.fst);
-      else if (d < 0 && M.fsh > 0) ratio = Math.max(-1, d / M.fsh);
-    }
-    // each character's expansion (per font limit, \efcode), and what it adds
-    const ex = (c) => {
-      if (!ratio || c.noexp || !expandable(c.fd)) return null;
-      const l = limits(c.fd), lim = ratio > 0 ? l.st : l.sh;
-      return fixStep(Math.round(ratio * lim * efOf(c) / 1000), l.step);
-    };
-    let grown = 0;
-    for (const it of parts) if (it.t === 'box') it.cs.forEach((c, k) => {
-      const e = ex(c), kern = k < it.cs.length - 1 ? c.k0 : 0;
-      if (e) grown += expandedW(c.w0, e) - c.w0 + (kern ? expandedW(kern, e) - kern : 0);
-    });
-    if (tail) { const e = ex(tail); if (e) grown += expandedW(tail.w0, e) - tail.w0; }
-    d -= grown;
-    // the glue: finite stretch/shrink at ratio r; infinite stretch (\parfillskip, ragged
-    // \rightskip) takes a positive rest
-    const ls = glueP('leftskip'), rs = glueP('rightskip'), pf = M.last ? glueP('parfillskip') : ZG;
-    let r = 0, infRest = 0;
-    if (d > 0) { if (M.inf) infRest = d; else r = M.y > 0 ? d / M.y : 0; }
-    else if (d < 0) r = M.z > 0 ? d / M.z : 0;
-    const set = (g, inf) => g.w + (inf ? 0 : (r > 0 ? r * g.y : r * g.z));
-    const infTotal = (ls.yo > 0 ? ls.y : 0) + (rs.yo > 0 ? rs.y : 0) + (pf.yo > 0 ? pf.y : 0);
-    let x = -pl + set(ls, ls.yo > 0) + (ls.yo > 0 && infTotal ? infRest * ls.y / infTotal : 0);
-    const cs = [];
-    const place = (c, kern) => {
-      const e = ex(c);
-      cs.push({src: c, x, dv: c.dv, e: !c.noexp && expandable(c.fd) ? (e || 0) : null});
-      x += e ? expandedW(c.w0, e) + (kern ? expandedW(kern, e) : 0) : c.w0 + kern;
-    };
-    for (const it of parts) {
-      if (it.t === 'box') { it.cs.forEach((c, k) => place(c, k < it.cs.length - 1 ? c.k0 : 0)); if (it.tail) x += it.tail; }   // (tail: a formula's \scriptspace)
-      else if (it.t === 'glue') x += it.w + (r > 0 ? r * it.y : r * it.z);
-    }
-    if (tail) { place(tail, 0); cs[cs.length - 1].hyph = true; }
-    // (guess: the ratios of the lines where spaces of this line were guessed, see fitGlue)
-    const guess = parts.filter(it => it.t === 'glue' && it.r0 !== undefined);
-    out.push({cs, e: ratio, w: x, r, guess: guess.length ? guess : null});
-    prevB = b;
-  });
-  return out;
-}
-
 // ---------- predicting a paragraph after an edit ----------
 // the paragraph around char line li: lines l0..l1 (contiguous, same size, from an indented or
 // first line to one that does not reach the right margin); open: it goes on past the page
@@ -1645,7 +816,7 @@ function paraAround(pg, li) {
   let l0 = li, l1 = li, bs = geo.bs;
   if (X.align === 'c') {
     // centered lines (\centering: a title, a heading, a caption) one baselineskip apart
-    const ok = (a, b) => sameFont(a, b) && lines[a].align === 'c' && lines[b].align === 'c' && step(a, b) > 0.9 * X.size && step(a, b) < 1.8 * X.size;
+    const ok = (a, b) => sameFont(a, b) && lines[a].align === 'c' && lines[b].align === 'c' && step(a, b) > 0.9 * X.size && step(a, b) < 2.6 * X.size;
     while (l0 > 0 && ok(l0 - 1, l0)) l0--;
     while (l1 + 1 < lines.length && ok(l1, l1 + 1)) l1++;
     if (l1 > l0) bs = step(l0, l0 + 1); else bs = Math.max(geo.bs * X.size / lines[li].size, 1.2 * X.size);
@@ -1666,7 +837,7 @@ function paraAround(pg, li) {
   }
   const ps = lines.slice(l0, l1 + 1);
   const align = X.align === 'c' ? 'c' : ps.some(l => l.justified) ? 'j' : 'r';
-  const indent = lines[l0].indented && align === 'j' ? col.indent : 0;
+  const indent = lines[l0].indented && align !== 'c' ? col.indent : 0;
   // a full last line: the paragraph goes on (past the page or column; a footnote or float may
   // follow it here) - a paragraph's own last line is short (\parfillskip)
   // contd: it began before (on the page or column before): a body-text paragraph, not indented, that
@@ -1777,35 +948,6 @@ function ragged(lines, li, col, bs) {
   return l1 > l0 && short >= 2 ? [l0, l1] : null;
 }
 
-// the characters TeX makes of `word` in font fd (ligatures, kerns from the TFM); null if a
-// character has no code in the font
-function wordChars(f, fd, word) {
-  const t = TFM[fd.base]; if (!t) return null;
-  const codes = [];
-  for (const ch of word) {
-    let c = LEARN.code[fd.base + '|' + ch];
-    if (c === undefined) { const a = ch.codePointAt(0); if (a >= 33 && a < 127) c = a; }
-    if (c === undefined || !t.w[c]) return null;
-    codes.push(c);
-  }
-  // TeX's ligature/kern program (ops other than =: are treated like it)
-  const out = [];
-  let k = 0, cur = codes[0];
-  while (cur !== undefined) {
-    const next = codes[k + 1];
-    let kern = 0, lig = null;
-    if (next !== undefined) for (const [nx, op, val] of (t.lk[cur] || [])) {
-      if (nx !== next) continue;
-      if (op === 0) kern = tfmKern(fd, cur, next) || 0; else lig = val;
-      break;
-    }
-    if (lig !== null) { cur = lig; k++; continue; }   // the ligature takes the next character's place
-    out.push({f, fd, c: cur, w0: tfmW(fd, cur), k0: kern, dv: 0, t: LEARN.text[fd.base + '|' + cur] || String.fromCharCode(cur), src: null});
-    k++; cur = codes[k];
-  }
-  return out;
-}
-
 // a page font for (base, size, expansion e) like template fd, made if the page has none
 function fontVariant(fonts, fd, e) {
   const tfm = e ? fd.base + (e > 0 ? '+' : '') + e : fd.base;
@@ -1828,194 +970,11 @@ function fontVariant(fonts, fd, e) {
 const IDX = Symbol('fontIndex'), MAXID = Symbol('maxFontId');
 const DEAD = {t: 'x'};   // a glyph of a page that a predicted page no longer has
 
-// the model sets TeX's own lines of the paragraph where TeX set them (within 1.5 pt)
-function checkLines(P, items, tex, width, x00) {
-  const hy = withHyphens(items), br = tex.map(n => breakAt(hy, n)).slice(0, -1).concat([hy.length]);
-  if (!br.every(b => b >= 0)) return false;
-  return lineErrors(P, setLines(hy, br, width, P.open), x00);
-}
-
-// how far (sp) the model sets each of TeX's lines from where TeX did; false if over 1.5 pt
-function lineErrors(P, set, x00) {
-  const err = [];
-  for (let li = 0; li < set.length; li++) {
-    const x0 = x00 + (li === 0 ? P.indent : 0);
-    let worst = 0;
-    for (const pc of set[li].cs) { const src = pc.src.src; if (src) worst = Math.max(worst, Math.abs(x0 + pc.x - src.h)); }
-    if (worst > 1.5 * 65536) return false;
-    err.push(worst);
-  }
-  return err;
-}
-
-// TeX's breaks of the paragraph kept (those after the edit moved by its length), for a
-// paragraph whose breaks the model does not find itself: only if no line then gets worse
-// than the worst TeX had (or 50) and none becomes overfull, so TeX very likely keeps them too
-function keptBreaks(P, items, oldItems, oldTex, editAt, width) {
-  const count = (its, a, b) => { let n = 0; for (let k = a; k < b; k++) if (its[k].t === 'box') n += its[k].cs.length; return n; };
-  const c0 = count(oldItems, 0, editAt.i0), c1 = c0 + count(oldItems, editAt.i0, editAt.i1 + 1);
-  const delta = count(items, 0, items.length) - count(oldItems, 0, oldItems.length);
-  const want = [];
-  for (let k = 0; k < oldTex.length - 1; k++) {
-    const t = oldTex[k];
-    if (t > c0 && t < c1) { LEARN.why = 'edit across a line end'; return null; }
-    want.push(t <= c0 ? t : t + delta);
-  }
-  const hy = withHyphens(items), br = want.map(n => breakAt(hy, n));
-  if (!br.every(b => b >= 0)) { LEARN.why = 'line end not found'; return null; }
-  br.push(hy.length);
-  const oh = withHyphens(oldItems), ob = oldTex.slice(0, -1).map(n => breakAt(oh, n)).concat([oh.length]);
-  let worst = 50;
-  if (ob.every(b => b >= 0)) for (const l of scoreBreaks(oh, ob, width, 10000).lines) worst = Math.max(worst, l.bad);
-  for (const l of scoreBreaks(hy, br, width, 10000).lines) if (l.bad > worst || l.bad > 10000) { LEARN.why = 'a line would get worse'; return null; }
-  return {items: hy, breaks: br, pass: 0};
-}
-
-// does the model set the paragraph as TeX did? (breaks, and positions within half a point)
-function checkModel(P, items, tex, width, x00) {
-  const old = breakParagraph(items, width, P.open);
-  if (!old || JSON.stringify(charBreaks(old.items, old.breaks)) !== JSON.stringify(tex)) return false;
-  return lineErrors(P, setLines(old.items, old.breaks, width, P.open), x00);
-}
 // a font of the page with glyph outlines for TeX font base (a virtual font's glyphs)
 function rawFont(pg, base) {
   const m = pg._raw || (pg._raw = new Map());
   if (!m.has(base)) m.set(base, Object.values(pg.fonts).find(x => x.base === base && x.pfb !== '-') || null);
   return m.get(base);
-}
-
-// The page with the paragraph P laid out again from items (TeX's line breaking and
-// justification); what follows on the page moves by the change in lines. Returns a new page.
-// the lines' boxes: \hsize wide, starting \leftskip before the text (a paragraph set with
-// inset margins, e.g. an abstract)
-const finW = (g) => (g.yo > 0 && g.y ? 0 : g.w);
-function lineWidth(P) {
-  const ls = glueP('leftskip'), rs = glueP('rightskip');
-  const width = (li) => P.R - P.L + finW(ls) + finW(rs) - (li === 0 ? P.indent : 0);
-  width.indented = P.indent > 0 || !!P.hang;   // the first line starts with a box (indent, label): nothing protrudes
-  return width;
-}
-const lineOrigin = (P) => P.L - finW(glueP('leftskip'));
-
-const OPEN_OLD = new WeakMap();
-function relayout(pg, P, items, oldItems, oldTex, editAt) {
-  const width = lineWidth(P), x00 = lineOrigin(P);
-  // the model must reproduce the paragraph as TeX set it (same breaks, every character within
-  // half a point), else no prediction: better none than a wrong one. A predicted page carries
-  // the verdict for its paragraph (typing goes on there).
-  const pkey = Math.round(P.lines[0].v);
-  const r = P.keep ? keptBreaks(P, items, oldItems, oldTex, editAt, width) : breakParagraph(items, width, P.open);
-  if (!r) { LEARN.why = LEARN.why || 'no layout'; return null; }
-  // changes the model cannot see the effect of: lines added to or taken from a paragraph that
-  // goes on past the page (TeX re-breaks all of it), or a centered/ragged one (a title: what
-  // follows is set differently); an overfull line
-  const nl = r.breaks.length;
-  if (nl !== P.lines.length && (P.open || P.align !== 'j')) { LEARN.why = 'line count changes here'; return null; }
-  // a paragraph over columns or pages, with its other parts at hand: all of it checked (and the
-  // checks of this part's ends below)
-  const whole = (P.top || P.open) && oldTex && editAt ? wholeCheck(pg, P, items, oldItems, oldTex, r, width) : null;
-  if (whole === false) return null;
-  const nowCB = oldTex && editAt ? charBreaks(r.items, r.breaks) : null;
-  if (P.open && oldTex) {
-    // a paragraph going on past the page: TeX breaks all of it, also what this page does not
-    // show; predict only if its breaks stay where they were (moved by the edit's length)
-    const count = (its, a, b) => { let n = 0; for (let k = a; k < b; k++) if (its[k].t === 'box') n += its[k].cs.length; return n; };
-    const c0 = count(oldItems, 0, editAt.i0), c1 = c0 + count(oldItems, editAt.i0, editAt.i1 + 1);
-    const delta = count(items, 0, items.length) - count(oldItems, 0, oldItems.length);
-    const now = nowCB;
-    for (let k = 0; k < oldTex.length - 1; k++) {
-      const t = oldTex[k], want = t <= c0 ? t : t >= c1 ? t + delta : null;
-      if (want === null || now[k] !== want) { LEARN.why = 'breaks change in a paragraph that goes on'; return null; }
-    }
-    // TeX weighs the whole paragraph, also its lines on the next page, which the model does not
-    // see: it may end this page's part earlier (a word goes over) when that makes these lines
-    // better. TeX did not before the edit, so the lines over there make up for at least the gain
-    // it had then; predicted only if no such ending gains more now than it did before the edit
-    const mk = (its) => r.pass === 1 ? explicitHyphens(its) : withHyphens(its);
-    const g1 = openEnds(r.items, width, r.breaks.length, r);
-    const okey = r.pass + ':' + (r.extra || 0) + ':' + oldTex.length;
-    let ocache = OPEN_OLD.get(oldItems), g0 = ocache && ocache[okey];
-    if (!g0) {
-      g0 = openEnds(mk(oldItems), width, oldTex.length, r);
-      if (!ocache) OPEN_OLD.set(oldItems, ocache = {});
-      ocache[okey] = g0;
-    }
-    for (const [c, d1] of g1) {
-      const co = c <= c0 ? c : c >= c1 + delta ? c - delta : null, d0 = co === null ? undefined : g0.get(co);
-      if (d1 > 0 && (d0 === undefined || d1 > d0 + CONT_SLACK)) { LEARN.why = 'breaks change in a paragraph that goes on'; return null; }
-    }
-  }
-  if (P.contd && oldTex && editAt && nowCB.findIndex(t => t > count0(oldItems, editAt.i0)) < CONT_LINES) {
-    // the same at the start, when it began in the column before: TeX did not start this page's
-    // part elsewhere before the edit; predicted only if no other start gains more now than then
-    const count = (its, a, b) => { let n = 0; for (let k = a; k < b; k++) if (its[k].t === 'box') n += its[k].cs.length; return n; };
-    const c0 = count(oldItems, 0, editAt.i0);
-    const mk = (its) => r.pass === 1 ? explicitHyphens(its) : withHyphens(its);
-    // (the lines from the top to 3 past the edited one)
-    const nowB = nowCB;
-    let el = nowB.findIndex(t => t > c0); if (el < 0) el = nowB.length - 1;
-    const W = Math.min(r.breaks.length, el + 4);
-    const win = (its, br) => W < br.length ? its.slice(0, br[W - 1]) : its;
-    const g1 = contGain(win(r.items, r.breaks), width, W, r, W < r.breaks.length || P.open, -1, r.breaks[0]);
-    // (before the edit: the same for every keystroke until TeX's page comes)
-    const key = r.pass + ':' + W;
-    let g0 = (CONT_OLD.get(oldItems) || {})[key];
-    if (g0 === undefined) {
-      const o = mk(oldItems), ob = (breakParagraph(oldItems, width, P.open) || {}).breaks;
-      g0 = ob && ob.length >= W ? contGain(win(o, ob), width, W, {pass: r.pass, extra: r.extra}, W < ob.length || P.open, -1, ob[0]) : -Infinity;
-      CONT_OLD.set(oldItems, Object.assign(CONT_OLD.get(oldItems) || {}, {[key]: g0}));
-    }
-    if (g1 > 0 && g1 > g0) { LEARN.why = 'breaks change in a paragraph that began before'; return null; }
-  }
-  // Only local re-breaking is predicted: the breaks before the edit stay, and after it the lines are
-  // back in step with the old ones (moved by the edit's length) within two lines. A change that
-  // ripples through the paragraph rests on near-ties between whole layouts, where TeX's exact sums
-  // decide (the model's would be a guess)
-  if (oldTex && editAt && !P.keep && !(typeof process !== 'undefined' && process.env.NOLOCAL)) {
-    const count = (its, a, b) => { let n = 0; for (let k = a; k < b; k++) if (its[k].t === 'box') n += its[k].cs.length; return n; };
-    const c0 = count(oldItems, 0, editAt.i0);
-    const delta = count(items, 0, items.length) - count(oldItems, 0, oldItems.length);
-    const now = nowCB;
-    let k = 0;
-    // (the line just before the edited one may change: a word can come back from it)
-    let kb = 0; while (kb < oldTex.length - 1 && oldTex[kb] <= c0) kb++;
-    while (k < oldTex.length - 1 && oldTex[k] <= c0) { if (now[k] !== oldTex[k] && k < kb - BEFORE) { LEARN.why = 'the change would ripple through the paragraph'; return null; } k++; }
-    const d = now.length - oldTex.length;
-    let sync = -1;
-    for (let j = k; j < now.length - 1 && j <= k + 2; j++) { const o = j - d; if (o >= k && o < oldTex.length && now[j] === oldTex[o] + delta) { sync = j; break; } }
-    if (now.length - 1 > k + 2 && sync < 0) { LEARN.why = 'the change would ripple through the paragraph'; return null; }
-    if (sync >= 0) for (let j = sync; j < now.length; j++) { const o = j - d; if (o < 0 || o >= oldTex.length || now[j] !== oldTex[o] + delta) { LEARN.why = 'the change would ripple through the paragraph'; return null; } }
-  }
-  // a near tie: without one of the breaks around the edit, the best layout is about as good. TeX's
-  // exact sums (font expansion, spacing adjustments) then decide between them: not predicted
-  if (oldTex && editAt) {
-    const count = (its, a, b) => { let n = 0; for (let k = a; k < b; k++) if (its[k].t === 'box') n += its[k].cs.length; return n; };
-    const c0 = count(oldItems, 0, editAt.i0);
-    const now = nowCB;
-    let el = now.findIndex(t => t > c0); if (el < 0) el = now.length - 1;
-    for (const k of [el, el + 1]) if (k < r.breaks.length - 1 && nearTie(r, k, width, P.open)) { LEARN.why = 'a near tie between layouts'; return null; }
-  }
-  const S0 = sums(r.items);
-  let pb = -1;
-  for (let li = 0; li < nl; li++) {
-    if (lineBadness(r.items, S0, pb, r.breaks[li], width, li, P.open).bad > 10000) { LEARN.why = 'overfull'; return null; }
-    pb = r.breaks[li];
-  }
-  const set = setLines(r.items, r.breaks, width, P.open);
-  // a one-line paragraph that has to shrink its font (wider than the line now): seen where TeX
-  // shrank only the spaces (amsart, a line after a display), not understood: not predicted.
-  // (The last line of a longer paragraph shrinks its font as modelled.)
-  const LLs = set[set.length - 1];
-  if (!P.open && P.align === 'j' && set.length === 1 && LLs.e < 0) { LEARN.why = 'a one-line paragraph that has to shrink'; return null; }
-  // a space whose glue was guessed from one gap (a theorem head's skip taken for a space): right only
-  // at the ratio it was seen at
-  // (its error: the change in ratio times its stretch or shrink, which is about as unsure as it is big)
-  const unsure = (L, g) => Math.abs(L.r - g.r0) * Math.max(L.r > 0 ? g.y : g.z, 65536) > 0.3 * 65536;
-  if (set.some(L => L.guess && L.guess.some(g => unsure(L, g)))) {
-    LEARN.why = 'a space of unknown stretch on a changed line';
-    return null;
-  }
-  return paraPage(pg, P, set, {x00, pkey, items, tex: nowCB || charBreaks(r.items, r.breaks)});
 }
 
 // The page with paragraph P's lines replaced by set (lines of {cs: [{src: item character, x, e}]}):
@@ -2024,10 +983,10 @@ function relayout(pg, P, items, oldItems, oldTex, editAt) {
 // TeX's own: no check of the model, no indent added), items/tex (the plan for the next keystroke),
 // fonts (more page fonts by id)
 function paraPage(pg, P, set, o) {
-  const x00 = o.x00, pkey = o.pkey, vLast0 = P.lines[P.lines.length - 1].v;
+  const x00 = o.x00, vLast0 = P.lines[P.lines.length - 1].v;
   const vOf = o.vOf || ((li) => li < P.lines.length ? P.lines[li].v : vLast0 + (li - P.lines.length + 1) * P.bs);
   const out = {w: pg.w, h: pg.h, fonts: Object.assign({}, pg.fonts, o.fonts || {}), ops: [], imgs: pg.imgs, chars: [], pred: true,
-               texBase: pg.texBase || pg, sameOld: Object.assign({}, pg.sameOld, {[pkey]: {i: P.setIndex || 0, keep: !!P.keep, err: P.lineErr}}), par: pg.par, pars: pg.pars, mt: pg.mt};
+               texBase: pg.texBase || pg, par: pg.par, pars: pg.pars, mt: pg.mt};
   const lines = charLines(pg.texBase || pg);   // the text block: as on the TeX page this one descends from (cached)
   const vLast = P.lines[P.lines.length - 1].v;
   const dLines = set.length - P.lines.length, dv = o.dv !== undefined ? o.dv : dLines * P.bs;
@@ -2041,6 +1000,7 @@ function paraPage(pg, P, set, o) {
     const l = lines[i];
     if (l.justified && l.col >= 0 && inRange(l) && l.v > bottom) bottom = l.v;
   }
+  if (dv && bottom === -Infinity) { LEARN.why = 'TeX lines: no text bottom known'; return null; }
   bottom = bottom > -Infinity ? Math.max(vLast, bottom) : pg.h;
   // (TeX's lines (exact): what the page has in the margin beside them is not TeX's paragraph's -- lineno's
   // line numbers, a margin note's line on a baseline of it --; TeX puts it there after the paragraph is
@@ -2164,13 +1124,16 @@ function paraPage(pg, P, set, o) {
       const f = pc.e === null ? c.f : fontVariant(out.fonts, c.fd, e);
       const o0 = out.ops.length;
       const scale = (1 + e / 1000);
+      const hasSrc = c.file !== undefined && c.o !== undefined;
       if (c.src && c.src.o1 > c.src.o0) {   // a character of the page: its glyphs, re-expanded
         const s0 = c.src, e0 = 1 + (pg.fonts[s0.f].e || 0) / 1000;
         for (let q = s0.o0; q < s0.o1; q++) {
           const op = pg.ops[q], rf = pg.fonts[op.f];
           const rid = pc.e === null ? op.f : fontVariant(out.fonts, rf, e);
           const nh = h + (op.h - s0.h) * scale / e0, nv = vv + (op.v - s0.v);
-          out.ops.push({t: 'g', f: rid, c: op.c, h: nh, v: nv, X: nh, Y: nv, sc: 1, col: op.col, m: null});
+          const gop = {t: 'g', f: rid, c: op.c, h: nh, v: nv, X: nh, Y: nv, sc: 1, col: op.col, m: null};
+          if (hasSrc) { gop.tf = c.file; gop.to = c.o; gop.tol = c.ol || 0; }
+          out.ops.push(gop);
         }
       } else {   // a new character: the glyphs its virtual font is made of (as learned)
         const vf = VF[c.fd.base];
@@ -2183,10 +1146,13 @@ function paraPage(pg, P, set, o) {
           if (!tmpl) { missing = true; continue; }
           const rid = fontVariant(out.fonts, Object.assign({}, tmpl, {size: c.fd.size, e: 0, tfm: rb, xs: tmpl.extend ? tmpl.extend / 1000 : 1}), e);
           const nh = h + dh * c.fd.size * scale, nv = vv + dvv * c.fd.size;
-          out.ops.push({t: 'g', f: rid, c: rc, h: nh, v: nv, X: nh, Y: nv, sc: 1, col, m: null});
+          const gop = {t: 'g', f: rid, c: rc, h: nh, v: nv, X: nh, Y: nv, sc: 1, col, m: null};
+          if (hasSrc) { gop.tf = c.file; gop.to = c.o; gop.tol = c.ol || 0; }
+          out.ops.push(gop);
         }
       }
       const nc = {f, c: c.c, h, v: vv, o0, o1: out.ops.length, m: null, vf: c.fd.pfb === '-', t: c.t};
+      if (hasSrc) { nc.tf = c.file; nc.to = c.o; nc.tol = c.ol || 0; }
       paraChars.push(nc); lcs.push(nc);
       if (!pc.hyph) c.src = nc;   // the item's character is now this page's (not a line-end hyphen)
     }
@@ -2357,16 +1323,8 @@ function paraPage(pg, P, set, o) {
   out.ops = ops; out.chars = chars;
   // for its words: the page it came from, the paragraph's place and its new characters
   out.wbase = {base: pg, y0: P.lines[0].v, y1: vLast, L: P.L, R: P.R, dv, bottom, chars: paraChars};
-  // the next keystroke in this paragraph starts from here: its items (their characters now on
-  // this page), its lines, and where the model broke them
-  if (!dropped) {
-    const lines = set.map((sl, li) => {
-      const cs = lineChars[li] || [];
-      const v = vOf(li);
-      return {v, size: P.lines[0].size, cs, x0: cs.length ? cs[0].h : P.L, x1: cs.length ? cs[cs.length - 1].h : P.L};
-    });
-    if (o.items) out.plan = {P: Object.assign({}, P, {lines, l0: null, l1: null, fromPlan: true, lineErr: P.lineErr}), items: o.items, tex: o.tex};
-  }
+  // for pvTexPara coordinate mapping back to texBase across rapid edits
+  out.tparaBand = {y0: P.lines[0].v, y1: set.length ? vOf(set.length - 1) : P.lines[0].v, baseY0: P.lines[0].v, baseY1: vLast, L: P.L, R: P.R, dv};
   // what changed: the lines set anew, from the baseline above the first of them to below the last
   // (to the page's foot if lines moved; down to the old last line if lines went away); the lines
   // kept are pg's own glyphs. On a multi-column page, restricted horizontally to this column
@@ -2496,7 +1454,7 @@ function texLineSet(pg, tl, old, x00, fdOf) {
       const fd = fdOf(c.f);
       const src = same ? o[k] : (byKey.get(c.f + ':' + c.c) || byKey.get(key(fd, c.c)) || null);
       const t = LEARN.text[fd.base + '|' + c.c] || (c.c >= 33 && c.c < 127 ? String.fromCharCode(c.c) : '');
-      return {src: {f: c.f, fd, c: c.c, w0: 0, k0: 0, dv: c.dv, t, src}, x: c.h, e: null};
+      return {src: {f: c.f, fd, c: c.c, w0: 0, k0: 0, dv: c.dv, t, src, file: c.file, o: c.o, ol: c.ol}, x: c.h, e: null};
     }), same: !!same};
   });
 }
@@ -2663,7 +1621,7 @@ function opBox(op) {
   for (const h of [op.h, op.h + op.w]) for (const v of [op.v - op.ht, op.v]) { X.push(m[0] * h + m[2] * v + m[4]); Y.push(m[1] * h + m[3] * v + m[5]); }
   return {x0: Math.min(...X), x1: Math.max(...X), y0: Math.min(...Y), y1: Math.max(...Y)};
 }
-function charAt(pg, ch) {
+function texCharAt(pg, ch) {
   if (!ch.m) return {h: ch.h, v: ch.v};
   const g = ch.o1 > ch.o0 ? pg.ops[ch.o0] : null;
   return g && Number.isFinite(g.X) ? {h: g.X, v: g.Y} : {h: ch.h, v: ch.v};
@@ -3060,7 +2018,7 @@ function texParaLines(pg, X, near) {
         const hL = Math.min(...hs) - e, hR = Math.max(...hs) + e;
         const counts = (ch) => (ch.h > P.L - 3 * pt && ch.h < P.R + 3 * pt) || (ch.h >= hL && ch.h <= hR &&
           (Math.abs(ch.v - v0) < e || t.cs.some(c => Math.abs(ch.h - (x00 + c.h)) < e && Math.abs(ch.v - (v0 + c.dv)) < e)));
-        const here = pg.chars.filter(ch => { const a = charAt(pg, ch); return a.v > top && a.v <= bot && counts(ch.m ? Object.assign({}, ch, a) : ch); });
+        const here = pg.chars.filter(ch => { const a = texCharAt(pg, ch); return a.v > top && a.v <= bot && counts(ch.m ? Object.assign({}, ch, a) : ch); });
         // (the rules and pictures of the page in its band, as drawn -- transformed ones, in a \resizebox, through their
         // transformation --: TeX's line's own rules (a fraction's bar, an underline), each where TeX has it, as long and
         // as thick, to 0.05 pt, as many; no picture, nothing transformed)
@@ -3083,7 +2041,7 @@ function texParaLines(pg, X, near) {
       // charLines may give a line there another column)
       const sz = P.lines[0].size;
       // (nor a rule or a picture there: a line of TeX's with a rule only (cs empty) shows no characters)
-      if (k >= 0 && (pg.chars.some(ch => { const a = charAt(pg, ch); return a.v > base(k) - 2 * sz && a.v <= topOf(k + 1) && a.h > P.L - 3 * pt && a.h < P.R + 3 * pt; }) ||
+      if (k >= 0 && (pg.chars.some(ch => { const a = texCharAt(pg, ch); return a.v > base(k) - 2 * sz && a.v <= topOf(k + 1) && a.h > P.L - 3 * pt && a.h < P.R + 3 * pt; }) ||
           pg.ops.some(op => (op.t === 'r' || op.t === 'i') && (b => b.y1 > base(k) - 2 * sz && b.y0 <= topOf(k + 1) && b.x0 < P.R + 3 * pt && b.x1 > P.L - 3 * pt)(opBox(op)))) &&
           !prevColAsIs(pg, P, X, k)) {
         LEARN.why = 'TeX lines: the line above not TeX\'s as it was'; return null;
@@ -3103,8 +2061,12 @@ function texParaLines(pg, X, near) {
     // (heights and depths from the line's baseline, lineBase: not its first character's v, an accent's above it)
     const inkP = (L, k) => Math.max(0, ...L.cs.filter(c => !c.m).map(c => { const e = pg.fonts[c.f] && tfmHD(pg.fonts[c.f], c.c); return e ? (k ? e[1] + c.v - lineBase(L) : e[0] - (c.v - lineBase(L))) : Infinity; }));
     const inkT = (l, k) => Math.max(0, ...l.cs.map(c => { const e = tfmHD(fdOf(c.f), c.c); return e ? (k ? e[1] + c.dv : e[0] - c.dv) : Infinity; }));
-    // (a size with no baseline distance found on the page -- a heading --: 1.15 of it, less than LaTeX's)
-    const geo = geometry(pg, lines), bsOf = (L) => (geo && geo.bsBy && geo.bsBy[L.size]) || 1.15 * L.size;
+    // (a size with no baseline distance found on the page -- a heading --: 1.15 of it, less than LaTeX's;
+    // for the body size itself, fall back to geo.bs so \doublespacing works on sparse pages too)
+    const geo = geometry(pg, lines), sizes = new Map();
+    for (const l of lines) if (!l.num) sizes.set(l.size, (sizes.get(l.size) || 0) + 1);
+    const bodySz = [...sizes.entries()].reduce((a, b) => (b[1] > a[1] ? b : a), [0, 0])[0];
+    const bsOf = (L) => (geo && geo.bsBy && geo.bsBy[L.size]) || (geo && bodySz && Math.abs(L.size - bodySz) < 0.05 * bodySz ? geo.bs : 0) || 1.15 * L.size;
     const xl = Math.min(P.col ? P.col.L : P.L, ...P.lines.map(l => l.x0)), xr = Math.max(P.col ? P.col.R : P.R, ...P.lines.map(l => l.x1));   // (its column)
     const mathy = (L) => L.cs.filter(c => pg.fonts[c.f] && isMathFont(pg.fonts[c.f])).length > 0.5 * L.cs.length;
     const nextTo = (ref, dir) => { let b = null; for (const L of lines) if (L !== ref && dir * (L.v - ref.v) > 0.1 * pt && L.x1 > xl && L.x0 < xr && (!b || dir * (L.v - b.v) < 0)) b = L; return b; };
@@ -4108,102 +3070,4 @@ function texDisplayPage(pg, X, near) {
   return paraPage(pg, P, set, {x00, pkey: Math.round(top), vOf, dv: 0, exact: true, fonts: extra, rules, ruleZone});
 }
 
-// The parameter set TeX broke paragraph P with: the first with which the model breaks its lines
-// as TeX did, else the first with which it sets TeX's lines where TeX did (keep: TeX's breaks are
-// kept). {i, keep, err, items, tex} or false. items/tex: P's items for the first set, if at hand.
-function modelVerdict(pg, P, items, tex) {
-  const sets = parSets(pg, P);
-  const perSet = new Array(sets.length);
-  for (let i = 0; i < sets.length; i++) {   // the model breaks the lines as TeX did
-    usePage(pg, P, sets[i]);
-    const r = perSet[i] = (i === 0 && items && tex) ? {items, tex} : paraItems(pg, P.lines, P.tokSet);
-    const e = checkModel(P, r.items, r.tex, lineWidth(P), lineOrigin(P));
-    if (e) return {i, keep: false, err: e, items: r.items, tex: r.tex};
-  }
-  for (let i = 0; i < sets.length; i++) {   // else: it sets TeX's lines as TeX did
-    usePage(pg, P, sets[i]);
-    const r = perSet[i] || paraItems(pg, P.lines, P.tokSet);
-    const e = checkLines(P, r.items, r.tex, lineWidth(P), lineOrigin(P));
-    if (e) return {i, keep: true, err: e, items: r.items, tex: r.tex};
-  }
-  return false;
-}
-
-// the verdict for paragraph P of page pg worked out ahead of a keystroke (in idle time) and kept
-// with the page, as a predicted page keeps it for its paragraph (predictPage then skips the check)
-function prepModel(pg, P, items, tex) {
-  const pkey = Math.round(P.lines[0].v);
-  if (pg.sameOld && pg.sameOld[pkey] !== undefined) return;
-  const v = modelVerdict(pg, P, items, tex);
-  pg.sameOld = Object.assign({}, pg.sameOld, {[pkey]: v ? {i: v.i, keep: v.keep, err: v.err} : false});
-}
-
-// a paragraph over columns or pages: wholeCheck's parts that do not depend on the edit worked out
-// ahead (its other parts, kept on P; the model's check of all of it before the edit, kept by items),
-// with the parameter set its verdict found. Only for set 0: at a keystroke predictPage makes the
-// items of another set anew (other objects).
-function prepWhole(pg, P, items, tex) {
-  if (!(P.top || P.open) || !items || !tex) return;
-  const v = pg.sameOld && pg.sameOld[Math.round(P.lines[0].v)];
-  if (!v || v.i !== 0) return;
-  usePage(pg, P, parSets(pg, P)[0]);
-  wholeParts(pg, P, items, tex, lineWidth(P));
-}
-
-// Predict the page after an edit of paragraph text. at: {line (char line index), i0, i1 (the
-// paragraph items the edit replaces), words (their new text, split at spaces), font}.
-function predictPage(pg, P, items, tex, at) {
-  // code (a listing, verbatim, typewriter text): spaces there are characters of fixed width, not
-  // interword glue; a monospaced font has no interword stretch
-  const efd = pg.fonts[at.f], et = efd && TFM[efd.base];
-  if (efd && isMathFont(efd)) { LEARN.why = 'in a formula'; return null; }
-  // a last line reaching the margin over a gap of more than two em: a fill in it (\hfill: a
-  // proof's end mark), which the model does not see (it would take the gap for a fixed space)
-  const LL = P.lines[P.lines.length - 1];
-  if (P.align === 'j' && !P.open && LL.justified && LL.boxes.some((b, i) => i > 0 && b.gap > 2 * LL.size)) { LEARN.why = 'a fill on the last line'; return null; }
-  if (!et || !(et.p[2] > 0)) { LEARN.why = 'code (fixed-width spaces)'; return null; }
-  // the parameter set TeX broke this paragraph with: the first that reproduces its lines
-  // (remembered for the paragraph on the predicted page)
-  const pkey = Math.round(P.lines[0].v);
-  const sets = parSets(pg, P);
-  let k = pg.sameOld ? pg.sameOld[pkey] : undefined, keep = false, builtForK = false;
-  if (k === undefined) {
-    const v = modelVerdict(pg, P, items, tex);
-    if (!v) { LEARN.why = 'model differs from TeX here'; return null; }
-    k = v.i; keep = v.keep; items = v.items; tex = v.tex; P.lineErr = v.err; builtForK = true;
-  } else if (typeof k === 'object') { keep = k.keep; P.lineErr = P.lineErr || k.err; k = k.i; }
-  // a paragraph going on past the page: TeX breaks all of it, also the part this page does not
-  // show, and may move words across the page break: not predicted
-  // (a paragraph going on past the page: relayout predicts it only if all its breaks stay where
-  // they were, moved by the edit: nothing then moves across the page break)
-  if (k === false || k === true) {
-    if (k === false) { LEARN.why = 'model differs from TeX here'; return null; }
-    k = 0;
-  }
-  P.keep = keep;
-  usePage(pg, P, sets[k] || sets[0]);
-  if (!builtForK && (k !== 0 || !items) && !P.fromPlan) ({items, tex} = paraItems(pg, P.lines, P.tokSet));
-  P.setIndex = k;
-  const fd = pg.fonts[at.f]; if (!fd) return null;
-  const base = Object.assign({}, fd, {e: 0, tfm: fd.base, xs: fd.extend ? fd.extend / 1000 : 1});
-  const fid = fd.e ? fontVariant(pg.fonts, base, 0) : at.f;
-  const nb = [];
-  for (const w of at.words) {
-    const cs = wordChars(fid, pg.fonts[fid], w); if (!cs) return null;
-    if (!cs.length) continue;
-    if (nb.length) nb.push(glueAfter(pg, nb[nb.length - 1]));
-    nb.push(boxMetrics({t: 'box', cs, math: false, text: w}));
-  }
-  let i0 = at.i0, i1 = at.i1;
-  const neu = items.slice(0, i0).concat(nb, items.slice(i1 + 1));
-  // glue where the edit removed or added a word boundary
-  const fix = [];
-  for (let k = 0; k < neu.length; k++) {
-    const it = neu[k];
-    if (it.t === 'glue' && (k === 0 || neu[k - 1].t === 'glue')) continue;   // doubled or leading glue
-    fix.push(it);
-  }
-  return relayout(pg, P, fix, items, tex, {i0, i1});
-}
-
-if (typeof module !== 'undefined') module.exports = {srcAt, srcBases, texParaPage, paraPage, modelVerdict, prepModel, prepWhole, wholeCheck, checkLines, keptBreaks, parSets, lineWidth, lineOrigin, VF, checkModel, charBreaks, breakAt, lineMaterial, lineBadness, sums, setLimits, usePage, paraAround, predictPage, wordChars, relayout, scoreBreaks, parseDL, charLines, geometry, learnPage, paraItems, breakParagraph, knuthPlass, setLines, hyphenate, withHyphens, TFM, LEARN, LB, setHyph: (h) => { HYPH = h; }};
+if (typeof module !== 'undefined') module.exports = {srcAt, srcBases, texParaPage, paraPage, bandUnion, sideCol, usePage, parSets, paraAround, parseDL, charLines, geometry, learnPage, tfmNames, TFM, VF, LEARN, LB};

@@ -89,6 +89,7 @@ const LT = {
     // The opening run installs cur.path's exact text, including when it is a chapter.
     // Its first painted glyphs therefore already map to this file's editor.
     this.texts[0] = cur ? curText : undefined;
+    this.textAt = {0: S.editSeq || 0};
     this.texRun = {0: cur && cur.text !== curText ? cur.text : undefined};
     this.paths = {0: cur?.path};
     const open = {type: 'open', repo, main: doc, cur, defer: new URLSearchParams(location.search).get('defer'),
@@ -223,14 +224,6 @@ const LT = {
     return true;
   },
 
-  // how long a keystroke waits for TeX's lines of its paragraph before the model predicts (0: at
-  // once): while they have been coming soon enough to be worth it
-  paraWait() {
-    if (!this.w || !this.ready || !this.info || !this.info.para) return 0;   // (an engine that does not send them)
-    const ms = this.paraMs === undefined ? 70 : this.paraMs;
-    return ms < 160 ? Math.min(160, ms * 1.25 + 15) : 0;
-  },
-
   // the cursor entered a paragraph (index.html cursorMoved): the worker runs on to its start
   prepare(pos, text) {
     const path = this.rel(S.file);
@@ -333,10 +326,8 @@ const LT = {
     }
     if (m.type === 'para') {   // the edited paragraph's lines from TeX, before its page
       GTX.mark('para', {run: m.run, ms: m.ms});
-      // how soon TeX's lines come (for paraWait)
-      if (this.sentAt && this.sentAt[m.run]) { const d = performance.now() - this.sentAt[m.run]; this.paraMs = this.paraMs === undefined ? d : 0.7 * this.paraMs + 0.3 * d; delete this.sentAt[m.run]; }
       const text = this.texts[m.run];
-      if (text !== undefined) pvTexPara(m.text, text, this.textAt && this.textAt[m.run]);
+      if (text !== undefined) pvTexPara(m.text, text, this.textAt && this.textAt[m.run], this.texRun && this.texRun[m.run]);
       return;
     }
     if (m.type === 'kept') { GTX.mark('kept', {n: m.checkpoints, mb: m.mb, new_mb: m.new_mb, ms: m.ms, sync_ms: m.sync_ms, ph: m.ph, stopped: m.stopped, gc: m.gc, error: m.error}); }
@@ -368,9 +359,6 @@ const LT = {
     }
     if (m.type === 'page' || m.type === 'done' || m.type === 'cold') {
       const run = m.run || 0, text = this.texts[run];
-      // (the edited page, or the run's end, before the paragraph's lines: they did not come for this
-      // edit, counted as slow)
-      if (this.sentAt && this.sentAt[run] && (m.type !== 'page' || !PV.cd || m.n >= PV.cd.p)) { const d = Math.max(200, performance.now() - this.sentAt[run]); this.paraMs = this.paraMs === undefined ? d : 0.7 * this.paraMs + 0.3 * d; delete this.sentAt[run]; }
       if (run) this.lastPageRun = Math.max(this.lastPageRun || 0, run);
       if (m.type === 'page') GTX.mark('reply', {local: true, run, pages: m.n, server_ms: m.ms, view: 'preview'});
       if (run && m.type === 'page' && this.lastShown !== run) {   // the run's first page: the edited one
