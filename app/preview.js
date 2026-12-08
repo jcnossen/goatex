@@ -922,7 +922,7 @@ function pageSize(p) { const pg = pageNow(PV.hashes[p]); return pg ? [pg.w, pg.h
 async function pvAttach(hashes) {
   if (PV.hyphRepo !== S.repo) { HYPH = null; PV.hyphQ = null; PV.hyphRepo = S.repo; }   // (the document's own exceptions)
   loadHyph();
-  PV.hashes = [null, ...hashes]; PV.pages = hashes.length; PV.pred = {};
+  PV.hashes = [null, ...hashes]; PV.pages = hashes.length; PV.pred = {}; PV.final = false;   // (whether its run got to the end: not known)
   PV.srct = null; PV.srcb = null;   // (the source positions' texts and bases: the old document's)
   PV.of = S.repo + ':' + S.doc;   // (whose pages: agentview.js answers only for these)
   PV.caret = null; PV.anchor = null; PV.echo = null; PV.cd = null;
@@ -1234,6 +1234,10 @@ async function pvOnView(v) {
   }
   PV.hashes.length = n + 1;
   PV.pages = n;
+  // (all the document's pages: a run that got to its end -- not one under way, nor one that stopped at an
+  // error, which may ship fewer --; then PV.pages is the last. texlayout.js's texParaPage takes the last page
+  // so: lines taken from its last paragraph bring nothing back)
+  PV.final = complete;
   if (rebuild && !pvResizePages(prevN, n)) { /* pvBuild rebuilt all pages */ }
   else await Promise.all(changed.filter(visible).map(p => drawPage(p, false, sameOutside(prevPg[p], pageNow(PV.hashes[p])))));
   // the caret moves with the page it is on: one update per edit (none while more are coming)
@@ -1266,7 +1270,7 @@ function pvTexPara(text, ofText, seq) {
   };
   const baseN = after(1);
   let pg = null;
-  try { pg = texParaPage(base, text, near, baseN, after); } catch (e) { LEARN.why = 'exception ' + e.message; }
+  try { pg = texParaPage(base, text, near, baseN, after, PV.final === true && p === PV.pages); } catch (e) { LEARN.why = 'exception ' + e.message; }
   const ms = performance.now() - t0;
   PV.tparaMs = PV.tparaMs === undefined ? ms : 0.7 * PV.tparaMs + 0.3 * ms;
   if (window.GTX) GTX.mark(pg ? 'tpara' : 'notpara', {why: LEARN.why, ms: Math.round(ms)});

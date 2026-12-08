@@ -24,6 +24,8 @@ const LEARN = {           // what the pages taught (shared by all pages of the s
   pr: {},                 // "base|code" -> [right protrusion / width, count]
   pl: {},                 // "base|code" -> [left protrusion / width, count]
   exp: {},                // base -> max |expansion| seen (font expansion limit)
+  sp: {},                 // "base|size" -> [space, stretch, shrink] (sp): ontdimen2-4 a class set anew (learnSpace)
+  spFam: {},              // "family|ratios" of a family whose fonts a class sets so (learnSpace)
 };
 const LB = {pretolerance: 100, tolerance: 200, linepenalty: 10, hyphenpenalty: 50, exhyphenpenalty: 50,
             adjdemerits: 10000, doublehyphendemerits: 10000, finalhyphendemerits: 5000,
@@ -266,8 +268,12 @@ function tfmHD(fd, c) {
   const t = fd && TFM[fd.base]; if (!t || !t.h) return null;
   return [(t.h[c] || 0) * fd.size, (t.d[c] || 0) * fd.size];
 }
-// font parameter k (2 space, 3 stretch, 4 shrink, 7 extra space) in sp
-const fontParam = (fd, k) => { const t = TFM[fd.base]; return t.P ? scaledFix(t.P[k - 1], fd.size) : t.p[k - 1] * fd.size; };
+// font parameter k (2 space, 3 stretch, 4 shrink, 7 extra space) in sp -- the interword glue as the page
+// showed a class had set it (learnSpace), else the font's metrics
+const fontParam = (fd, k) => {
+  if (k >= 2 && k <= 4) { const o = spaceOf(fd); if (o) return o[k - 2]; }
+  const t = TFM[fd.base]; return t.P ? scaledFix(t.P[k - 1], fd.size) : t.p[k - 1] * fd.size;
+};
 // the TFM kern between characters a and b of font fd (sp; null: none)
 function tfmKern(fd, a, b) {
   const t = TFM[fd.base]; if (!t) return null;
@@ -335,6 +341,7 @@ function charLines(pg) {
     const fd = fonts[ch.f]; if (!fd || !TFM[fd.base]) continue;
     ch.i = i; ch.w = cwidth(fd, ch.c); ch.t = charText(pg, ch);
     const size = fd.size;
+    ch.sz = size;
     // (also a new line: a character back to the left and well below, as a display's big operator
     // just under a paragraph's last line; accents go back but above, subscripts lower but on)
     if (!line || Math.abs(ch.v - line.v) > 0.8 * (size > line.size ? size : line.size) ||
@@ -349,8 +356,75 @@ function charLines(pg) {
     L.x0 = cs[0].h; L.x1 = last.h + last.w;
     L.boxes = boxesOf(pg, L);
   }
-  pg.clines = lines;
-  return lines;
+  pg.clines = lineNumbers(pg, lines);
+  return pg.clines;
+}
+// (lineno's numbers: its output routine sets each line's number in a box beside the line (\makeLineNumber) --
+// \hss\LineNumber\hskip\linenumbersep left of the column, right-aligned; \hskip\linenumbersep\LineNumber\hss
+// right of it, left-aligned --, no item of TeX's line. A run of digits only, in a smaller font than the line's
+// characters (\linenumberfont: \tiny), on the line's baseline -- in its run of characters, or a line of its own
+// (where the page's characters come in another order: a page drawn here) --, all of it left of the line's other
+// characters or right of them, set apart by 0.4 of their size at least, in no line of text (a margin, the gutter:
+// not a mark set apart at the start of a footnote's line); and three or more such runs of the page ending (left)
+// or starting (right) at one place, to 0.05 pt: taken out of their lines, which are then TeX's lines' own
+// characters -- their edges the column's, their text TeX's --, and put after all the page's lines, each a line of
+// its own (num), in the order of their baselines: the page's numbers, as they are on it, the same whatever the
+// order of its characters. paraPage keeps them, and refuses a change of the line count, which numbers the lines
+// anew)
+function lineNumbers(pg, lines) {
+  const pt = 65536, cand = [];
+  const digits = (cs) => cs.length > 0 && cs.every(c => /^[0-9]$/.test(c.t));
+  const sizeOf = (cs) => Math.max(...cs.map(c => pg.fonts[c.f].size));
+  const side = (b, rest) => {
+    const sz = sizeOf(rest), lo = Math.min(...rest.map(c => c.h)), hi = Math.max(...rest.map(c => c.h + c.w));
+    if (sizeOf(b.cs) > 0.8 * sz) return null;
+    return b.x1 <= lo - 0.4 * sz ? {side: 0, x: b.x1} : b.x0 >= hi + 0.4 * sz ? {side: 1, x: b.x0} : null;
+  };
+  for (const L of lines) {
+    if (L.boxes.length === 1 && digits(L.cs)) {
+      // (a line of its own: the line on its baseline holding other characters nearest to it -- another column's
+      // may share the baseline)
+      const gap = (M) => Math.max(M.x0 - L.x1, L.x0 - Math.max(...M.cs.map(c => c.h + c.w)));
+      const Hs = lines.filter(M => M !== L && Math.abs(M.v - L.v) < 0.05 * pt && !(M.boxes.length === 1 && digits(M.cs))).sort((a, b) => gap(a) - gap(b));
+      const sd = Hs.length && side(L.boxes[0], Hs[0].cs);
+      if (sd) cand.push(Object.assign({L, own: true, cs: L.cs}, sd));
+      continue;
+    }
+    if (L.boxes.length < 2) continue;
+    for (const b of [L.boxes[0], L.boxes[L.boxes.length - 1]]) {
+      if (!digits(b.cs)) continue;
+      const rest = L.cs.filter(c => !b.cs.includes(c)), sd = side(b, rest);
+      if (sd) { cand.push(Object.assign({L, own: false, cs: b.cs, rest}, sd)); break; }
+    }
+  }
+  // (and outside every line of text of the page -- in a margin or the gutter, as lineno sets them --: a mark
+  // set apart at the start of a footnote's first line, inside its column, is no line's number)
+  const ext = [];
+  for (const L of lines) {
+    const c = cand.find(d => d.L === L), cs = c ? (c.own ? [] : c.rest) : L.cs;
+    if (cs.length >= 12) ext.push([Math.min(...cs.map(ch => ch.h)), Math.max(...cs.map(ch => ch.h + ch.w))]);
+  }
+  const outside = (d) => { const a = d.cs[0].h, b = Math.max(...d.cs.map(ch => ch.h + ch.w)); return !ext.some(([x0, x1]) => a < x1 + 0.5 * pt && b > x0 - 0.5 * pt); };
+  const take = new Set();
+  for (const c of cand) {
+    if (take.has(c) || !outside(c)) continue;
+    const at = cand.filter(d => d.side === c.side && Math.abs(d.x - c.x) < 0.05 * pt && outside(d));
+    if (at.length >= 3) for (const d of at) take.add(d);
+  }
+  if (!take.size) return lines;
+  const nums = [];
+  for (const d of take) {
+    const L = d.L;
+    nums.push({v: L.v, size: sizeOf(d.cs), cs: d.cs});
+    if (d.own) { L.gone = true; continue; }
+    L.cs = d.rest; L.x0 = d.rest[0].h; const last = d.rest[d.rest.length - 1]; L.x1 = last.h + last.w;
+    L.boxes = boxesOf(pg, L);
+  }
+  const out = lines.filter(L => !L.gone);
+  nums.sort((a, b) => a.v - b.v || a.cs[0].h - b.cs[0].h);
+  for (const N of nums) { N.x0 = N.cs[0].h; const last = N.cs[N.cs.length - 1]; N.x1 = last.h + last.w; N.boxes = boxesOf(pg, N); N.num = true; out.push(N); }
+  out.nums = nums.length;
+  return out;
 }
 
 // a font of formulas: no interword space (math italic, symbols), or a math roman family
@@ -391,9 +465,74 @@ function boxesOf(pg, L) {
   return boxes;
 }
 
-// learn from a page: protrusion of the characters that end/start lines, expansion limits
+// (IEEEtran's interword spacing: its \@IEEEtunefonts sets ontdimen2-4 of each roman font -- medium and bold,
+// upright and italic, at every size -- from the size, not the font's metrics: space 0.35 of it, stretched up to
+// 0.50, shrunk down to 0.23 (bold 0.375, 0.55, 0.23; compsoc journals 0.28, 0.47, 0.21, bold 0.305, 0.52, 0.21).
+// The page shows the space -- a line not stretched, a paragraph's last, a centered title: its words' gaps --, and
+// the class's numbers give stretch and shrink, which the page does not show. Worked out as TeX does: \setlength
+// {A}{0.35\B} is B times 0.35 read to 1/65536 (round_decimals), truncated (xn_over_d))
+const IEEE_SP = [[0.35, 0.50, 0.23], [0.375, 0.55, 0.23], [0.28, 0.47, 0.21], [0.305, 0.52, 0.21]];
+function texDecimal(x) {   // TeX's scan of the decimal fraction digits of x: units of 2^-16
+  const ds = String(x).split('.')[1] || '';
+  let a = 0;
+  for (let k = ds.length - 1; k >= 0; k--) a = Math.floor((a + (+ds[k]) * 131072) / 10);
+  return Math.floor((a + 1) / 2);
+}
+const texTimes = (b, x) => Math.floor(b * texDecimal(x) / 65536);
+function ieeeSpace(size, r) {
+  const a = texTimes(size, r[0]);
+  return [a, texTimes(size, r[1]) - a, a - texTimes(size, r[2])];
+}
+// a font's family, weight and shape by Berry's names (ptmr7t: Times, medium, upright; ptmbi7t: bold italic),
+// for the fonts IEEEtran sets: medium or bold, upright or italic (not small caps, not slanted)
+function berry(base) {
+  const m = /^([a-z0-9]{3})([rb])(i?)(7t|8t|8r|t1|ot1)?$/.exec(base);
+  return m ? {fam: m[1], bold: m[2] === 'b'} : null;
+}
+function spaceOf(fd) {
+  const k = fd.base + '|' + fd.size;
+  if (LEARN.sp[k] !== undefined) return LEARN.sp[k];
+  // (a font of a family seen so set, not yet on a page that showed its space: set as its family's)
+  const b = berry(fd.base);
+  if (!b) return null;
+  for (const r of IEEE_SP) if (LEARN.spFam[b.fam + '|' + r.join(',')] && (r[0] === 0.375 || r[0] === 0.305) === b.bold) return ieeeSpace(fd.size, r);
+  return null;
+}
+function learnSpace(pg, lines) {
+  const pt = 65536, gaps = new Map();
+  for (const L of lines) {
+    if (L.justified || L.num || L.boxes.length < 3) continue;
+    for (let i = 1; i < L.boxes.length; i++) {
+      const a = L.boxes[i - 1].cs, c0 = a[a.length - 1], c1 = L.boxes[i].cs[0];
+      // (after a lowercase letter: space factor 1000, no extra space; the next word in the same font)
+      if (c0.f !== c1.f || !/^[a-z]$/.test(c0.t || '')) continue;
+      const fd = pg.fonts[c0.f]; if (!fd || isMathFont(fd)) continue;
+      const k = fd.base + '|' + fd.size;
+      if (!gaps.has(k)) gaps.set(k, {fd, g: []});
+      gaps.get(k).g.push(L.boxes[i].gap);
+    }
+  }
+  for (const [k, {fd, g}] of gaps) {
+    if (LEARN.sp[k] !== undefined || g.length < 2) continue;
+    const tfm = TFM[fd.base]; if (!tfm) continue;
+    const own = tfm.P ? scaledFix(tfm.P[1], fd.size) : tfm.p[1] * fd.size;
+    if (g.every(x => Math.abs(x - own) < 0.02 * pt)) continue;   // (the font's own)
+    const b = berry(fd.base);
+    for (const r of IEEE_SP) {
+      const s = ieeeSpace(fd.size, r);
+      if (!g.every(x => Math.abs(x - s[0]) < 0.02 * pt)) continue;
+      LEARN.sp[k] = s;
+      if (b) LEARN.spFam[b.fam + '|' + r.join(',')] = true;
+      break;
+    }
+  }
+}
+
+// learn from a page: protrusion of the characters that end/start lines, expansion limits, interword
+// spaces a class set anew
 function learnPage(pg) {
   for (const fd of Object.values(pg.fonts)) if (fd.e) LEARN.exp[fd.base] = Math.max(LEARN.exp[fd.base] || 0, Math.abs(fd.e));
+  { const ls = charLines(pg); if (geometry(pg, ls)) learnSpace(pg, ls); }
   if (pg.mt) return;   // pdfTeX's own protrusion codes are in the display list: nothing to learn
   const lines = charLines(pg);
   const geo = geometry(pg, lines);
@@ -468,15 +607,26 @@ function geometry(pg, lines) {
   for (const c of cols) {
     const ind = modes(body.filter(l => Math.abs(l.x1 - c.R) < 3 * pt).map(l => l.x0 - c.L).filter(d => d > 3 * pt && d < 40 * pt));
     c.indent = ind.length ? ind[0][0] : 0;
-    if (c.indent) continue;
+    // (an indent seen on one line only -- a display's formula set in by \mathindent (fleqn), not a paragraph's
+    // first line --: no evidence against the margin found below, where three lines or more start -- unless that
+    // is another column's margin found: a quotation's lines set in within the column, its own edge found, the
+    // column's lines start left of it (its paragraphs' indents, a few pt apart by protrusion, read as one each))
+    const one = !!c.indent && ind[0][1] === 1;
+    if (c.indent && !one) continue;
     // (no indent found: on a page of short paragraphs between displays the full lines are mostly
     // their indented first lines, taken for the margin; their last lines start at the margin, further
     // left -- three or more alike there: that is the margin, the edge found the indent)
     // (among the column's own lines: between its first and last full line -- not those of a wider
     // column below or above, e.g. the text under an abstract set in from both sides)
     const vs = body.filter(l => Math.abs(l.x1 - c.R) < 3 * pt).map(l => l.v), v0 = Math.min(...vs), v1 = Math.max(...vs);
-    const left = modes(body.filter(l => l.v >= v0 && l.v <= v1 && l.x1 < c.R + 3 * pt && l.x0 < c.L - 3 * pt && l.x0 > c.L - 40 * pt).map(l => l.x0));
-    if (left.length && left[0][1] >= 3 && !cols.some(o => o !== c && Math.abs(o.R - left[0][0]) < 40 * pt)) { c.indent = c.L - left[0][0]; c.L = left[0][0]; }
+    // (with the indent seen once: only paragraphs' last lines -- at the size of the column's full lines, short
+    // of its right edge -- are evidence. A smaller or larger line set out left is no margin: footnotes' marks
+    // hung out by \makebox[0pt][r], a heading's number in titlesec's hang)
+    const fz = one ? modes(body.filter(l => Math.abs(l.x1 - c.R) < 3 * pt).map(l => l.size))[0][0] : 0;
+    const left = modes(body.filter(l => l.v >= v0 && l.v <= v1 && l.x1 < c.R + 3 * pt && l.x0 < c.L - 3 * pt && l.x0 > c.L - 40 * pt &&
+      (!one || (Math.abs(l.size - fz) < 0.05 * fz && l.x1 < c.R - 3 * pt && !l.num))).map(l => l.x0));
+    if (left.length && left[0][1] >= 3 && !cols.some(o => o !== c && Math.abs(o.R - left[0][0]) < 40 * pt) &&
+        !(one && cols.some(o => o !== c && Math.abs(o.L - left[0][0]) < pt))) { c.indent = c.L - left[0][0]; c.L = left[0][0]; }
   }
   const dv = [];
   for (let k = 1; k < lines.length; k++) dv.push(lines[k].v - lines[k - 1].v);
@@ -590,6 +740,7 @@ const fixStep = (e, step) => { const s = Math.max(1, step); return Math.round(e 
 //       w (natural width), fst/fsh (how much its fonts can stretch/shrink)}
 // glue: {t: 'glue', w, y, z, brk}, penalty: {t: 'pen', p, w (width if broken), flag, hy (hyphen char)}
 
+const SCRIPTSPACE = 32768;   // LaTeX's \scriptspace: 0.5pt after a sub- or superscript
 const SF = {'.': 3000, '?': 3000, '!': 3000, ':': 2000, ';': 1500, ',': 1250, ')': 0, ']': 0, "'": 0, '’': 0, '”': 0};
 // the space factor after a box (TeX: from the \sfcode of each character typed; closing quotes
 // and brackets leave it alone)
@@ -611,7 +762,11 @@ function spaceFactor(box) {
 // formula is the text font's)
 function glueAfter(pg, box, textCh, fd) {
   const last = box.cs[box.cs.length - 1];
-  const ch0 = [...box.cs].reverse().find(c => !isMathFont(c.fd)) || textCh || last;
+  // (a box with a formula in it: its text font's -- a character in the font of the text around, else that text's.
+  // Not a script's or a math roman digit's: $x_6$ in a Times paper sets its 6 in cmr7, its space is Times's)
+  const inF = box.cs.some(c => isMathFont(c.fd));
+  const ch0 = (inF && textCh ? [...box.cs].reverse().find(c => c.fd.base === textCh.fd.base && !c.sub) || textCh : null) ||
+    [...box.cs].reverse().find(c => !isMathFont(c.fd)) || textCh || last;
   const ch = fd ? {fd} : ch0;   // fd: the font the space was set in, when not the word's before it
   const t = TFM[ch.fd.base], size = ch.fd.size;
   const ss = glueP('spaceskip');
@@ -621,7 +776,7 @@ function glueAfter(pg, box, textCh, fd) {
     // \knbscode/\stbscode/\shbscode of the character before it
     const k = codesOf(last.fd, last.c);
     if (k) { const q = last.fd.mt.quad; g.w += Math.round(q * k[3] / 1000); g.y += Math.round(q * k[4] / 1000); g.z += Math.round(q * k[5] / 1000); }
-  } else if (!box.math) {
+  } else if (!box.math && !(inF && (isMathFont(last.fd) || last.sub))) {   // (after a formula: 1000)
     const sf = spaceFactor(box);
     if (sf !== 1000) {
       const xs = glueP('xspaceskip');
@@ -647,7 +802,7 @@ function boxMetrics(b) {
       if (kern) { fst += expandedW(kern, l.st) - kern; fsh += kern - expandedW(kern, -l.sh); }
     }
   });
-  b.w = w; b.fst = fst; b.fsh = fsh;
+  b.w = w + (b.tail || 0); b.fst = fst; b.fsh = fsh;
   return b;
 }
 
@@ -778,13 +933,21 @@ function paraItems(pg, lines, tokSet) {
         else {
           let last = textCh;
           for (let q = prev.cs.length - 1; q >= 0; q--) if (!isMathFont(prev.cs[q].fd)) { last = prev.cs[q]; break; }
-          let g = fitGlue(glueAfter(pg, prev, textCh), b.gap, L.ratio, last);
+          // (a formula ending in a sub- or superscript -- $x_6$; its digit in a text font, cmr7 --: TeX's
+          // \scriptspace (0.5pt) after the script, part of the formula's width, not the space's: taken so where the
+          // gap less it is nearer the space at the line's ratio -- a fraction's raised and lowered characters
+          // have none)
+          const base = glueAfter(pg, prev, textCh), r = L.ratio, at = (x) => x.w + (r > 0 ? r * x.y : r * x.z);
+          let gap = b.gap;
+          if (!prev.tail && prev.cs.length && prev.cs[prev.cs.length - 1].sub && prev.cs.some(c => isMathFont(c.fd)) &&
+              Math.abs(at(base) - (gap - SCRIPTSPACE)) < Math.abs(at(base) - gap)) { gap -= SCRIPTSPACE; prev.tail = SCRIPTSPACE; boxMetrics(prev); }
+          let g = fitGlue(base, gap, r, last);
           // a space after a group in another font (\texttt{...} and): TeX set it in the font
           // around the group, the next word's
           let nc = null;
           if (!it.math) for (let q = 0; q < it.cs.length; q++) if (!isMathFont(it.cs[q].fd)) { nc = it.cs[q]; break; }
           if (g.fit === 'rigid' && nc && last && last.fd && nc.fd.base !== last.fd.base) {
-            const g2 = fitGlue(glueAfter(pg, prev, textCh, nc.fd), b.gap, L.ratio, {fd: nc.fd});
+            const g2 = fitGlue(glueAfter(pg, prev, textCh, nc.fd), gap, L.ratio, {fd: nc.fd});
             if (g2.fit !== 'rigid') g = g2;
           }
           // (a guess right only at this line's ratio: a gap next to a formula (an accent's kern, a
@@ -795,7 +958,9 @@ function paraItems(pg, lines, tokSet) {
         }
       }
       items.push(it); count(it);
-      if (!it.math) for (let q = 0; q < it.cs.length; q++) if (!isMathFont(it.cs[q].fd)) { textCh = it.cs[q]; break; }
+      // (the text's font: from the box's text before any formula in it -- a formula's script or digit is in
+      // a text font, cmr7, not the text's)
+      if (!it.math) for (let q = 0; q < it.cs.length; q++) { if (isMathFont(it.cs[q].fd)) break; textCh = it.cs[q]; break; }
     }
     if (li === lines.length - 1) break;
     // the line break: a hyphenated word, an explicit hyphen, or interword glue
@@ -907,7 +1072,7 @@ function explicitHyphens(items) {
       start = k + 1; cont = true;
     }
     if (start === 0) { out.push(it); continue; }
-    out.push(boxMetrics({t: 'box', cs: it.cs.slice(start), text: '', math: false, cont: true}));
+    out.push(boxMetrics({t: 'box', cs: it.cs.slice(start), text: '', math: false, cont: true, tail: it.tail}));
   }
   return out;
 }
@@ -952,7 +1117,7 @@ function withHyphens(items) {
                 parts.push(boxMetrics({t: 'box', cs: cs.slice(start, k + 1), text: '', math: false}));
                 start = k + 1;
               }
-              parts.push(boxMetrics({t: 'box', cs: cs.slice(start), text: '', math: false}));
+              parts.push(boxMetrics({t: 'box', cs: cs.slice(start), text: '', math: false, tail: it.tail}));
             }
           }
         }
@@ -1456,7 +1621,7 @@ function setLines(items, breaks, width, open) {
       x += e ? expandedW(c.w0, e) + (kern ? expandedW(kern, e) : 0) : c.w0 + kern;
     };
     for (const it of parts) {
-      if (it.t === 'box') it.cs.forEach((c, k) => place(c, k < it.cs.length - 1 ? c.k0 : 0));
+      if (it.t === 'box') { it.cs.forEach((c, k) => place(c, k < it.cs.length - 1 ? c.k0 : 0)); if (it.tail) x += it.tail; }   // (tail: a formula's \scriptspace)
       else if (it.t === 'glue') x += it.w + (r > 0 ? r * it.y : r * it.z);
     }
     if (tail) { place(tail, 0); cs[cs.length - 1].hyph = true; }
@@ -1506,7 +1671,7 @@ function paraAround(pg, li) {
   // follow it here) - a paragraph's own last line is short (\parfillskip)
   // contd: it began before (on the page or column before): a body-text paragraph, not indented, that
   // does not start with a capital (mid-sentence), with no line of its size above it in its column
-  const sizes = new Map(); for (const l of lines) sizes.set(Math.round(l.size * 10), (sizes.get(Math.round(l.size * 10)) || 0) + 1);
+  const sizes = new Map(); for (const l of lines) if (!l.num) sizes.set(Math.round(l.size * 10), (sizes.get(Math.round(l.size * 10)) || 0) + 1);
   const body = [...sizes.entries()].reduce((a, b) => (b[1] > a[1] ? b : a))[0];
   const t0 = (lines[l0].cs.find(c => /\S/.test(c.t)) || {t: ''}).t;
   // (top: the same, also starting with a capital -- a sentence may begin at the column's top --: its
@@ -1866,6 +2031,9 @@ function paraPage(pg, P, set, o) {
   const lines = charLines(pg.texBase || pg);   // the text block: as on the TeX page this one descends from (cached)
   const vLast = P.lines[P.lines.length - 1].v;
   const dLines = set.length - P.lines.length, dv = o.dv !== undefined ? o.dv : dLines * P.bs;
+  // (a page with lineno's numbers (lineNumbers): a line added or taken away numbers the lines after it anew,
+  // and TeX's line past the old ones gets a number the page has not)
+  if (dLines && (lines.nums || charLines(pg).nums)) { LEARN.why = 'TeX lines: a line more or less where lines are numbered'; return null; }
   // the bottom of the text block: lines below it (footer, page number) stay
   const inRange = (l) => l.x0 >= P.L - 6 * 65536 && l.x1 <= P.R + 6 * 65536 || (l.x0 < P.R && l.x1 > P.L && P.R - P.L > l.x1 - l.x0);
   let bottom = -Infinity;
@@ -1916,6 +2084,28 @@ function paraPage(pg, P, set, o) {
     if (lowest > -Infinity && (dv > 0 ? lowest + dv > bottom + 1 : lowest > bottom - 3 * P.bs)) {
       LEARN.why = 'the page would reflow'; return null;
     }
+    // (TeX's lines (exact), fewer, of the last paragraph of its column -- no line of the column below it --:
+    // the column ended where TeX's page builder broke it. With the room now free it may break later -- what
+    // began the next column or page comes back: a line, a heading with its lines, a box that did not fit --,
+    // or, \flushbottom (twocolumn, twoside), the column's glue is set anew to fill it: every line above
+    // moves down; or the page's columns are balanced anew (multicols, flushend). Only on the document's last
+    // page -- the caller knows it so (o.last: the run that made it got to \end{document}; a page after it
+    // not loaded is no sign) -- does nothing come back (\end{document}'s \clearpage: \vfil), and only for
+    // the main text: a footnote's or a bottom float's paragraph (in a box) is set below that \vfil, at the
+    // page's foot -- what is left of it moves down. And only with the page all one column: every line of it
+    // over the paragraph's measure -- none beside it, as a second column's, however short (too few lines
+    // for geometry to know it a column) --, and none below it -- a list's hanging lines, the text after a
+    // list's last item, starting left of it --, which TeX moves up with it and the shift above does not
+    // (only to the last line of a column); nor a rule or a picture beside or below it. But the page's number
+    // at its foot (\ps@plain: a few digits, the page's last line). Else refused)
+    if (o.exact && dv < 0 && lowest === -Infinity) {
+      const pt = 65536, over = (x0, x1) => x1 > P.L - 6 * pt && x0 < P.R + 6 * pt;
+      const last = lines.reduce((a, l) => (!a || l.v > a.v ? l : a), null);
+      const foot = (l) => l === last && l.cs.length >= 1 && l.cs.length <= 4 && l.cs.every(c => /^[0-9]$/.test(c.t));
+      const stray = lines.some(l => !foot(l) && (!over(l.x0, l.x1) || l.v > vLast + P.bs * 0.3)) ||
+        pg.ops.some(op => (op.t === 'r' || op.t === 'i') && (!over(op.h, op.h + (op.w || 0)) || op.v - (op.ht || 0) > vLast));
+      if (o.last !== true || o.nextPg || o.nested || stray) { LEARN.why = 'TeX lines: lines taken from the last paragraph of its column'; return null; }
+    }
   }
   // the paragraph's characters and glyphs
   const paraChars = [], lineChars = [];
@@ -1943,7 +2133,14 @@ function paraPage(pg, P, set, o) {
     const sl = set[li], v = vOf(li);
     // (TeX's positions known (exact) and not the old line's -- an alignment's row moved by a wider one below:
     // its characters, each the page's first of its kind, are the old line's own -- not kept where they were)
-    const k = li < P.lines.length && !(o.exact && sl.same === false) ? sameAs(sl) : -1;
+    let k = li < P.lines.length && !(o.exact && sl.same === false) ? sameAs(sl) : -1;
+    // (nor one whose characters TeX puts elsewhere: each where TeX has it, from its baseline and x00, to 0.05 pt --
+    // else the glue above it changed (\lineskip under a deeper line, a taller one's height) or its origin did:
+    // set anew where TeX has it. By the characters, not the line's v: that is its first character's, an accent's)
+    if (k === li && o.exact) {
+      const own = P.lines[k].cs, hx = Number.isFinite(o.x00);
+      if (own.some((ch, i) => Math.abs(ch.v - (v + sl.cs[i].src.dv)) >= 0.05 * 65536 || (hx && Math.abs(ch.h - (o.x00 + sl.cs[i].x)) >= 0.05 * 65536))) k = -1;
+    }
     if (!o.exact && k !== li && Math.max(errAt(li), errAt(li - 1 < 0 ? 0 : li - 1), errAt(li + 1)) > 0.5 * 65536) inexact = true;
     const lcs = lineChars[li] = [];
     if (k === li) {   // unchanged: TeX's own glyphs, where TeX put them
@@ -2071,8 +2268,32 @@ function paraPage(pg, P, set, o) {
     // one in the first line's band above all its characters, or in the last line's below them -- an \hrule
     // just above or below the paragraph, a neighbour's underline --, unless TeX's lines have one just there
     // (it is drawn again))
+    const bw = o.bg ? Math.max(0, ...o.bg.tl.map(l => l.w || 0)) : 0;
+    // (LaTeX's \footnoterule -- \kern-3pt \hrule width .4\columnwidth \kern2.6pt, which the output routine
+    // (\@makecol) sets after the column's text and \skip\footins, above \footins's material --: no item of any
+    // paragraph's lines. Under the column's last paragraph, or over its first footnote's (in a box, o.bg): a thin
+    // rule from the column's left edge (the box's), .4 of its width, and the nearest ink under it 2.6 pt below
+    // it -- the first footnote line's box as tall as its ink, \footnotesep's strut shorter --, nothing else
+    // (no rule, no picture) between them. It stays where it is as long as what is around it does: the
+    // footnote's first line's ink (hd4), the last line's depth above it (texParaLines) -- left as it is,
+    // neither gone nor drawn)
+    const fnRule = (op) => {
+      if (op.ht > pt || !(op.w > 0)) return false;
+      const cw = o.bg ? bw : P.col ? P.col.R - P.col.L : P.R - P.L, cl = o.bg ? o.x00 : P.col ? P.col.L : P.L;
+      if (Math.abs(op.h - cl) >= 0.05 * pt || Math.abs(op.w - 0.4 * cw) >= 0.05 * pt) return false;
+      let top = Infinity;
+      for (const ch of pg.chars) {
+        if (ch.m || ch.h >= op.h + op.w || ch.h + (ch.w || 0) <= op.h || ch.v <= op.v - op.ht) continue;
+        const e = pg.fonts[ch.f] && tfmHD(pg.fonts[ch.f], ch.c);
+        if (!e) return false;
+        top = Math.min(top, ch.v - e[0]);
+      }
+      return top < Infinity && Math.abs(top - op.v - 2.6 * pt) < 0.02 * pt &&
+        !pg.ops.some(q => q !== op && (q.t === 'r' || q.t === 'i') && !q.m && q.v > op.v - op.ht && q.v - q.ht < top && q.h < op.h + op.w && q.h + q.w > op.h);
+    };
     let gone;
-    if (o.ruleZone) gone = (op) => op.v >= rTop && op.v - op.ht <= rBot;
+    // (the footnotes' rule in a display's zone too: a display ending just above a small \skip\footins)
+    if (o.ruleZone) gone = (op) => op.v >= rTop && op.v - op.ht <= rBot && !fnRule(op);
     else {
       const L0 = P.lines[0], Ln = P.lines[P.lines.length - 1];
       const band = (op, l) => { const s = l.size || L0.size; return op.v - op.ht >= l.v - 0.9 * s && op.v <= l.v + 0.45 * s; };
@@ -2085,14 +2306,13 @@ function paraPage(pg, P, set, o) {
       const drawn = (op) => { const k = left.findIndex(c => Math.abs(c.h - op.h) < 2 && Math.abs(c.v - op.v) < 2 && Math.abs(c.w - op.w) < 2 && Math.abs(c.ht - op.ht) < 2); return k >= 0 && !!left.splice(k, 1); };
       // (a paragraph in a box (o.bg): only rules across the box's own width -- one in a minipage beside it on
       // a line's band (its footnotes' rule) is that box's: left, and refused as next to the paragraph)
-      const bw = o.bg ? Math.max(0, ...o.bg.tl.map(l => l.w || 0)) : 0;
       const inBox = (op) => !o.bg || (op.h < o.x00 + bw + pt && op.h + op.w > o.x00 - pt);
       gone = (op) => inBox(op) && P.lines.some(l => band(op, l));
       // (a background -- a \colorbox's, a framed box's fill --: one rule behind every line, from above the
       // first's band to below the last's, across all of them. It is the box's, not a neighbour's; with the
       // lines where they were, as many, the box keeps its size and it stays as it is)
       const s0 = L0.size, sn = Ln.size || s0, xl = Math.min(...P.lines.map(l => l.x0)), xr = Math.max(...P.lines.map(l => l.x1));
-      const same = set.length === P.lines.length && P.lines.every((l, i) => Math.abs(vOf(i) - l.v) < 0.1 * pt);
+      const same = set.length === P.lines.length && P.lines.every((l, i) => Math.abs(vOf(i) - lineBase(l)) < 0.1 * pt);
       // (only for a paragraph nested in a box (o.bg: TeX's lines of it), and only where the box provably keeps
       // its size: TeX's first line as tall and its last as deep as the old ink, the old fill as far above the
       // ink as below it (no strut the edit may have taken away), the lines from the same left to the same
@@ -2110,8 +2330,12 @@ function paraPage(pg, P, set, o) {
       const behind = (op) => bgOK && op.v - op.ht <= L0.v - 0.9 * s0 && op.v >= Ln.v + 0.45 * sn && op.h <= xl && op.h + op.w >= xr &&
         Math.abs((i0.t - (op.v - op.ht)) - (op.v - iN.b)) <= 0.05 * pt &&
         !come.some(c => c.h < op.h + op.w && c.h + c.w > op.h && c.v - c.ht < op.v && c.v > op.v - op.ht);
+      // (and so not taken away with the old lines either: a small \skip\footins puts it in the last line's band)
+      const inBand = gone;
+      gone = (op) => inBand(op) && !fnRule(op);
       for (const op of pg.ops) {
         if (op.t !== 'r' || op.m || !inX(op) || op.v < rTop || op.v - op.ht > rBot || behind(op)) continue;
+        if (fnRule(op)) continue;
         const edge = !gone(op) || (band(op, L0) && (!i0 || op.v <= i0.t + 2)) || (band(op, Ln) && (!iN || op.v - op.ht >= iN.b - 2));
         if (edge && !(gone(op) && drawn(op))) { LEARN.why = 'TeX lines: a rule next to the paragraph'; return null; }
       }
@@ -2277,11 +2501,12 @@ function texLineSet(pg, tl, old, x00, fdOf) {
   });
 }
 
-function texParaPage(pg, text, near, nextPg, pageAt) {
+function texParaPage(pg, text, near, nextPg, pageAt, last) {
   const X = texLines(pg, text);
   if (!X) return null;
   X.nextPg = nextPg || null;   // (the page after, as shown: a paragraph going on there -- its part there is out.next)
   X.pageAt = pageAt || null;   // (k => the page k on, as shown (1: nextPg): past a page of floats, nextPage)
+  X.last = last === true;      // (the page is the document's last: the caller knows it so -- the run that made it got to the end --; a next page not shown yet is no sign)
   if (X.display || X.hbox) return texDisplayPage(pg, X, near);   // (rows of a display or of single boxes)
   // (a box wider than its line, centred in it -- a float's tables in \makebox[\textwidth][c] --: placed by
   // the old box's centre; else as any other line)
@@ -2413,6 +2638,80 @@ function boxText(pg, X, lines, li, startsLike) {
   }
   return {l0: li, l1: li + n - 1, lines: L, bs: bsT, x00, w};
 }
+// (a page line's baseline: the v most of its own characters of the line's size share -- charLines takes its first
+// character's, and an accent set over its letter (OT1's \'E, \accent: raised) is not on it; a sub- or
+// superscript, a footnote's mark are smaller. As many at two: the lower -- a lone \'E is its accent and its letter,
+// the accent above. Kept with the line, for its characters as they are)
+function lineBase(L) {
+  if (L._bcs === L.cs) return L._base;
+  const m = new Map();
+  for (const c of L.cs) {
+    if (c.m || (c.sz !== undefined && c.sz < 0.95 * L.size)) continue;
+    const k = Math.round(c.v / 655), e = m.get(k);
+    if (e) e.n++; else m.set(k, {n: 1, v: c.v});
+  }
+  let best = null;
+  for (const e of m.values()) if (!best || e.n > best.n || (e.n === best.n && e.v > best.v)) best = e;
+  L._bcs = L.cs; L._base = best ? best.v : L.v;
+  return L._base;
+}
+// (a rule's or picture's box on the page: through its transformation (\resizebox, \rotatebox) when it has one;
+// a character's place: a transformed one's first glyph's)
+function opBox(op) {
+  if (!op.m) return {x0: op.h, x1: op.h + op.w, y0: op.v - op.ht, y1: op.v};
+  const m = op.m, X = [], Y = [];
+  for (const h of [op.h, op.h + op.w]) for (const v of [op.v - op.ht, op.v]) { X.push(m[0] * h + m[2] * v + m[4]); Y.push(m[1] * h + m[3] * v + m[5]); }
+  return {x0: Math.min(...X), x1: Math.max(...X), y0: Math.min(...Y), y1: Math.max(...Y)};
+}
+function charAt(pg, ch) {
+  if (!ch.m) return {h: ch.h, v: ch.v};
+  const g = ch.o1 > ch.o0 ? pg.ops[ch.o0] : null;
+  return g && Number.isFinite(g.X) ? {h: g.X, v: g.Y} : {h: ch.h, v: ch.v};
+}
+// (the characters raised off their line's baseline by more than 0.2 of size, and smaller than size -- a
+// footnote's mark (LaTeX's \@makefnmark: a superscript in \sf@size), a superscript; not a \raisebox of the
+// text --, as font:code keys, sorted: of page lines ls of pg (raised), of TeX's lines tls (raisedT).
+// A \footnote typed in or taken out sends its insert to the foot of the page, which TeX's lines do not tell
+// (para_send sends no inserts): the page builder may set the foot, and break the page, otherwise. Its mark
+// is what shows of it in the lines: the same raised characters before and after, or the lines are refused.
+// Not seen: an insert with no raised mark in the lines -- \footnotetext, \marginpar (a float), a class whose
+// marks are not raised ([1]) --, whose material moves the page as well)
+function raised(pg, ls, size) {
+  const a = [];
+  for (const l of ls) for (const c of l.cs) if (!c.m && c.v - lineBase(l) < -0.2 * size && !(pg.fonts[c.f] && pg.fonts[c.f].size >= 0.9 * size)) a.push(pg.fonts[c.f] ? pg.fonts[c.f].base + ':' + c.c : '?');
+  return a.sort().join(' ');
+}
+function raisedT(tls, fdOf, size) {
+  const a = [];
+  for (const l of tls) for (const c of l.cs) if (c.dv < -0.2 * size && !(fdOf(c.f) && fdOf(c.f).size >= 0.9 * size)) { const fd = fdOf(c.f); a.push(fd ? fd.base + ':' + c.c : '?'); }
+  return a.sort().join(' ');
+}
+
+// (TeX's lines k, k-1, ... the last lines of the column before P's -- the other column on this page, or the page
+// before's last as the caller shows it (pageAt(-1)) --, as they are: in their fonts at TeX's places from one origin,
+// TeX's distances apart, no rules of their own, up to TeX's first line or that column's top (at least line k).
+// Then TeX's line k+1 begins P's column: what is above it there -- a float set on top, a figure* across both
+// columns -- is not of the column's text, and the line is at the column's top)
+function prevColAsIs(pg, P, X, k) {
+  const {tl, fdOf} = X, pt = 65536, key = (fd, c) => fd.base + ':' + c;
+  let prev = null;
+  try { prev = X.pageAt ? X.pageAt(-1) : null; } catch (e) { prev = null; }
+  const sc = sideCol(pg, Object.assign({}, P, {prevPg: prev || null}), -1);
+  if (!sc) return false;
+  const pgB = sc.src, ls = sc.lines.filter(l => l.col === sc.col && !l.num);
+  let x0 = null, b0 = null;
+  for (let q = k, i = ls.length - 1; q >= 0; q--, i--) {
+    if (i < 0) return q < k;
+    const o = ls[i].cs.filter(c => !c.m), t = tl[q];
+    if (!t.cs.length || t.rs.length || o.length !== t.cs.length) return false;
+    if (x0 === null) { x0 = o[0].h - t.cs[0].h; b0 = o[0].v - t.cs[0].dv - t.dv; }
+    const bl = b0 + t.dv;
+    if (!t.cs.every((c, m) => pgB.fonts[o[m].f] && fdOf(c.f) && key(pgB.fonts[o[m].f], o[m].c) === key(fdOf(c.f), c.c) &&
+        Math.abs(o[m].h - (x0 + c.h)) < 0.05 * pt && Math.abs(o[m].v - (bl + c.dv)) < 0.05 * pt)) return false;
+  }
+  return true;
+}
+
 function texParaLines(pg, X, near) {
   const {tl, nested, fdOf, extra} = X;
   const key = (fd, c) => fd.base + ':' + c, K = 6;
@@ -2535,13 +2834,22 @@ function texParaLines(pg, X, near) {
   // from x00 (and its baseline), to 0.05 pt --, up to TeX's first, are the paragraph's own lines, unchanged;
   // so are those just after it up to TeX's last: taken into it, the paragraph is TeX's whole one (begun and
   // ended there: not going on, nor from the column before). Only the whole way: else the part as it was)
+  // (L: TeX's line t as it is -- in P's column, at TeX's distance from P's first line, its characters TeX's in
+  // their fonts at TeX's places from x00 and its baseline, to 0.05 pt)
+  // (P's first line's baseline: its first character's v less TeX's dv of it -- the line's v is that character's,
+  // which an accent (OT1's \'E) has above the baseline)
+  // (NaN without one: no line is then TeX's)
+  const anchor = () => { const c = P.lines[0].cs.find(c => !c.m), t = tl[j] && tl[j].cs[0]; return c && t ? c.v - t.dv : NaN; };
+  // (and only where it is the line's own baseline, lineBase, to 0.05 pt: TeX's first character raised otherwise than
+  // the page's -- $^{1}$H made $_{1}$H, a numerator -- with its key the same would put the paragraph off)
+  const anchorOk = () => { const c = P.lines[0].cs.find(c => !c.m), t = tl[j] && tl[j].cs[0];
+    return !!c && !!t && !!pg.fonts[c.f] && !!fdOf(t.f) && key(pg.fonts[c.f], c.c) === key(fdOf(t.f), t.c) && Math.abs(anchor() - lineBase(P.lines[0])) < 0.05 * 65536; };
+  const at = (L, t) => {
+    const o = L && L.cs.filter(c => !c.m), pt = 65536, b0 = anchor() + t.dv - tl[j].dv;
+    return !!o && L.col === lines[P.l0].col && t.cs.length > 0 && o.length === t.cs.length &&
+      t.cs.every((c, k) => pg.fonts[o[k].f] && key(pg.fonts[o[k].f], o[k].c) === key(fdOf(c.f), c.c) && Math.abs(o[k].h - (x00 + c.h)) < 0.05 * pt && Math.abs(o[k].v - (b0 + c.dv)) < 0.05 * pt);
+  };
   if (!nested && !P.hang && !P.byText && P.lines.every((l, i) => l === lines[P.l0 + i])) {
-    const pt = 65536, v0 = lines[P.l0].v;
-    const at = (L, t) => {
-      const o = L && L.cs.filter(c => !c.m);
-      return !!o && L.col === lines[P.l0].col && t.cs.length > 0 && o.length === t.cs.length && Math.abs(L.v - (v0 + t.dv - tl[j].dv)) < 0.05 * pt &&
-        t.cs.every((c, k) => pg.fonts[o[k].f] && key(pg.fonts[o[k].f], o[k].c) === key(fdOf(c.f), c.c) && Math.abs(o[k].h - (x00 + c.h)) < 0.05 * pt && Math.abs(o[k].v - L.v - c.dv) < 0.05 * pt);
-    };
     let a = P.l0, ja = j;
     while (ja > 0 && a > 0 && at(lines[a - 1], tl[ja - 1])) { a--; ja--; }
     let b = P.l1, jb = j + P.lines.length - 1;
@@ -2553,6 +2861,36 @@ function texParaLines(pg, X, near) {
         up ? {top: false, contd: false, indent: lines[l0].indented && P.col && P.col.indent ? P.col.indent : 0} : {}, down ? {open: false} : {});
       if (up) j = 0;
       usePage(pg, P);
+    }
+  }
+  // (a paragraph whose last line here reaches the margin, taken to go on (paraAround), that ends with it or a few
+  // lines below: TeX may shrink a paragraph's last line to the measure -- \parfillskip stretches, the line's spaces
+  // shrink -- and then it looks as a line that goes on; and a line of a larger size, or taller than \baselineskip
+  // allows (a fraction: \lineskip), is no line of the paragraph to paraAround, which ends the paragraph above it.
+  // TeX's lines are the whole paragraph: the page's lines from TeX's line j -- these, and the lines after them in
+  // the column, each less than 2.5 baselines below the one before, nothing drawn between them -- hold all of its
+  // text but for the edit's one run (textMatch, not going on), and that run is before the page's last line of them
+  // -- the line's every character, but a hyphen, TeX's text's last ones --, the line not ending with a hyphen: then
+  // nothing of the old paragraph came after that line (TeX's text, the old one with the edit, would end with what
+  // came after, not with the line's). Those lines, closed: as any paragraph ending here)
+  if (!nested && P.open && P.lines.length) {
+    const pt = 65536, keysP = (ls) => textKeys(ls, c => pg.fonts[c.f], true), TK = textKeys(tl.slice(j), c => fdOf(c.f), false);
+    const own = (l) => ({cs: l.cs.filter(c => !c.m && pg.fonts[c.f])});
+    const more = Math.max(0, tl.length - j - P.lines.length) + 2, ci = lines[P.l1].col;
+    for (let k = 0; k <= more; k++) {
+      if (k > 0) {
+        const L = lines[P.l1 + k], U = lines[P.l1 + k - 1];
+        if (!L || L.num || L.col !== ci || ci < 0 || L.v - U.v < 0.5 * U.size || L.v - U.v > 2.5 * Math.max(U.size, L.size) ||
+            pg.ops.some(op => (op.t === 'i' || (op.t === 'r' && !op.m)) && op.v > U.v + 0.1 * pt && op.v - op.ht < L.v - 0.1 * pt && op.h < P.R && op.h + op.w > P.L)) break;
+      }
+      const ls = P.lines.concat(lines.slice(P.l1 + 1, P.l1 + 1 + k)), pc = ls.map(own), lz = pc[pc.length - 1].cs;
+      const PK = keysP(pc), nz = keysP([pc[pc.length - 1]]).length;
+      const ends = []; for (const l of pc) ends.push((ends.length ? ends[ends.length - 1] : 0) + keysP([l]).length);
+      let b = 0; while (b < Math.min(PK.length, TK.length) && PK[PK.length - 1 - b] === TK[TK.length - 1 - b]) b++;
+      if (!lz.length || lz[lz.length - 1].t === '-' || !(nz > 0) || b < nz || b >= PK.length || !textMatch(PK, TK, false, ends).ok) continue;
+      P = Object.assign({}, P, {l1: P.l1 + k, lines: ls, open: false});
+      if (k) usePage(pg, P);
+      break;
     }
   }
   if (nested) {
@@ -2692,11 +3030,78 @@ function texParaLines(pg, X, near) {
         LEARN.why = 'TeX lines: a line\'s start not known (its left edge may stretch)'; return null;
       }
     }
+    // (a part of TeX's paragraph from its line j: its lines are placed from the first's old baseline, which is
+    // TeX's only if the glue above it is as it was -- \baselineskip or \lineskip from TeX's line j-1, which hangs
+    // on the depth of that line and the height of this one (a taller line moves down, and all below it), and so
+    // on up. So TeX's lines above it on the page as they are, up to TeX's first line or to the top of the column
+    // (the rest in the column before); P's first line the column's own first: as a paragraph's first line there)
+    let topJ = false;
+    // (TeX's line k as it is: by its characters, not the page's lines -- a fraction's numerator and denominator
+    // are lines of their own to charLines --: in the band of the column from halfway to TeX's line before to
+    // halfway to the next, the page's characters are TeX's line's, each in its font at TeX's place from x00 and
+    // P's first baseline, to 0.05 pt, and no others)
+    if (j > 0 && !anchorOk()) { LEARN.why = 'TeX lines: the first line\'s first character not TeX\'s on its baseline'; return null; }
+    if (j > 0) {
+      const A0 = anchor(), base = (k) => A0 + tl[k].dv - tl[j].dv;
+      // (the bands: halfway between TeX's baselines, but each line's own characters within its own -- a box of
+      // rows in a line (a \parbox[b]) reaches past halfway; TeX's lines' boxes do not overlap. The first's from
+      // half the distance to the next above it)
+      const lo = (k) => Math.min(...tl[k].cs.map(c => base(k) + c.dv)), hi = (k) => Math.max(...tl[k].cs.map(c => base(k) + c.dv));
+      const cut = (k) => Math.min(Math.max((base(k) + base(k + 1)) / 2, hi(k) + 0.05 * pt), lo(k + 1) - 0.05 * pt);
+      const topOf = (k) => k > 0 ? cut(k - 1) : Math.min(lo(0) - 0.05 * pt, base(0) - (base(1) - base(0)) / 2);
+      const asIs = (k) => {
+        const t = tl[k];
+        // (a line of rules only: not known by its characters)
+        if (!t.cs.length) return false;
+        // (across the column; past its edges as far as the line's own characters go -- a line set past the edge,
+        // overfull or protruding --, there only on its baseline or where TeX has a character: another column's
+        // text reached there is on baselines of its own)
+        const top = topOf(k), bot = cut(k), hs = t.cs.map(c => x00 + c.h), v0 = base(k), e = 0.05 * pt;
+        const hL = Math.min(...hs) - e, hR = Math.max(...hs) + e;
+        const counts = (ch) => (ch.h > P.L - 3 * pt && ch.h < P.R + 3 * pt) || (ch.h >= hL && ch.h <= hR &&
+          (Math.abs(ch.v - v0) < e || t.cs.some(c => Math.abs(ch.h - (x00 + c.h)) < e && Math.abs(ch.v - (v0 + c.dv)) < e)));
+        const here = pg.chars.filter(ch => { const a = charAt(pg, ch); return a.v > top && a.v <= bot && counts(ch.m ? Object.assign({}, ch, a) : ch); });
+        // (the rules and pictures of the page in its band, as drawn -- transformed ones, in a \resizebox, through their
+        // transformation --: TeX's line's own rules (a fraction's bar, an underline), each where TeX has it, as long and
+        // as thick, to 0.05 pt, as many; no picture, nothing transformed)
+        const inBand = pg.ops.filter(op => (op.t === 'r' || op.t === 'i') && (b => b.y1 > top && b.y0 <= bot && b.x0 < P.R + 3 * pt && b.x1 > P.L - 3 * pt)(opBox(op)));
+        if (inBand.length !== t.rs.length || inBand.some(op => op.t !== 'r' || op.m)) return false;
+        const rl = new Set(inBand);
+        if (!t.rs.every(r => { for (const op of rl) if (Math.abs(op.h - (x00 + r.h)) < e && Math.abs(op.v - (v0 + r.dv)) < e && Math.abs(op.w - r.w) < e && Math.abs(op.ht - r.ht) < e) { rl.delete(op); return true; } return false; })) return false;
+        if (here.length !== t.cs.length || here.some(ch => ch.m || !pg.fonts[ch.f])) return false;
+        const left = new Set(here), v = base(k);
+        return t.cs.every(c => {
+          const kc = key(fdOf(c.f), c.c);
+          for (const ch of left) if (Math.abs(ch.h - (x00 + c.h)) < 0.05 * pt && Math.abs(ch.v - (v + c.dv)) < 0.05 * pt && key(pg.fonts[ch.f], ch.c) === kc) { left.delete(ch); return true; }
+          return false;
+        });
+      };
+      let k = j - 1;
+      while (k >= 0 && asIs(k)) k--;
+      // (not all of them: the rest in the column before only -- no character of the page over the column where TeX's
+      // line k would be, from two sizes above its baseline down to line k+1's band: the column's top. By characters:
+      // charLines may give a line there another column)
+      const sz = P.lines[0].size;
+      // (nor a rule or a picture there: a line of TeX's with a rule only (cs empty) shows no characters)
+      if (k >= 0 && (pg.chars.some(ch => { const a = charAt(pg, ch); return a.v > base(k) - 2 * sz && a.v <= topOf(k + 1) && a.h > P.L - 3 * pt && a.h < P.R + 3 * pt; }) ||
+          pg.ops.some(op => (op.t === 'r' || op.t === 'i') && (b => b.y1 > base(k) - 2 * sz && b.y0 <= topOf(k + 1) && b.x0 < P.R + 3 * pt && b.x1 > P.L - 3 * pt)(opBox(op)))) &&
+          !prevColAsIs(pg, P, X, k)) {
+        LEARN.why = 'TeX lines: the line above not TeX\'s as it was'; return null;
+      }
+      // (TeX's line k+1 at the column's top: the page builder broke the page or column before it, with TeX's
+      // penalty there -- \widowpenalty if k+1 is the paragraph's last line. That line the last now and not before, or
+      // before and not now, the penalty changed and the break may move: refused. Before: P's one line, ending it)
+      if (k >= 0 && (k + 1 === tl.length - 1) !== (k + 1 === j && P.lines.length === 1 && !P.open)) {
+        LEARN.why = 'TeX lines: the column\'s first line its paragraph\'s last now or before (\\widowpenalty)'; return null;
+      }
+      topJ = k === j - 1;
+    }
     // (its first line as tall and its last as deep as they were, by their ink: else what is next to it may
     // move -- \lineskip between it and a display or a tall line --. A change is absorbed where the line next
     // to it, of text, is a \baselineskip away (that one's depth or height and this one's within it, 0.5 pt of
     // room); with nothing above in its column, a first line no taller than 0.8 of its size (\topskip))
-    const inkP = (L, k) => Math.max(0, ...L.cs.filter(c => !c.m).map(c => { const e = pg.fonts[c.f] && tfmHD(pg.fonts[c.f], c.c); return e ? (k ? e[1] + c.v - L.v : e[0] - (c.v - L.v)) : Infinity; }));
+    // (heights and depths from the line's baseline, lineBase: not its first character's v, an accent's above it)
+    const inkP = (L, k) => Math.max(0, ...L.cs.filter(c => !c.m).map(c => { const e = pg.fonts[c.f] && tfmHD(pg.fonts[c.f], c.c); return e ? (k ? e[1] + c.v - lineBase(L) : e[0] - (c.v - lineBase(L))) : Infinity; }));
     const inkT = (l, k) => Math.max(0, ...l.cs.map(c => { const e = tfmHD(fdOf(c.f), c.c); return e ? (k ? e[1] + c.dv : e[0] - c.dv) : Infinity; }));
     // (a size with no baseline distance found on the page -- a heading --: 1.15 of it, less than LaTeX's)
     const geo = geometry(pg, lines), bsOf = (L) => (geo && geo.bsBy && geo.bsBy[L.size]) || 1.15 * L.size;
@@ -2752,13 +3157,13 @@ function texParaLines(pg, X, near) {
     // within the ink -- an underline, a \qed box below the baseline for the height, a strike-out -- adds
     // nothing. k: 0 above the baseline, 1 below; ink: the line's ink there. A rule with its kern: \underline's
     // box is a rule's thickness deeper than the rule, \overline's as much higher)
-    const ruled = (L, k, ink) => pg.ops.some(op => op.t === 'r' && !op.m && op.v > L.v - 1.2 * L.size && op.v - op.ht < L.v + 0.6 * L.size && op.h < xr && op.h + op.w > xl &&
-      (k ? op.v + op.ht > L.v + ink + 0.01 * pt : op.v - 2 * op.ht < L.v - ink - 0.01 * pt));
+    const ruled = (L, k, ink) => pg.ops.some(op => op.t === 'r' && !op.m && op.v > lineBase(L) - 1.2 * L.size && op.v - op.ht < lineBase(L) + 0.6 * L.size && op.h < xr && op.h + op.w > xl &&
+      (k ? op.v + op.ht > lineBase(L) + ink + 0.01 * pt : op.v - 2 * op.ht < lineBase(L) - ink - 0.01 * pt));
     const ruledT = (l, k, ink) => l.rs.some(r => k ? r.dv + r.ht > ink + 0.01 * pt : r.dv - 2 * r.ht < -ink - 0.01 * pt);
     // (how far the rules within its band reach above (k 0) or below (k 1) its baseline: the line box is at least
     // that tall or deep, which the room next to it must take)
-    const ruleX = (L, k) => Math.max(0, ...pg.ops.filter(op => op.t === 'r' && !op.m && op.v - op.ht >= L.v - 1.2 * L.size && op.v <= L.v + 0.6 * L.size &&
-      op.h < xr && op.h + op.w > xl).map(op => k ? op.v - L.v : L.v - (op.v - op.ht)));
+    const ruleX = (L, k) => Math.max(0, ...pg.ops.filter(op => op.t === 'r' && !op.m && op.v - op.ht >= lineBase(L) - 1.2 * L.size && op.v <= lineBase(L) + 0.6 * L.size &&
+      op.h < xr && op.h + op.w > xl).map(op => k ? op.v - lineBase(L) : lineBase(L) - (op.v - op.ht)));
     const ruleXT = (l, k) => Math.max(0, ...l.rs.map(r => k ? r.dv : r.ht - r.dv));
     // (but TeX's line's rules each where the page's line has one -- as far from its baseline, as high, to
     // 0.01 pt; and where TeX has it from x00, as long, or anywhere within the old line's characters' extent
@@ -2767,11 +3172,11 @@ function texParaLines(pg, X, near) {
     // of its items' (TeX's hpack), its characters' and these rules', before as after -- with them in, the
     // ink compared as below. {h, d}: their height and depth, or null)
     const keptRules = (L, t) => {
-      const ops = pg.ops.filter(op => op.t === 'r' && !op.m && op.v > L.v - 1.2 * L.size && op.v - op.ht < L.v + 0.6 * L.size && op.h < xr && op.h + op.w > xl);
+      const ops = pg.ops.filter(op => op.t === 'r' && !op.m && op.v > lineBase(L) - 1.2 * L.size && op.v - op.ht < lineBase(L) + 0.6 * L.size && op.h < xr && op.h + op.w > xl);
       if (!t.rs.length || ops.length !== t.rs.length) return null;
       const left = ops.slice(), e = 0.01 * pt;
       for (const r of t.rs) {
-        const k = left.findIndex(op => Math.abs(op.v - L.v - r.dv) < e && Math.abs(op.ht - r.ht) < e &&
+        const k = left.findIndex(op => Math.abs(op.v - lineBase(L) - r.dv) < e && Math.abs(op.ht - r.ht) < e &&
           ((Math.abs(op.h - (x00 + r.h)) < e && Math.abs(op.w - r.w) < e) || (op.h >= L.x0 - pt && op.h + op.w <= L.x1 + pt)));
         if (k < 0) return null;
         left.splice(k, 1);
@@ -2779,7 +3184,7 @@ function texParaLines(pg, X, near) {
       return {h: Math.max(0, ...t.rs.map(r => r.ht - r.dv)), d: Math.max(0, ...t.rs.map(r => r.dv))};
     };
     const La = P.lines[0], Lz = P.lines[P.lines.length - 1];
-    if (j === 0 && sl.length && sl[0].cs.length) {
+    if ((j === 0 || topJ) && sl.length && sl[0].cs.length) {
       const hO = inkP(La, 0), hN = inkT(sl[0], 0), kr = keptRules(La, sl[0]);
       const keep = kr && Math.abs(Math.max(hO, kr.h) - Math.max(hN, kr.h)) <= 0.05 * pt && !(sl[0].ht > Math.max(hN, kr.h) + 0.05 * pt);
       // (TeX's line taller than its ink: a strut, a phantom -- no ink, no rule)
@@ -2866,8 +3271,57 @@ function texParaLines(pg, X, near) {
   // the paragraph as the page shows it already (TeX's lines of a paragraph the edit did not change):
   // nothing to do
   if (j === 0 && set.length === P.lines.length && set.every(sl => sl.same) && tl.every(l => !l.rs.length)) { LEARN.why = 'TeX lines: unchanged'; return null; }
-  const v0 = P.lines[0].v, vOf = (li) => v0 + tl[j + li].dv - tl[j].dv;
-  const dv = P.open ? 0 : vOf(set.length - 1) - P.lines[P.lines.length - 1].v;
+  // (the paragraph's text whole in a line of the page's running head or foot: a heading's title -- \pagestyle
+  // {headings}' \markright, \MakeUppercase'd; fancyhdr's \leftmark, \rightmark, beside a journal's name or
+  // the other mark --, which TeX sets anew with the edit (the page's marks), the view would not. Head and
+  // foot: the lines above the text block's first line, or below its last, by more than a baseline and a half
+  // (headsep, footskip): a run of at most three baselines at the page's top or bottom, set off from the
+  // rest -- two-line heads, a foot's mark and page number on baselines of their own. Compared by letters,
+  // case folded (as \MakeUppercase: ß is SS), without f, i and l -- a ligature's characters, as the page knows
+  // them or not -- nor s: an ß the page may not know (OT1's, code 25: no text), its SS in the head it does.
+  // A short title -- under four letters so: "Aim", "Files", or one being typed -- is a word or words of the
+  // line, the same letters, not part of another. Refused)
+  {
+    const fold = (s, fil) => s.normalize('NFKC').toUpperCase().toLowerCase().replace(fil ? /[^\p{L}]|[fils]/gu : /[^\p{L}]/gu, '');
+    const text = (cs) => cs.map(c => c.t || '').join('');
+    const own = new Set(P.lines), all = text(P.lines.flatMap(l => l.cs)), mine = fold(all, true), mine0 = fold(all, false);
+    // (the page's baselines, top down, and their usual distance. A head or foot: up to 3 baselines cut off from
+    // the text by more than that and 2 pt -- \headsep, \footskip, small under \doublespacing --; one found where
+    // there is none only refuses)
+    const vs = [...new Set(lines.map(l => l.v))].sort((a, b) => a - b), gaps = new Map();
+    for (let k = 1; k < vs.length; k++) { const d = vs[k] - vs[k - 1], b = Math.round(d / 6554); if (d > 4 * 65536) gaps.set(b, [d, ((gaps.get(b) || [0, 0])[1]) + 1]); }
+    const bs = [...gaps.values()].sort((a, b) => b[1] - a[1]).map(g => g[0])[0] || P.bs;
+    const run = (list) => { let k = 1; while (k < list.length && Math.abs(list[k] - list[k - 1]) <= bs + 2 * 65536) k++; return k < list.length && k <= 3 ? list.slice(0, k) : []; };
+    const edgeV = new Set([...run(vs), ...run(vs.slice().reverse())]);
+    const words = (l) => { const ws = []; let w = [], prev = null; for (const c of l.cs) { if (prev && c.h > prev.h + prev.w + 0.15 * l.size) { ws.push(w); w = []; } w.push(c); prev = c; } ws.push(w); return ws; };
+    const short = (l) => { const ws = words(l); for (let a = 0; a < ws.length; a++) for (let b = a; b < ws.length; b++) { const t = text(ws.slice(a, b + 1).flat()); if (mine ? fold(t, true) === mine : fold(t, false) === mine0) return true; } return false; };
+    const copy = (l, li) => edgeV.has(l.v) && (li < P.l0 || li > P.l1) && !own.has(l) && (mine.length >= 4 ? fold(text(l.cs), true).includes(mine) : short(l));
+    if ((mine || mine0) && lines.some(copy)) { LEARN.why = 'TeX lines: the paragraph\'s text in another line of the page'; return null; }
+  }
+  // (from TeX's first character's baseline, see anchor: P's first line's own first character, TeX's)
+  if (!anchorOk()) { LEARN.why = 'TeX lines: the first line\'s first character not TeX\'s on its baseline'; return null; }
+  const v0 = anchor(), vOf = (li) => v0 + tl[j + li].dv - tl[j].dv;
+  const dv = P.open ? 0 : vOf(set.length - 1) - lineBase(P.lines[P.lines.length - 1]);
+  // (TeX's last line with no characters -- the paragraph ended by \linebreak or \\, a lone \rule too wide
+  // for a line --: a line of the paragraph no text shows; with it the line count says nothing of where its
+  // text ends (a line of text less, an empty line kept: as many lines). Not placed)
+  if (!tl[tl.length - 1].cs.length) { LEARN.why = 'TeX lines: a last line with no characters'; return null; }
+  // (a footnote's mark come or gone, see raised: the part here; the next column's part in nextColumn, and
+  // all of TeX's lines drawn here below)
+  const sizeP = P.lines[0].size;
+  if (P.open && raised(pg, P.lines, sizeP) !== raisedT(tl.slice(j, j + P.lines.length), fdOf, sizeP)) { LEARN.why = 'TeX lines: a footnote mark or a superscript come or gone'; return null; }
+  // (where lines are numbered (lineno): the numbers stay where they are, beside the old baselines -- each of
+  // TeX's lines on its old one, to 0.05 pt, as many --, and no character of TeX's out in the margins, where
+  // the numbers are (a listing's numbers=left, verse numbers \rlap'ed into the margin))
+  if (lines.nums) {
+    const pt = 65536, nd = P.open ? Math.min(set.length, P.lines.length) : set.length;
+    // (the column's margins: a list item's label is out of its text, not of the column)
+    const cl = Math.min(P.L, P.col ? P.col.L : P.L), cr = Math.max(P.R, P.col ? P.col.R : P.R);
+    if (nd !== P.lines.length || P.lines.some((l, li) => Math.abs(vOf(li) - lineBase(l)) >= 0.05 * pt) ||
+        tl.slice(j, j + nd).some(l => l.cs.some(c => x00 + c.h < cl - 3 * pt || x00 + c.h + (cwidth(fdOf(c.f), c.c) || 0) > cr + 3 * pt))) {
+      LEARN.why = 'TeX lines: lines moved where lines are numbered'; return null;
+    }
+  }
   // a line of TeX's past the paragraph's lines here, where the page has another line beside it (in
   // its column): the paragraph is not what the page's lines were taken for (e.g. it was thought to
   // go on past the page): its lines would be drawn over that line
@@ -2898,7 +3352,7 @@ function texParaLines(pg, X, near) {
     // 0.9 of a baseline from it: the foot of the text, or what follows a paragraph thought to go on (a
     // one-line paragraph, full, before a list), met as a line of the page is)
     // (a rule just under the last line -- an underline -- is not one)
-    const vz = P.lines[P.lines.length - 1].v, size = P.lines[0].size, vLast = vOf(set.length - 1), near9 = Math.max(0.6 * size, 0.9 * (P.bs || 1.2 * size));
+    const vz = lineBase(P.lines[P.lines.length - 1]), size = P.lines[0].size, vLast = vOf(set.length - 1), near9 = Math.max(0.6 * size, 0.9 * (P.bs || 1.2 * size));
     const ruleIn = pg.ops.some(op => op.t === 'r' && !op.m && op.v - op.ht > vz + 0.3 * size && op.v < vLast + 0.6 * size && op.h < x1 && op.h + op.w > x0);
     hit: for (let li = P.lines.length; li < set.length; li++) {
       const v = vOf(li);
@@ -2914,7 +3368,8 @@ function texParaLines(pg, X, near) {
   }
   const rules = tl.slice(j).map(l => l.rs);   // (also none: the old ones go)
   const n = P.lines.length;
-  return paraPage(pg, P, only ? set.slice(0, n) : set, {x00, pkey: Math.round(v0), vOf, dv, exact: true, fonts: extra, rules: only ? rules.slice(0, n) : rules,
+  if (raised(pg, P.lines, sizeP) !== raisedT(tl.slice(j, j + (only ? n : set.length)), fdOf, sizeP)) { LEARN.why = 'TeX lines: a footnote mark or a superscript come or gone'; return null; }
+  return paraPage(pg, P, only ? set.slice(0, n) : set, {x00, pkey: Math.round(v0), vOf, dv, exact: true, fonts: extra, nextPg: X.nextPg, last: X.last === true, nested: !!nested, rules: only ? rules.slice(0, n) : rules,
     bg: nested ? {tl: tl.slice(j, j + (only ? n : set.length)), fdOf} : null});
 }
 
@@ -2951,6 +3406,8 @@ function nextColumn(pg, X, P, j, set, x00, vOf, lines) {
     if (same >= 0.8 * Math.min(have.length, want.length) - 3) { k = i; Q = R; }
   }
   if (!Q || Q.open || Q.align !== 'j' || Q.indent > 0 || Q.lines.length !== rest.length) return null;
+  // (a footnote's mark come or gone there, see raised)
+  if (raised(pgB, Q.lines, size) !== raisedT(rest, fdOf, size)) return null;
   // (TeX's font numbers were matched to this page's: on the page after, each one there must be the same font)
   if (other) for (const l of rest) for (const c of l.cs) {
     const a = fdOf(c.f), b = pgB.fonts[c.f];
@@ -2959,8 +3416,10 @@ function nextColumn(pg, X, P, j, set, x00, vOf, lines) {
   // (each part's lines where they were: line heights and the glue between them as before -- the page
   // builder saw the same heights --; the part there starts at \topskip, its first line not taller
   // than that; the last line here not deeper than \maxdepth, before or after)
-  for (let i = 0; i < n1; i++) if (Math.abs(vOf(i) - P.lines[i].v) > 0.1 * pt) return null;
-  for (let i = 0; i < rest.length; i++) if (Math.abs((rest[i].dv - rest[0].dv) - (Q.lines[i].v - Q.lines[0].v)) > 0.1 * pt) return null;
+  // (where lines are numbered, to 0.05 pt: the numbers stay beside the old baselines)
+  const nums = !!(lines.nums || linesB.nums), tolV = (nums ? 0.05 : 0.1) * pt;
+  for (let i = 0; i < n1; i++) if (Math.abs(vOf(i) - lineBase(P.lines[i])) > tolV) return null;
+  for (let i = 0; i < rest.length; i++) if (Math.abs((rest[i].dv - rest[0].dv) - (lineBase(Q.lines[i]) - lineBase(Q.lines[0]))) > tolV) return null;
   const ext = (cs, fd, k) => Math.max(0, ...cs.map(c => { const e = tfmHD(fd(c), c.c); return e ? e[k] : Infinity; }));
   if (ext(rest[0].cs, c => fdOf(c.f), 0) > 0.9 * size || ext(Q.lines[0].cs.filter(c => !c.m), c => pgB.fonts[c.f], 0) > 0.9 * size) return null;
   // (no footnotes in either column: a mark in a line that goes over the break takes its note along)
@@ -2987,6 +3446,11 @@ function nextColumn(pg, X, P, j, set, x00, vOf, lines) {
   }
   if (xm === null ? other : Math.abs(xm - x00Q) > pt) return null;
   if (xm !== null) x00Q = xm;
+  // (and no character of TeX's there out of its column, where the numbers are)
+  if (nums) {
+    const cB = geoB.cols[linesB[k].col], cl = Math.min(Q.L, cB.L), cr = Math.max(Q.R, cB.R);
+    if (rest.some(l => l.cs.some(c => x00Q + c.h < cl - 3 * pt || x00Q + c.h + (cwidth(fdOf(c.f), c.c) || 0) > cr + 3 * pt))) return null;
+  }
   let base2 = pgB, Q1 = Q;
   if (!other) {
     const L1 = charLines(pg1);
@@ -2997,7 +3461,13 @@ function nextColumn(pg, X, P, j, set, x00, vOf, lines) {
     base2 = pg1;
   }
   usePage(base2, Q1);
-  const set2 = texLineSet(base2, rest, Q1.lines, x00Q, fdOf), vq = Q1.lines[0].v;
+  // (its first baseline: the line's own (lineBase) -- not the line's v, an accent's above it. Where its first
+  // character is TeX's (words may have moved over the break: else not), that one's v less TeX's dv of it agrees with
+  // it, to 0.05 pt, as in texParaLines)
+  const q0 = Q1.lines[0].cs.find(c => !c.m), r0 = rest[0].cs[0], vq = lineBase(Q1.lines[0]);
+  if (!q0 || !r0 || !base2.fonts[q0.f] || !fdOf(r0.f)) return null;
+  if (base2.fonts[q0.f].base + ':' + q0.c === fdOf(r0.f).base + ':' + r0.c && Math.abs(q0.v - r0.dv - vq) >= 0.05 * pt) return null;
+  const set2 = texLineSet(base2, rest, Q1.lines, x00Q, fdOf);
   const out = paraPage(base2, Q1, set2, {x00: x00Q, pkey: Math.round(vq), vOf: (li) => vq + rest[li].dv - rest[0].dv, dv: 0, exact: true, fonts: extraFor(base2, X), rules: rules.slice(n1)});
   usePage(pg, P);
   if (!out) return null;
@@ -3019,7 +3489,7 @@ function nextPage(pg, X, P, j, set, vOf, lines) {
   const old = P.lines[n1 - 1].cs.filter(c => !c.m), now = set[n1 - 1] ? set[n1 - 1].cs : [];
   if (!rest.length || !rest[0].cs.length || !X.nextPg || !now.length || old.length !== now.length) return false;
   if (!old.every((c, i) => pg.fonts[c.f] && pg.fonts[c.f].base === now[i].src.fd.base && c.c === now[i].src.c)) return false;
-  if (!P.lines.every((l, i) => Math.abs(vOf(i) - l.v) < 0.1 * pt)) return false;
+  if (!P.lines.every((l, i) => Math.abs(vOf(i) - lineBase(l)) < 0.1 * pt)) return false;
   // (no earlier break here cheaper than it was: no line that ended with a hyphen ends without one now --
   // \brokenpenalty gone there, the page might break there instead)
   const hyO = (l) => { const cs = l.cs.filter(c => !c.m); return !!cs.length && cs[cs.length - 1].t === '-'; };
@@ -3210,6 +3680,14 @@ function texDisplayPage(pg, X, near) {
   // a centered one's, all moved together, would agree on a wrong place)
   const colRow = !!X.wide || ((X.hbox || X.colLine) && tl.length === 1 && geo.cols.some(c => Math.abs((c.R - c.L) - tl[0].w) < 65536));
   if (colRow) best = null;
+  // (one row with room on both sides of its characters, centered in it -- \@makecaption's
+  // \hb@xt@\hsize{\hfil..\hfil} on a page whose columns were not found as wide (a narrower abstract
+  // filling it) --: its characters before the edit move by half its width, those after by the other half;
+  // votes would agree on a place half the edit's width off: refused)
+  if (!colRow && X.hbox && tl.length === 1 && tl[0].cs.length) {
+    const r = tl[0], a = r.cs[0].h, last = r.cs[r.cs.length - 1], b = r.w - (last.h + cwidth(fdOf(last.f), last.c));
+    if (a > pt && b > pt && Math.abs(a - b) < pt) { LEARN.why = 'TeX lines: a centered box\'s place not known'; return null; }
+  }
   if (X.wide) {
     // (a box wider than its line, centred in it (X.wide: its edges a, b from the line's left): the page's old
     // one where most of TeX's characters vote for one place, all moved alike -- the box centred anew, by half
@@ -3388,7 +3866,7 @@ function texDisplayPage(pg, X, near) {
     for (const L of lines) if (L.v < highest - 0.6 * size && L.cs.some(c => inCol(c.h)) && (!L0 || L.v > L0.v)) L0 = L;
     const L0cs = new Set(L0 ? L0.cs : []);
     const oldChars = pg.chars.filter(ch => !ch.m && ch.v > (L0 ? L0.v + 0.5 * pt : -Infinity) && ch.v < lowest + 0.6 * size && inCol(ch.h) && !L0cs.has(ch));
-    const sizes = new Map(); for (const l of lines) sizes.set(l.size, (sizes.get(l.size) || 0) + 1);
+    const sizes = new Map(); for (const l of lines) if (!l.num) sizes.set(l.size, (sizes.get(l.size) || 0) + 1);
     const body = [...sizes.entries()].reduce((a, b) => (b[1] > a[1] ? b : a))[0];
     const pds = (col.indent || 0) + 2 * body + pt;
     const short = X.skips && X.skips.some(g => g.p === 5) && !X.skips.some(g => g.p === 3);
