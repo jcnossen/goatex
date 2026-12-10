@@ -22,6 +22,7 @@ const Comments = (() => {
     watchBusy: false,
     filter: 'open',      // 'open' | 'resolved' | 'all'
     activeId: null,      // currently selected root comment id
+    peek: false,         // (that thread open only while the mouse is over it -- its marker or its text)
     composer: null,      // {file, from, to, start_line, end_line, start_col, end_col, quote, prefix, suffix}
     deletedIds: new Set(),
     dirtyAnchors: new Set(),
@@ -519,13 +520,14 @@ const Comments = (() => {
   }
 
   function openThread(id, where) {
-    if (C.activeId === id && C.where === where) C.activeId = null;   // (its marker again: folded)
-    else { C.activeId = id; C.where = where; }
+    if (C.activeId === id && C.where === where && C.peek) C.peek = false;   // (hovered, then clicked: kept open)
+    else if (C.activeId === id && C.where === where) C.activeId = null;   // (its marker again: folded)
+    else { C.activeId = id; C.where = where; C.peek = false; }
     C.composer = null;
     redrawAll();
   }
   function fold() {
-    C.activeId = null; C.composer = null;
+    C.activeId = null; C.composer = null; C.peek = false;
     redrawAll();
   }
   function focusCard() {
@@ -716,6 +718,8 @@ const Comments = (() => {
     // (the page's and the editor's own mouse and key handling stay out of it)
     for (const ev of ['pointerdown', 'mousedown', 'touchstart', 'dblclick', 'contextmenu', 'keydown', 'keypress', 'keyup', 'input', 'paste', 'copy', 'cut'])
       card.addEventListener(ev, (e) => e.stopPropagation());
+    // (a card shown by hovering, then clicked or typed in: it stays)
+    for (const ev of ['pointerdown', 'focusin']) card.addEventListener(ev, () => { if (key !== NEW) C.peek = false; });
     card.addEventListener('click', (e) => {
       e.stopPropagation();
       const b = e.target.closest('[data-act]');
@@ -810,7 +814,7 @@ const Comments = (() => {
       for (const L of lines.values()) {
         if (!firstL || L.y0 < firstL.y0) firstL = L;
         if (res && !open) continue;   // (resolved: no highlight, only its marker)
-        html += `<div class="cmthl${open ? ' active' : ''}${res ? ' resolved' : ''}" style="left:${(L.x0 * s - 1).toFixed(1)}px;top:${(L.y0 * s - 1).toFixed(1)}px;width:${Math.max(4, (L.x1 - L.x0) * s + 2).toFixed(1)}px;height:${((L.y1 - L.y0) * s + 2).toFixed(1)}px"></div>`;
+        html += `<div class="cmthl${open ? ' active' : ''}${res ? ' resolved' : ''}"${c.id === NEW ? '' : ` data-cid="${esc(c.id)}"`} style="left:${(L.x0 * s - 1).toFixed(1)}px;top:${(L.y0 * s - 1).toFixed(1)}px;width:${Math.max(4, (L.x1 - L.x0) * s + 2).toFixed(1)}px;height:${((L.y1 - L.y0) * s + 2).toFixed(1)}px"></div>`;
       }
       pins.push({c, y: firstL.y0 * s, open, res, count: c.id === NEW ? 0 : 1 + repliesOf(c.id).length});
     }
@@ -846,7 +850,7 @@ const Comments = (() => {
   function pinHtml(c, open, res, count, x, y) {
     const first = String(c.text || '').split('\n')[0];
     return `<button type="button" class="cmtpin${open ? ' active' : ''}${res ? ' resolved' : ''}" data-cid="${esc(c.id)}"
-      title="${esc((c.user || 'Author') + ': ' + first.slice(0, 120))}${count > 1 ? ' (' + count + ')' : ''}${res ? ' -- resolved' : ''}"
+      aria-label="${esc((c.user || 'Author') + ': ' + first.slice(0, 120))}${count > 1 ? ' (' + count + ')' : ''}${res ? ' -- resolved' : ''}"
       style="left:${x.toFixed(0)}px;top:${y.toFixed(0)}px">${ICON_BUBBLE}${count > 1 ? `<span>${count}</span>` : ''}</button>`;
   }
   const ICON_BUBBLE = '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path fill="currentColor" d="M2 2.5A1.5 1.5 0 0 1 3.5 1h9A1.5 1.5 0 0 1 14 2.5v7a1.5 1.5 0 0 1-1.5 1.5H7l-3.2 2.7c-.3.3-.8 0-.8-.4V11h0a1.5 1.5 0 0 1-1-1.5z"/></svg>';
@@ -916,7 +920,7 @@ const Comments = (() => {
         for (const it of m.items) {
           const open = isOpen(it.c), res = it.c.status === 'resolved';
           if (!res || open) for (const [x0, y0, x1, y1] of it.rects) {
-            html += `<div class="cmthl${open ? ' active' : ''}${res ? ' resolved' : ''}" style="left:${x0.toFixed(1)}px;top:${y0.toFixed(1)}px;width:${Math.max(3, x1 - x0).toFixed(1)}px;height:${Math.max(4, y1 - y0).toFixed(1)}px"></div>`;
+            html += `<div class="cmthl${open ? ' active' : ''}${res ? ' resolved' : ''}"${it.c.id === NEW ? '' : ` data-cid="${esc(it.c.id)}"`} style="left:${x0.toFixed(1)}px;top:${y0.toFixed(1)}px;width:${Math.max(3, x1 - x0).toFixed(1)}px;height:${Math.max(4, y1 - y0).toFixed(1)}px"></div>`;
           }
           if (!it.firstLine) continue;
           const py = Math.max(it.y - 1, lastY + 22);
@@ -937,6 +941,60 @@ const Comments = (() => {
     if (!C.activeId || !e.target || !e.target.closest) return;
     if (e.target.closest('.cmtcard, .cmtpin, #addcmt, #ctog')) return;
     if (e.target.closest('#pages, .cm-editor')) fold();
+  });
+
+  // hovering a comment -- its marker, or its highlighted text on the pages or in the source -- shows
+  // its thread at once; it folds again a moment after the mouse leaves it (time enough to reach the card)
+  let hoverT = null, hoverRaf = 0, hoverEv = null;
+  const unhover = () => { clearTimeout(hoverT); hoverT = null; };
+  function hoveredComment(e) {
+    const t = e.target;
+    if (!t || !t.closest) return null;
+    const pin = t.closest('.cmtpin');
+    if (pin) return {id: pin.dataset.cid, where: pin.closest('.cmtsrc') ? 'src' : 'page'};
+    if (!t.closest('#pages, .cm-editor')) return null;
+    for (const hl of document.querySelectorAll('.cmthl[data-cid]')) {
+      const r = hl.getBoundingClientRect();
+      if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom)
+        return {id: hl.dataset.cid, where: hl.closest('.cmtsrc') ? 'src' : 'page'};
+    }
+    return null;
+  }
+  // (a card in use -- focused, or with text typed in it -- is not taken away by the mouse)
+  function cardBusy() {
+    const card = document.querySelector('.cmtcard');
+    if (!card) return false;
+    if (card.contains(document.activeElement)) return true;
+    return [...card.querySelectorAll('textarea')].some(ta => ta.value.trim());
+  }
+  function onHover() {
+    hoverRaf = 0;
+    const e = hoverEv;
+    if (!e || hidden() || C.composer) return;
+    if (e.target && e.target.closest && e.target.closest('.cmtcard')) { unhover(); return; }
+    if (e.buttons) return;   // (selecting text: no cards in its way)
+    const h = hoveredComment(e);
+    if (h) {
+      unhover();
+      if (h.id === C.activeId && h.where === C.where) return;
+      if (C.activeId && cardBusy()) return;
+      C.activeId = h.id; C.where = h.where; C.peek = true;
+      redrawAll();
+    } else if (C.activeId && C.peek && !hoverT) {
+      hoverT = setTimeout(() => {
+        hoverT = null;
+        if (!C.peek || !C.activeId || document.querySelector('.cmtcard:hover') || cardBusy()) return;
+        fold();
+      }, 450);
+    }
+  }
+  document.addEventListener('pointermove', (e) => {
+    if (e.pointerType && e.pointerType !== 'mouse') return;
+    hoverEv = e;
+    if (!hoverRaf) hoverRaf = requestAnimationFrame(onHover);
+  }, {passive: true});
+  document.documentElement.addEventListener('mouseleave', () => {
+    if (C.activeId && C.peek && !hoverT) hoverT = setTimeout(() => { hoverT = null; if (C.peek && !cardBusy()) fold(); }, 450);
   });
 
   // Shortcut: Ctrl+Alt+M (Cmd+Alt+M) adds a comment at selection/caret
