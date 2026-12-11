@@ -763,7 +763,8 @@ function layout(file) {
     <span class="sp"></span>
     <span class="stat muted" id="estat"></span>
     <button class="btn small tog ${cmtOn ? 'on' : ''}" id="ctog" type="button" aria-pressed="${cmtOn}" title="Show or hide the comments on the pages and in the source">Comments <span id="cmtbadge" class="cmtbadge" style="display:none"></span></button>
-    ${local ? `<button class="btn small" id="lpzip" type="button" title="Download the project's files as a .zip">Download .zip</button>
+    ${local ? `${LP.ghOk() ? '<button class="btn small" id="lpghb" type="button" title="Make a new GitHub repository with this project\'s files">Put on GitHub…</button>' : ''}
+    <button class="btn small" id="lpzip" type="button" title="Download the project's files as a .zip">Download .zip</button>
     ${withDoc ? '<a class="btn small" id="pdfl" target="_blank" title="Download the PDF (made in the browser)">Download PDF</a>'
               : `<button class="btn small" type="button" disabled title="Open the document (its .tex file) to make its PDF">Download PDF</button>`}`
     : `${withDoc ? `<button class="btn small tog ${marksOn ? 'on' : ''}" id="mtog" aria-pressed="${marksOn}" title="Mark what changed since the last commit (blue), or show the pages as they are">Changes</button>` : ''}

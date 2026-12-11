@@ -636,12 +636,99 @@ LP.drawList = async function (confirmId = null, delWidth = 0) {
   for (const b of el.querySelectorAll('[data-no]')) b.onclick = () => LP.drawList();
   if (confirmId) el.querySelector('[data-no]')?.focus();
 };
-LP.newDialog = function () {
+// ---------- on GitHub: a new repository in the signed-in account (app.py github_new) ----------
+// (a server with GitHub sign-in, not the standalone app)
+LP.ghOk = () => typeof me !== 'undefined' && !!me && !me.standalone && !!(me.logged_in || me.oauth_configured);
+// a repository name from a paper's name: "My paper (v2)" -> "My-paper-v2"
+LP.repoName = (s) => String(s || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9_.-]+/g, '-')
+  .replace(/^[-.]+|[-.]+$/g, '').replace(/\.git$/i, '').slice(0, 100) || 'paper';
+// its fields: the name (as github.com/<login>/<name>) and Private / Public
+LP.ghFieldsHtml = function (name) {
+  if (!me.logged_in) return `<p class="muted" style="margin:6px 0">Sign in with GitHub first, then come back here.</p>
+    <p style="margin:6px 0"><a class="btn primary" href="/auth/github?next=${encodeURIComponent(location.pathname + location.hash)}">Sign in with GitHub</a></p>`;
+  return `<div class="row" style="margin:6px 0;align-items:center;gap:0;flex-wrap:nowrap">
+      <span class="muted" style="white-space:nowrap">github.com/${esc(me.login)}/</span>
+      <input id="lprepo" value="${esc(LP.repoName(name))}" aria-label="Repository name" spellcheck="false" maxlength="100" style="flex:1;min-width:0"></div>
+    <div style="display:flex;gap:16px;margin:4px 0">
+      <label style="cursor:pointer"><input type="radio" name="lpvis" value="1" checked> Private <span class="muted" style="font-size:13px">· only you, and whom you invite</span></label>
+      <label style="cursor:pointer"><input type="radio" name="lpvis" value="0"> Public</label></div>
+    <div id="lpghmsg" class="muted" style="font-size:13px;min-height:1.2em"></div>`;
+};
+// make it, with these files [{path, data}]; {full_name, mains} -- or throws what went wrong
+LP.toGitHub = async function (name, isPrivate, files) {
+  const fd = new FormData();
+  fd.append('name', name);
+  fd.append('private', isPrivate ? '1' : '0');
+  fd.append('paths', JSON.stringify(files.map((f) => f.path)));
+  for (const f of files) fd.append('f', new Blob([f.data]), 'file');
+  let r;
+  try { r = await fetch('/api/github/new', {method: 'POST', headers: {'X-GTX': '1'}, body: fd}); }
+  catch (e) { throw new Error('The server cannot be reached.'); }
+  let d = null; try { d = await r.json(); } catch (e) { /* */ }
+  if (!r.ok) throw Object.assign(new Error((d && d.error) || `The server said ${r.status}.`), {full: d && d.full_name});
+  return d;
+};
+// the fields' "Create" (box: the dialog): the repository made, then opened
+LP.ghCreate = async function (box, getFiles, file) {
+  const msg = box.querySelector('#lpghmsg'), inp = box.querySelector('#lprepo');
+  const name = inp.value.trim();
+  if (!/^[A-Za-z0-9_.-]{1,100}$/.test(name) || name === '.' || name === '..' || /\.git$/i.test(name)) {
+    msg.innerHTML = '<span class="err">Use letters, digits, "-", "_" and "." only.</span>'; inp.focus(); return;
+  }
+  const btns = [...box.querySelectorAll('button')];
+  btns.forEach((b) => { b.disabled = true; });
+  msg.textContent = `Making github.com/${me.login}/${name}…`;
+  try {
+    const files = await getFiles();
+    const d = await LP.toGitHub(name, box.querySelector('input[name=lpvis]:checked').value === '1', files);
+    repos = null;   // (index.html's list of the account's repositories: it has a new one)
+    box.remove();
+    go(d.full_name, file && d.mains && (d.mains.includes(file) || !/\.tex$/i.test(file)) ? file : (d.mains && d.mains[0]) || file);
+  } catch (e) {
+    msg.innerHTML = `<span class="err">${esc(e.message || e)}</span>${e.full ? ` <a href="https://github.com/${esc(e.full)}" target="_blank" rel="noopener">Open it on GitHub</a>` : ''}`;
+    btns.forEach((b) => { b.disabled = false; });
+  }
+};
+// a project kept in this browser, put on GitHub (the editor's "Put on GitHub" button)
+LP.ghDialog = function (id) {
   const box = document.createElement('div');
   box.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:1000;display:flex;align-items:center;justify-content:center';
   box.innerHTML = `<div class="card" style="max-width:520px;width:92vw">
+    <h3 style="margin-top:0">Put on GitHub</h3>
+    <p class="muted" style="margin:0 0 8px;font-size:14px">A new repository with this project's files, in your GitHub account. You then edit it
+      there, with its history; the copy in this browser stays as it is.</p>
+    ${LP.ghFieldsHtml(S.info && S.info.title || (LP.cur && LP.cur.rec && LP.cur.rec.name))}
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+      <button class="btn" type="button" id="lpcancel">Cancel</button>${me.logged_in ? '<button class="btn primary" type="button" id="lpmake">Create repository</button>' : ''}</div></div>`;
+  document.body.appendChild(box);
+  const close = () => box.remove();
+  box.querySelector('#lpcancel').onclick = close;
+  box.addEventListener('click', (e) => { if (e.target === box) close(); });
+  box.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  if (!me.logged_in) return;
+  const file = S.file;
+  const make = () => LP.ghCreate(box, async () => {
+    // (the text being typed, saved first)
+    if (LT.unsaved && LT.unsaved.repo === 'local:' + id) { clearTimeout(LT.saveT); await LT.save(); }
+    const files = await LP.readAll(id);
+    return [...files].sort((a, b) => a[0].localeCompare(b[0])).map(([path, data]) => ({path, data}));
+  }, file);
+  box.querySelector('#lpmake').onclick = make;
+  box.querySelector('#lprepo').addEventListener('keydown', (e) => { if (e.key === 'Enter') make(); });
+  box.querySelector('#lprepo').select();
+};
+
+LP.newDialog = function () {
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:1000;display:flex;align-items:center;justify-content:center';
+  const gh = LP.ghOk();
+  box.innerHTML = `<div class="card" style="max-width:520px;width:92vw">
     <h3 style="margin-top:0">New paper</h3>
     <div class="row" style="margin-top:0"><input id="lpname" value="Untitled paper" aria-label="Name"></div>
+    ${gh ? `<div style="display:flex;gap:16px;margin:10px 0 2px" role="radiogroup" aria-label="Where to keep it">
+      <label style="cursor:pointer"><input type="radio" name="lpwhere" value="browser" checked> In this browser</label>
+      <label style="cursor:pointer"><input type="radio" name="lpwhere" value="github"> In a new GitHub repository</label></div>
+    <div id="lpgh" hidden>${LP.ghFieldsHtml('Untitled paper')}</div>` : ''}
     <div style="max-height:min(60vh,520px);overflow-y:auto;margin:0 -6px;padding:0 6px">${[['general', 'General'], ['journal', 'Journals']].map(([g, h]) => `
       <h4 style="font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:12px 0 2px">${h}</h4>
       <ul>${Object.entries(LP_TEMPLATES).filter(([, t]) => t.group === g && !t.hidden).map(([k, t]) => `<li class="item" style="display:block" tabindex="0" data-t="${k}">
@@ -654,10 +741,28 @@ LP.newDialog = function () {
   box.querySelector('#lpcancel').onclick = close;
   box.addEventListener('click', (e) => { if (e.target === box) close(); });
   for (const li of box.querySelectorAll('li[data-t]')) li.addEventListener('dblclick', () => box.querySelector('#lpmake').click());
-  box.querySelector('#lpmake').onclick = async () => {
+  const tmplFiles = () => {
     const t = box.querySelector('input[name=lpt]:checked').value;
-    const files = Object.entries(LP_TEMPLATES[t].files).map(([path, text]) => ({path, data: LP_TE.encode(text)}));
-    const id = await LP.create(box.querySelector('#lpname').value.trim() || 'Untitled paper', files);
+    return Object.entries(LP_TEMPLATES[t].files).map(([path, text]) => ({path, data: LP_TE.encode(text)}));
+  };
+  const onGH = () => !!box.querySelector('input[name=lpwhere][value=github]:checked');
+  const make = box.querySelector('#lpmake');
+  if (gh) {
+    // (GitHub: the repository's name follows the paper's until it is changed itself)
+    const nm = box.querySelector('#lpname'), rp = box.querySelector('#lprepo');
+    let own = false;
+    if (rp) rp.addEventListener('input', () => { own = true; });
+    nm.addEventListener('input', () => { if (rp && !own) rp.value = LP.repoName(nm.value); });
+    const where = () => {
+      box.querySelector('#lpgh').hidden = !onGH();
+      make.textContent = onGH() ? 'Create repository' : 'Create';
+      make.disabled = onGH() && !me.logged_in;
+    };
+    for (const r of box.querySelectorAll('input[name=lpwhere]')) r.addEventListener('change', where);
+  }
+  make.onclick = async () => {
+    if (onGH()) { if (me.logged_in) LP.ghCreate(box, async () => tmplFiles(), 'main.tex'); return; }
+    const id = await LP.create(box.querySelector('#lpname').value.trim() || 'Untitled paper', tmplFiles());
     close();
     go('local:' + id, 'main.tex');
   };
@@ -728,6 +833,8 @@ LP.bindSide = function () {
     nm.onclick = edit;
     nm.onkeydown = (e) => { if (e.key === 'Enter') edit(); };
   }
+  const gb = $('#lpghb');
+  if (gb) gb.onclick = () => LP.ghDialog(id);
   const zb = $('#lpzip');
   if (zb) zb.onclick = () => { zb.disabled = true; LP.downloadZip(id).catch(fail).finally(() => { zb.disabled = false; }); };
   // adding files (picked or dropped): an archive is unpacked; a file of the same path is replaced
