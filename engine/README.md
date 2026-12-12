@@ -16,6 +16,10 @@ normal builds (`build/build-wasm.sh` and `build/build-prof.sh`).
     - `-DGTX_DISCARD_PDF`: skips dead PDF content-stream formatting, `dividescaled` glyph spacing,
       zlib compression (`writezip`), and `fseek` stream-length patching when `.pdf` is `/dev/null`
       and pages are rendered exclusively from `gtxdl.c` display lists (as in `pdftex-gtx.wasm`).
+  - Formats dumped with source positions on (`GTX_SERVE` with `GTX_DL=1`, as for the desktop's
+    preamble format) also keep the source-position table, the user files' names and pdfTeX's color
+    stacks (`gtx_fmt_dump`/`gtx_fmt_undump`, behind a `GTX_FMT_SP` marker before 69069). Other
+    formats, `pdflatex.fmt` included, are dumped and loaded as before.
   - Core C optimizations in `c/pdftex0.c`:
     - Consolidated `static inline` token scanners (`gtx_get_next`, `gtx_get_token`), inline token
       allocator (`gtx_get_avail`), hoisted `dynused` list flush (`gtx_flush_list`), inline

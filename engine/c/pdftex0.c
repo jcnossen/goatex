@@ -46,6 +46,85 @@ extern void gtx_dl_par(void);
 #define GTX_TN(n) ((void)0)
 #define GTX_TB(k) ((void)0)
 #endif
+/* A format dumped with source positions on (the desktop app's preamble format, dumped at
+ * \begin{document}) keeps what TeX's \dump does not: the positions of the token lists that came
+ * from user files (a \title's text), the names of those files, and pdfTeX's color stacks (C state in
+ * utils.c; \pdfcolorstackinit, e.g. pdfcol.sty, in the preamble), made again in the same order so
+ * their numbers hold. After format_ident, before the closing 69069, behind GTX_FMT_SP. Mem addresses
+ * and string numbers are the same after loading. Formats dumped with positions off are as before.
+ * (pdftexini.c: store_fmt_file, load_fmt_file) */
+#define GTX_FMT_SP 0x47545850L
+#ifdef GTX_SERVE
+/* the color stacks made so far: literal mode, page start, initial literal */
+static struct { integer mode; boolean page; char *init; } *gtx_cs;
+static int gtx_ncs;
+static void gtx_cs_note(const char *init, integer mode, boolean page) {
+  gtx_cs = realloc(gtx_cs, (gtx_ncs + 1) * sizeof *gtx_cs);
+  gtx_cs[gtx_ncs].mode = mode; gtx_cs[gtx_ncs].page = page; gtx_cs[gtx_ncs].init = xstrdup(init);
+  gtx_ncs++;
+}
+#define GTX_CS_NOTE(s, mode, page, num) do { if ((num) >= 0) { char *gtx_c = makecstring(s); gtx_cs_note(gtx_c, (mode), (page)); free(gtx_c); } } while (0)
+void gtx_fmt_dump(void) {
+  if (!GTX_SP_ON || (!gtx_sp_n && !gtx_ncs)) return;
+  integer live = 0;
+  for (uint32_t i = 0; i < gtx_sp_cap; i++)
+    if (gtx_sp_tab[i].key > 0 && gtx_chk_ok(gtx_sp_tab[i].chk, zmem[gtx_sp_tab[i].key].hh.v.LH)) live++;
+  dumpint(GTX_FMT_SP);
+  dumpint(gtx_nfiles);
+  for (int i = 1; i <= gtx_nfiles; i++) dumpint(gtx_files[i]);
+  dumpint(live);
+  for (uint32_t i = 0; i < gtx_sp_cap; i++) {
+    gtx_spe *e = &gtx_sp_tab[i];
+    if (e->key <= 0 || !gtx_chk_ok(e->chk, zmem[e->key].hh.v.LH)) continue;
+    dumpint(e->key); dumpint(e->chk);
+    dumpint((integer)(uint32_t)e->pos); dumpint((integer)(uint32_t)(e->pos >> 32));
+  }
+  dumpint(gtx_ncs);
+  for (int i = 0; i < gtx_ncs; i++) {
+    integer n = (integer)strlen(gtx_cs[i].init);
+    dumpint(gtx_cs[i].mode); dumpint(gtx_cs[i].page); dumpint(n);
+    for (integer j = 0; j < n; j++) dumpint((unsigned char)gtx_cs[i].init[j]);
+  }
+}
+boolean gtx_fmt_undump(void) {
+  integer n, x, k, c, lo, hi;
+  int on = GTX_SP_ON;
+  undumpint(n);
+  if (n < 0 || n > GTX_MAXFILES) return false;
+  for (int i = 1; i <= n; i++) {
+    undumpint(x);
+    if (x < 0 || x > strptr) return false;
+    if (on) gtx_files[i] = x;
+  }
+  if (on) gtx_nfiles = n;
+  undumpint(n);
+  if (n < 0) return false;
+  for (integer j = 0; j < n; j++) {
+    undumpint(k); undumpint(c); undumpint(lo); undumpint(hi);
+    if (k <= 0 || k > memend) return false;
+    if (on && gtx_chk_ok(c, zmem[k].hh.v.LH))
+      gtx_sp_put_chk(k, ((uint64_t)(uint32_t)hi << 32) | (uint32_t)lo, c);
+  }
+  undumpint(n);
+  if (n < 0 || n > 0x8000) return false;
+  for (integer i = 0; i < n; i++) {
+    integer mode, page, len;
+    undumpint(mode); undumpint(page); undumpint(len);
+    if (len < 0 || poolptr + len >= poolsize) return false;
+    for (integer j = 0; j < len; j++) { undumpint(x); strpool[poolptr++] = (packedASCIIcode)x; }
+    strnumber s = makestring();
+    integer num = newcolorstack(s, mode, page != 0);
+    GTX_CS_NOTE(s, mode, page != 0, num);
+    flushstr(s);
+    if (num < 0) return false;
+  }
+  return true;
+}
+#else
+#define GTX_CS_NOTE(s, mode, page, num) ((void)0)
+void gtx_fmt_dump(void) {}
+boolean gtx_fmt_undump(void) { return false; }
+#endif
 extern strnumber gtx_str_made_low;   /* (search_string's index: the lowest string made since its last use) */
 /* For gtxwasm.c's chunk hashes (gtx_chunk_hashes): what TeX wrote below its append-only marks since
  * the hashes of memory were last known, so that the chunks below them need not be hashed again.
@@ -16130,7 +16209,11 @@ convtoks ( void )
       defref = savedefref ;
       warningindex = savewarningindex ;
       scannerstatus = savescannerstatus ;
-      curval = newcolorstack ( s , curval , booltemp ) ;
+      {
+	integer gtx_mode = curval ;
+	curval = newcolorstack ( s , curval , booltemp ) ;
+	GTX_CS_NOTE ( s , gtx_mode , booltemp , curval ) ;
+      }
       flushstr ( s ) ;
       curvallevel = 0 ;
       if ( curval < 0 ) 

@@ -12,6 +12,7 @@
 #include "comment_panel.h"
 #include "mcp.h"
 #include "launch.h"
+#include "preamble.h"
 #include <wx/config.h>
 #include <wx/fileconf.h>
 #include <wx/filedlg.h>
@@ -34,7 +35,7 @@
 using namespace ui;
 static wxString utf(const std::string& s){return wxString::FromUTF8(s);}
 static std::string str(const wxString& s){return s.ToStdString(wxConvUTF8);}
-enum { Compile=wxID_HIGHEST+1, Export, SaveTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment };
+enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment };
 struct Sheet { double x,y,scale,w,h; };
 struct CommandChoice {std::string name,description;char kind;};
 static const CommandChoice commandCatalog[]={
@@ -123,6 +124,12 @@ class Frame:public wxFrame {
     wxProcess* engine=nullptr;
     long pid=0;
     wxProcess* exporter=nullptr; long exportPid=0; fs::path exportPath;
+    // The preamble format (preamble.h): the -ini run that dumps it, what it was
+    // started for, and whether the running preview pass loads it.
+    wxProcess* preambler=nullptr; long preamblePid=0;
+    fs::path preambleEntry,preambleDir; std::string preambleText,preambleStamp;
+    bool fastPass=false;
+    wxStopWatch passWatch; long passMs=0;
     struct TypesetPass {
         fs::path entry;
         std::string bibliography;
@@ -602,6 +609,7 @@ class Frame:public wxFrame {
         if(!flush()||engine)return;
         if(dir.empty()){wxDirDialog dialog(this,"Open a project folder");if(dialog.ShowModal()!=wxID_OK)return;dir=pathOf(dialog.GetPath());}
         auto next=std::make_unique<Project>(dir);
+        stopPreamble();
         opening=false;
         previewPass={};exportPass={};
         pendingChanges.clear();
@@ -626,6 +634,83 @@ class Frame:public wxFrame {
 #endif
         return p;
     }
+#ifdef __WXMSW__
+    static constexpr const char* pathSeparator=";";
+#else
+    static constexpr const char* pathSeparator=":";
+#endif
+    void texEnvironment(wxEnvVariableHashMap& vars){
+        vars["TEXFORMATS"]=label(bin/"runtime");vars["TEXMFCNF"]=label(bin/"runtime");
+        if(!vars.count("GOATEX_TEXMF"))vars["GOATEX_TEXMF"]=label(bin/"runtime"/"texmf");
+        vars["shell_escape"]="f";vars["openout_any"]="p";
+    }
+    struct PreambleOf{fs::path dir,root;std::string name,text,stamp;bool usable=false;};
+    // The main file's preamble, if a format can stand in for it (preamble.h).
+    PreambleOf preambleOf(const fs::path& entry){
+        PreambleOf pre;
+        // GOATEX_PREAMBLE=0: every pass typesets the preamble (for comparisons).
+        static const bool off=[]{wxString v;return wxGetEnv("GOATEX_PREAMBLE",&v)&&v=="0";}();
+        if(off)return pre;
+        pre.dir=project->state/"preamble";pre.root=project->mirror/entry.parent_path();pre.name=entry.filename().u8string();
+        if(!preamble::plainName(pre.name)||!fs::is_regular_file(project->mirror/entry))return pre;
+        auto text=bytes(project->mirror/entry);
+        auto start=preamble::documentStart(text);
+        if(!start)return pre;
+        pre.text=text.substr(0,*start);
+        pre.stamp=preamble::stamp(executable("goatex-engine"),bin/"runtime"/"pdflatex.fmt",entry);
+        pre.usable=true;
+        return pre;
+    }
+    // After a full preview pass: dump the preamble as a format in the background,
+    // unless it is already there or did not work before.
+    void buildPreamble(){
+        // (a pass this short gains nothing: loading the larger format costs about as much)
+        if(preambler||fastPass||passMs<400||closing||!project||project->entry.empty())return;
+        const auto entry=project->entry;
+        auto pre=preambleOf(entry);
+        if(!pre.usable||preamble::rejected(pre.dir,pre.text,pre.stamp))return;
+        const auto stem=entry.stem().u8string();
+        if(fs::is_regular_file(pre.dir/(stem+".fmt"))&&preamble::ready(pre.dir,pre.root,pre.text,pre.stamp))return;
+        preamble::clear(pre.dir);fs::create_directories(pre.dir);
+        wxExecuteEnv env;wxGetEnvMap(&env.env);auto& vars=env.env;
+        env.cwd=label(pre.root);
+        texEnvironment(vars);
+        // Positions on, as in a preview pass, so the format keeps the preamble's.
+        vars["GTX_SERVE"]=label(pre.dir);vars["GTX_DL"]="1";
+        std::vector<wxString> args={label(executable("goatex-engine")),"-ini","-jobname="+wxString::FromUTF8(stem),"-recorder",
+            "-progname=pdflatex","-no-shell-escape","-interaction=batchmode","-halt-on-error","-output-directory="+label(pre.dir),
+            "&pdflatex",wxString::FromUTF8(preamble::driver(pre.name))};
+        std::vector<const wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.wc_str());argv.push_back(nullptr);
+        auto proc=std::make_unique<wxProcess>(this,Preamble);
+        long child=wxExecute(argv.data(),wxEXEC_ASYNC|wxEXEC_HIDE_CONSOLE,proc.get(),&env);
+        if(child<=0)return;
+        preambler=proc.release();preamblePid=child;
+        preambleEntry=entry;preambleDir=pre.dir;preambleText=pre.text;preambleStamp=pre.stamp;
+    }
+    void preambleBuilt(wxProcessEvent& e){
+        delete preambler;preambler=nullptr;preamblePid=0;
+        if(closing){if(!engine&&!exporter)Destroy();return;}
+        if(!project||preambleDir!=project->state/"preamble"||project->entry!=preambleEntry)return;
+        auto pre=preambleOf(preambleEntry);
+        // The preamble changed while it was dumped: the next full pass tries again.
+        if(!pre.usable||pre.text!=preambleText||pre.stamp!=preambleStamp)return;
+        const auto stem=preambleEntry.stem().u8string();
+        if(e.GetExitCode()!=0||!fs::is_regular_file(pre.dir/(stem+".fmt"))){preamble::reject(pre.dir,pre.text,pre.stamp);return;}
+        preamble::record(pre.dir,pre.root,bin/"runtime",stem,preambleEntry,pre.text,pre.stamp);
+    }
+    // A pass that loaded the preamble format failed because of it, not because of the document.
+    bool fastPassBroke(){
+        auto log=project->state/(runEntry.stem().u8string()+".log");
+        if(!fs::is_regular_file(log))return true;
+        auto text=bytes(log);
+        return text.find("format="+runEntry.stem().u8string())==std::string::npos||text.find("gtx@")!=std::string::npos;
+    }
+    void stopPreamble(){
+        if(!preamblePid)return;
+        wxProcess::Kill(preamblePid,wxSIGKILL);
+        // The project's folder goes next: wait for the process to let go of it.
+        for(int i=0;i<100&&wxProcess::Exists(preamblePid);++i)wxMilliSleep(20);
+    }
     void startPass(bool output){
         auto& pass=output?exportPass:previewPass;
         auto exe=executable(pass.runningBibtex?"goatex-bibtex":output?"goatex-pdf":"goatex-engine");
@@ -635,23 +720,23 @@ class Frame:public wxFrame {
         const auto root=mirror/pass.entry.parent_path();
         wxExecuteEnv env;wxGetEnvMap(&env.env);auto& vars=env.env;
         env.cwd=label(pass.runningBibtex?state:root);
+        fastPass=false;
+        if(!output&&!pass.runningBibtex&&!preambler){
+            auto pre=preambleOf(pass.entry);
+            fastPass=pre.usable&&fs::is_regular_file(pre.dir/(pass.entry.stem().u8string()+".fmt"))&&preamble::ready(pre.dir,pre.root,pre.text,pre.stamp);
+        }
         if(!output&&!pass.runningBibtex){vars["GTX_SERVE"]=label(state);vars["GTX_DL"]="1";}
-        vars["TEXFORMATS"]=label(bin/"runtime");vars["TEXMFCNF"]=label(bin/"runtime");
-        if(!vars.count("GOATEX_TEXMF"))vars["GOATEX_TEXMF"]=label(bin/"runtime"/"texmf");
-        vars["shell_escape"]="f";vars["openout_any"]="p";
+        texEnvironment(vars);
+        if(fastPass)vars["TEXFORMATS"]=label(project->state/"preamble")+pathSeparator+label(bin/"runtime");
         std::vector<wxString> args={label(exe)};
         if(pass.runningBibtex){
-#ifdef __WXMSW__
-            const auto separator=";";
-#else
-            const auto separator=":";
-#endif
+            const auto separator=pathSeparator;
             // REVTeX writes its citation-control database beside the .aux.
             vars["BIBINPUTS"]=label(state)+separator+label(root);
             vars["BSTINPUTS"]=label(root)+separator+label(bin/"runtime"/"texmf"/"bibtex"/"bst")+"//";
             args.push_back(label(pass.entry.stem()));
         }else{
-            args.insert(args.end(),{"-progname=pdflatex","-fmt=pdflatex","-no-shell-escape","-interaction=batchmode","-halt-on-error","-no-parse-first-line","-output-directory="+label(state),label(pass.entry.filename())});
+            args.insert(args.end(),{"-progname=pdflatex",fastPass?"-fmt="+label(pass.entry.stem()):wxString("-fmt=pdflatex"),"-no-shell-escape","-interaction=batchmode","-halt-on-error","-no-parse-first-line","-output-directory="+label(state),label(pass.entry.filename())});
         }
         std::vector<const wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.wc_str());argv.push_back(nullptr);
         if(!output&&!pass.runningBibtex){
@@ -665,7 +750,7 @@ class Frame:public wxFrame {
         if(child<=0)throw std::runtime_error("Could not start "+exe.filename().u8string());
         (output?exportPid:pid)=child;
         (output?exporter:engine)=proc.release();
-        if(!output&&!pass.runningBibtex)pageTimer.Start(40);
+        if(!output&&!pass.runningBibtex){pageTimer.Start(40);passWatch.Start();}
     }
     bool needsPass(bool output){
         auto& pass=output?exportPass:previewPass;
@@ -789,10 +874,10 @@ class Frame:public wxFrame {
         if(!final)arrangePages();
     }
     void finished(wxProcessEvent& e){
-        pageTimer.Stop();
+        pageTimer.Stop();passMs=passWatch.Time();
         delete engine;engine=nullptr;pid=0;
         if(pages.empty())canvas->Refresh(false);
-        if(closing){if(!exporter)Destroy();return;}
+        if(closing){if(!exporter&&!preambler)Destroy();return;}
         const bool current=revision==runRevision;
         if(runEntry!=project->entry){if(!dirty)compile();return;}
         if(previewPass.runningBibtex){
@@ -803,6 +888,12 @@ class Frame:public wxFrame {
                 return;
             }
             if(!current){if(!dirty)compile();return;}
+        }
+        if(fastPass&&e.GetExitCode()!=0&&fastPassBroke()){
+            // Never again for this preamble: typeset it in full.
+            auto pre=preambleOf(runEntry);if(pre.usable)preamble::reject(pre.dir,pre.text,pre.stamp);
+            if(current)startPass(false);else if(!dirty)compile();
+            return;
         }
         if(!current && e.GetExitCode()!=0){if(!dirty)compile();return;}
         if(e.GetExitCode()!=0){stat->SetLabel("preview failed");std::ifstream log(project->state/(project->entry.stem().u8string()+".log"));
@@ -820,6 +911,7 @@ class Frame:public wxFrame {
         // Edits after this frame started are still needed to rebase clicks.
         if(!current){arrangePages();if(!dirty)compile();return;}
         stat->SetLabel(wxString::Format("%zu page%s",pages.size(),pages.size()==1?"":"s"));ribbon->Layout();arrangePages();compare();
+        safely([&]{buildPreamble();});
     }
     void exportPdf(){
         if(!showingDoc()||exporter||!flush())return;
@@ -834,7 +926,7 @@ class Frame:public wxFrame {
         startPass(true);pdf->Disable();report("exporting PDF...");
     }
     void exported(wxProcessEvent& e){
-        delete exporter;exporter=nullptr;exportPid=0;if(closing){if(!engine)Destroy();return;}pdf->Enable(showingDoc());
+        delete exporter;exporter=nullptr;exportPid=0;if(closing){if(!engine&&!preambler)Destroy();return;}pdf->Enable(showingDoc());
         if(e.GetExitCode())throw std::runtime_error("PDF export failed.");
         if(needsPass(true)){startPass(true);pdf->Disable();return;}
         auto path=project->temp/"export"/(exportPass.entry.stem().u8string()+".pdf");auto data=bytes(path);
@@ -2064,6 +2156,7 @@ public:
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{if(theme=="System")applyTheme();external();});},WatchTimer);
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{finished(e);});},Compile);
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{exported(e);});},Export);
+        Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{preambleBuilt(e);});},Preamble);
         wxAcceleratorEntry keys[]={{wxACCEL_CTRL,'O',CmdOpen},{wxACCEL_CTRL,'S',CmdSave},{wxACCEL_ALT,WXK_RIGHT,NextPage},{wxACCEL_ALT,WXK_LEFT,PrevPage},{wxACCEL_CTRL,'N',CmdNew},{wxACCEL_CTRL|wxACCEL_ALT,'M',CmdComment}};
         Bind(wxEVT_MENU,[this](wxCommandEvent&){if(project){showComments(true);commentPanel->startNew();}},CmdComment);
         SetAcceleratorTable(wxAcceleratorTable(WXSIZEOF(keys),keys));
@@ -2074,7 +2167,7 @@ public:
         Bind(wxEVT_CLOSE_WINDOW,[this](wxCloseEvent& e){
             if(!flush()&&e.CanVeto()&&wxMessageBox("Discard the conflicting edit?","GOATeX",wxYES_NO|wxNO_DEFAULT,this)!=wxYES){e.Veto();return;}
             agentServer.stop();
-            if((engine||exporter)&&e.CanVeto()){closing=true;if(pid)wxProcess::Kill(pid,wxSIGKILL);if(exportPid)wxProcess::Kill(exportPid,wxSIGKILL);e.Veto();return;}e.Skip();
+            if((engine||exporter||preambler)&&e.CanVeto()){closing=true;if(pid)wxProcess::Kill(pid,wxSIGKILL);if(exportPid)wxProcess::Kill(exportPid,wxSIGKILL);if(preamblePid)wxProcess::Kill(preamblePid,wxSIGKILL);e.Veto();return;}e.Skip();
         });
         watch.Start(3000);layout();
         startAgent();acceptHandOffs(GetHandle());

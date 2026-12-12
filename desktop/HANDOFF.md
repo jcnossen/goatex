@@ -23,6 +23,7 @@ Document view is the startup default. The page area shows “Loading...” until
 | Comments, anchor mapping and the thread pane | [src/comments.cpp](src/comments.cpp), [src/comment_panel.cpp](src/comment_panel.cpp), [web reference](../app/comments.js) |
 | Application colors and custom controls | [src/theme.h](src/theme.h), [src/widgets.h](src/widgets.h) |
 | Agent connection: local MCP server, stdio bridge, its tools | [src/mcp.cpp](src/mcp.cpp), [src/mcp_frame.inc](src/mcp_frame.inc) |
+| Preamble format: dumped at `\begin{document}`, when to use it | [src/preamble.cpp](src/preamble.cpp), `buildPreamble` in [src/main.cpp](src/main.cpp), `gtx_fmt_dump` in [../engine/c/pdftex0.c](../engine/c/pdftex0.c) |
 | Opening a file, one window per project, Windows installer | [src/launch.cpp](src/launch.cpp), [tools/windows-installer.nsi](tools/windows-installer.nsi) |
 
 The desktop builds against the parent repository’s engine sources. The build README covers compiling the UI and staging the engine, TeX tree, fonts, BibTeX, starters, PDFium and platform libraries beside the executable. Windows ships with MinGit. Linux targets Ubuntu 24.04 with GTK 3 and uses system Git. [Build and staging instructions](README.md)
@@ -86,7 +87,32 @@ python tools/review/windows-project.py dist/windows-x64 /path/to/paper --pages 1
 
 The Windows app draws the engine’s display lists through wxGraphicsContext and GDI+, using FreeType glyph outlines. It caches static sheets at device resolution, draws selections and comments separately, and displays completed pages during typesetting. PDFium handles embedded PDF figures.
 
-A back-to-back Windows benchmark used a disposable 13-page Simcode project in Split view at 1440 × 900. With 30 warm repaints and 10 title edits, the median repaint fell from 103 to 15 ms, page scroll plus forced repaint from 244 to 34 ms, and keypress to visible title reflow from 3.81 to 1.76 seconds. The keypress measurement includes screenshot capture. The comparison used builds `f3c43176` and `a74238f1`, before comments were added. It measured desktop builds only. The main remaining delay is a full TeX pass after an edit. The web worker can resume from a validated checkpoint. [Benchmark driver](tools/review/windows-latency.py)
+A back-to-back Windows benchmark used a disposable 13-page Simcode project in Split view at 1440 × 900. With 30 warm repaints and 10 title edits, the median repaint fell from 103 to 15 ms, page scroll plus forced repaint from 244 to 34 ms, and keypress to visible title reflow from 3.81 to 1.76 seconds. The keypress measurement includes screenshot capture. The comparison used builds `f3c43176` and `a74238f1`, before comments were added. It measured desktop builds only. The main remaining delay was a full TeX pass after an edit. The web worker can resume from a validated checkpoint. Since then, the desktop skips the preamble with a saved format; see [Preamble format](#preamble-format). [Benchmark driver](tools/review/windows-latency.py)
+
+## Preamble format
+
+The question was whether to run the engine inside the app instead of starting `goatex-engine` for every preview pass. Measured on Windows with the current engine, one pass as the app runs it:
+
+- Starting the process and loading the 18 MB `pdflatex.fmt` takes about 60 ms.
+- The example paper takes 100 ms in all, and a synthetic 38-page article 210 ms.
+- The bundled starters take 200–900 ms, and beamer 1.5–1.7 s. The same preamble with a one-word body takes almost the whole time.
+
+So an engine kept loaded in-process would save at most about 60 ms. It would also lose what a separate process gives: kill to cancel a pass, and a TeX crash that can't take the editor down. Instead the app now skips the preamble. The engine is still a separate process.
+
+- **How.** After a full preview pass that took over 400 ms, the app runs the engine once more in the background: `-ini -jobname=<stem> -recorder "&pdflatex" <driver>`. The driver comes from `preamble::driver` in [src/preamble.cpp](src/preamble.cpp). It reads the main file and calls TeX's own `\dump` at `\begin{document}`, after leaving `\begin`'s group. It also makes the dumped `\documentclass` skip, when loaded, to the `\begin{document}` that follows. The result goes to `<state>/preamble/<stem>.fmt`, unpacked so it loads faster. Later passes run with `-fmt=<stem>`.
+- **When it applies.** The format is used only while it still matches:
+  - the bytes before `\begin{document}`;
+  - the engine and base format (size and time);
+  - each file the dump run read outside the bundled TeX tree, by SHA-1, taken from the `-recorder` file;
+  - the main file must start with `\documentclass`, with only comments and `\RequirePackage`-like lines before it, and have no `\DocumentMetadata`.
+  
+  A dump run that fails, or writes anything besides its format, log and recorder file (a preamble `\openout`, `filecontents`), marks that preamble rejected. So does a pass with the format that fails before the document, judged from its log. The pass then runs again in full.
+- **Engine change.** `\dump` keeps TeX's memory but not two pieces of state kept outside it. One is GOATeX's source-position table, so a `\title`'s text on the page would no longer lead to the preamble. The other is pdfTeX's colour stacks (`\pdfcolorstackinit`, as in `pdfcol.sty`). A format dumped with positions on now carries both, behind a `GTX_FMT_SP` marker before the closing 69069 (`gtx_fmt_dump`/`gtx_fmt_undump` in [../engine/c/pdftex0.c](../engine/c/pdftex0.c), called from `pdftexini.c`). The colour stacks are made again in the same order. Formats dumped with positions off, such as `pdflatex.fmt`, are as before. The PDF export (`goatex-pdf`) and BibTeX are unchanged.
+- **Checked.** All 16 starters were compared with and without the format, page by page. 15 give identical display lists, source positions included. Beamer's title page has one fewer repeated "set black" literal in a row of five, which draws the same. Engine-level times, with the format loaded: aps 889→353 ms, article 669→296, beamer 1694→633, springer 768→308. In the app, [tools/review/windows-preamble.py](tools/review/windows-preamble.py) measures from an MCP edit to "up to date". Medians over 8 edits: aps 1208→749 ms, article 854→756 ms. A later run on a busier machine gave aps 1526→1169 ms. The same script checks that the edits' passes load the format, that page images match a run with `GOATEX_PREAMBLE=0`, and that a preamble edit gets a full pass and a new format. `windows-mcp.py` (8/8), `windows-open.py` (3/3) and `figures-windows.py` (3/3) pass with it. The Linux UI builds. The Linux engine wasn't rebuilt with the engine change.
+- **Still to do.**
+  - About 700 ms of the remaining in-app floor lies outside TeX: process start, reading the pages back, and the 150 ms `build_status` poll in the test.
+  - For long papers the body dominates. The next step there is the web worker's approach: resume from a checkpoint inside the body. That needs `fork()` (as in `build/gtxserve.c`) or a long-lived engine with memory snapshots, neither of which is on Windows yet.
+  - Set `GOATEX_PREAMBLE=0` to turn the format off.
 
 ## Packaged builds
 

@@ -1,6 +1,8 @@
 #define EXTERN extern
 #include "pdftexd.h"
 extern integer gtx_ck_track[];   /* (pdftex0.c: font_info written in place) */
+extern void gtx_fmt_dump(void);   /* (pdftex0.c: source positions of a format dumped with them on) */
+extern boolean gtx_fmt_undump(void);
 
 void 
 initialize ( void ) 
@@ -3611,6 +3613,7 @@ storefmtfile ( void )
   } 
   dumpint ( interaction ) ;
   dumpint ( formatident ) ;
+  gtx_fmt_dump () ;
   dumpint ( 69069L ) ;
   eqtb [29308 ].cint = 0 ;
   wclose ( fmtfile ) ;
@@ -4331,6 +4334,12 @@ loadfmtfile ( void )
     else formatident = x ;
   } 
   undumpint ( x ) ;
+  if ( x == 0x47545850L ) 
+  {
+    if ( ! gtx_fmt_undump () ) 
+    goto lab6666 ;
+    undumpint ( x ) ;
+  } 
   if ( x != 69069L ) 
   goto lab6666 ;
   curlist .auxfield .cint = eqtb [29935 ].cint ;

@@ -38,6 +38,12 @@ Run `python tools/review/windows-open.py dist/windows-x64` to test opening files
 
 The test reads each window's state through its MCP server.
 
+Run `python tools/review/windows-preamble.py dist/windows-x64 [--starter aps]` to test the preamble format. The test runs a bundled starter twice: first with `GOATEX_PREAMBLE=0`, then as shipped. It times the same body edits from the MCP edit to "up to date", and checks three things:
+
+- The edits' passes load the format.
+- The page images match between the two runs.
+- An edit to the preamble gets a full pass and a new format.
+
 ### Measure Windows preview latency
 
 Run `python tools/review/windows-latency.py dist/windows-x64 --project /path/to/paper --out build/review/latency --frames 30 --keys 10` on an otherwise idle machine. This test uses a disposable copy of a manuscript project. It measures synchronous repaints, Page Down and Page Up with a forced repaint, and typing an X and deleting it in the title. The title check samples a region beyond the caret to confirm reflow and exact restoration. The capture itself costs time, reported separately. Compare the same viewport, OS and project, and retain each build's timings.json.
