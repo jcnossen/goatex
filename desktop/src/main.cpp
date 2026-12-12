@@ -36,6 +36,26 @@ using namespace ui;
 static wxString utf(const std::string& s){return wxString::FromUTF8(s);}
 static std::string str(const wxString& s){return s.ToStdString(wxConvUTF8);}
 enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment };
+// GOATEX_TRACE=<file>: a line per step (startup, an edit to its page), in milliseconds since
+// the process started.
+static void traceStep(const std::string& what){
+    static FILE* out=[]{wxString v;return wxGetEnv("GOATEX_TRACE",&v)&&!v.empty()?wxFopen(v,"w"):nullptr;}();
+    if(!out)return;
+    static const double offset=[]{
+#ifdef __WXMSW__
+        FILETIME created,exited,kernel,user,now;
+        if(GetProcessTimes(GetCurrentProcess(),&created,&exited,&kernel,&user)){
+            GetSystemTimeAsFileTime(&now);
+            auto ticks=[](FILETIME t){return (ULONGLONG(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
+            return double(ticks(now)-ticks(created))/1e4;
+        }
+#endif
+        return 0.0;
+    }();
+    static auto start=std::chrono::steady_clock::now();
+    auto ms=offset+std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    fprintf(out,"%.1f %s\n",ms,what.c_str());fflush(out);
+}
 struct Sheet { double x,y,scale,w,h; };
 struct CommandChoice {std::string name,description;char kind;};
 static const CommandChoice commandCatalog[]={
@@ -129,14 +149,7 @@ class Frame:public wxFrame {
     wxProcess* preambler=nullptr; long preamblePid=0;
     fs::path preambleEntry,preambleDir; std::string preambleText,preambleStamp;
     bool fastPass=false;
-    // GOATEX_TRACE=<file>: a line per step from an edit to the page, with milliseconds since start.
-    void trace(const std::string& what){
-        static FILE* out=[]{wxString v;return wxGetEnv("GOATEX_TRACE",&v)&&!v.empty()?wxFopen(v,"w"):nullptr;}();
-        if(!out)return;
-        static auto start=std::chrono::steady_clock::now();
-        auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-        fprintf(out,"%.1f %s\n",ms,what.c_str());fflush(out);
-    }
+    void trace(const std::string& what){traceStep(what);}
     wxStopWatch passWatch; long passMs=0;
     struct TypesetPass {
         fs::path entry;
@@ -161,7 +174,13 @@ class Frame:public wxFrame {
     std::optional<Element> activeElement;
     std::optional<Edit> undoList;
     bool freshFormula=false,editingElement=false;
-    wxStaticText* elementHint;
+    // The formula (or command) under the pointer or the caret: highlighted on its page, its LaTeX
+    // in a box under it (elementHint); a click (or Enter) edits it there (the page input, framed:
+    // inputClip).
+    wxPanel* elementHint;
+    int elementPage=-1;double elementNearY=0;
+    bool hovering=false;   // (the box shows because the pointer is on the formula)
+    static constexpr int boxPad=8;
     struct Stop {int offset;size_t page;double x,y,height;int line=0;};
     std::optional<Stop> generatedPosition;
     std::optional<double> preferredX;
@@ -315,11 +334,16 @@ class Frame:public wxFrame {
         // Win32 multiline edits reject input if their client area cannot fit a line.
         // Clip the native control at the page caret while keeping its editing area usable.
         inputClip=new wxPanel(canvas,wxID_ANY,{0,0},{1,1},wxBORDER_NONE);
-        ime=new wxTextCtrl(inputClip,wxID_ANY,"",{0,0},{180,48},wxBORDER_SIMPLE|wxTE_MULTILINE|wxTE_PROCESS_ENTER|wxTE_PROCESS_TAB);
+        inputClip->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        inputClip->Bind(wxEVT_PAINT,[this](wxPaintEvent&){paintInputFrame();});
+        ime=new wxTextCtrl(inputClip,wxID_ANY,"",{0,0},{180,48},wxBORDER_NONE|wxTE_MULTILINE|wxTE_NO_VSCROLL|wxTE_PROCESS_ENTER|wxTE_PROCESS_TAB);
         ime->SetName("Page text input");inputClip->Hide();
         choices=new wxListBox(inputClip,wxID_ANY);choices->SetName("LaTeX command choices");choices->Hide();
         choices->Bind(wxEVT_LISTBOX,[this](wxCommandEvent&){if(refs.reopened)chooseReopened();else if(picking)takeCommand(true);});
-        elementHint=text(canvas,"",13,false,ink);elementHint->SetBackgroundColour(card);elementHint->Hide();
+        elementHint=new wxPanel(canvas,wxID_ANY,{0,0},{1,1},wxBORDER_NONE);
+        elementHint->SetName("Formula LaTeX");elementHint->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        elementHint->SetCursor(wxCursor(wxCURSOR_HAND));elementHint->Hide();
+        elementHint->Bind(wxEVT_PAINT,[this](wxPaintEvent&){paintHint();});
         ime->SetFont(font(14,false,true));
         middle->SplitVertically(editorPane,previewPane);
         // CHANGED also fires during wx's initial layout, when the source pane
@@ -616,7 +640,7 @@ class Frame:public wxFrame {
         if(engine||exporter){report("Wait for typesetting to finish.");return;}
         if(!flush()||engine)return;
         if(dir.empty()){wxDirDialog dialog(this,"Open a project folder");if(dialog.ShowModal()!=wxID_OK)return;dir=pathOf(dialog.GetPath());}
-        auto next=std::make_unique<Project>(dir);
+        trace("open");auto next=std::make_unique<Project>(dir);trace("project read");
         stopPreamble();
         opening=false;
         previewPass={};exportPass={};
@@ -632,9 +656,9 @@ class Frame:public wxFrame {
         fs::path first=project->entry;
         if(first.empty())for(auto& f:project->files)if(isText(f)){first=f;break;}
         hideElement();stopsReady=false;
-        if(!first.empty())selectFile(first,false);
+        if(!first.empty()){selectFile(first,false);trace("file shown");}
         else{loading=true;source->ClearAll();source->SetReadOnly(true);loading=false;filename->SetLabel("");}
-        drawFiles();drawHistory();compare();layout();if(!project->entry.empty())compile();else stat->SetLabel("");
+        drawFiles();trace("files");drawHistory();trace("history");compare();trace("compared");layout();if(!project->entry.empty())compile();else stat->SetLabel("");trace("opened");
     }
     fs::path executable(const char* name){auto p=bin/name;
 #ifdef __WXMSW__
@@ -883,6 +907,11 @@ class Frame:public wxFrame {
         }
         stopsReady=false;
         if(!final)arrangePages();
+        // (the formula's card or editor follows the formula as the new page shows it)
+        if(activeElement&&elementInk()){
+            if(elementHint->IsShown())elementHint->Move(elementBoxAt(elementHint->GetSize(),elementHint->GetPosition()));
+            else if(editingElement&&!refs.search->IsShown())inputClip->Move(elementBoxAt(inputClip->GetSize(),inputClip->GetPosition()));
+        }
     }
     void finished(wxProcessEvent& e){
         pageTimer.Stop();passMs=passWatch.Time();trace("exit "+std::to_string(e.GetExitCode()));
@@ -989,6 +1018,11 @@ class Frame:public wxFrame {
             gc->Scale(box.scale,box.scale);
             drawComments(*gc,pages[n],box);
             drawMarks(*gc,pages[n],box.scale);
+            if(int(n)==elementPage)if(auto ink=elementInk()){
+                double d=3/box.scale;
+                gc->SetPen(wxPen(accent,1.4/box.scale));gc->SetBrush(wxBrush(wxColour(accent.Red(),accent.Green(),accent.Blue(),22)));
+                gc->DrawRoundedRectangle(ink->m_x-d,ink->m_y-d,ink->m_width+2*d,ink->m_height+2*d,4/box.scale);
+            }
             if(pageFocus && valid && !editingElement && source->GetSelectionStart()==source->GetSelectionEnd()){
                 const auto* stop=generatedPosition?&*generatedPosition:stopAt(source->GetCurrentPos());
                 if(stop&&stop->page==n){
@@ -1127,7 +1161,7 @@ void closePicker(){
         int w=std::min(330,std::max(80,viewport.x-8)),h=std::min(204,std::max(54,viewport.y-8));
         int x=std::clamp(pageInputPosition.x,2,std::max(2,viewport.x-w-2));
         int y=std::clamp(pageInputPosition.y+8,2,std::max(2,viewport.y-h-2));
-        inputClip->SetSize(x,y,w,h);ime->SetSize(0,0,w,30);choices->SetSize(0,30,w,h-30);
+        inputClip->SetSize(x,y,w,h);ime->SetSize(boxPad,6,w-2*boxPad,22);choices->SetSize(0,30,w,h-30);inputClip->Refresh();
         ime->SetName("A LaTeX command");ime->ChangeValue("\\");ime->SetInsertionPointEnd();
         choices->Show();inputClip->Show();inputClip->Raise();ime->SetFocus();fillPicker();
     }
@@ -1176,7 +1210,7 @@ void closePicker(){
         int inputHeight=refs.reopened?42:30;
         inputClip->SetSize(std::clamp(pos.x,2,std::max(2,bounds.x-w-4)),
                            std::clamp(pos.y,2,std::max(2,bounds.y-h-4)),w,h);
-        ime->SetSize(0,0,w,inputHeight);
+        ime->SetSize(boxPad,6,w-2*boxPad,inputHeight-8);inputClip->Refresh();
         refs.search->SetSize(0,inputHeight,w,30);
         choices->SetSize(0,inputHeight+30,w,std::max(1,h-inputHeight-30));
     }
@@ -1491,43 +1525,183 @@ void closePicker(){
     void hideElement(){
         hideReferenceEditor();
         if(picking)closePicker();
-        activeElement.reset();freshFormula=false;
+        bool shown=activeElement.has_value();
+        activeElement.reset();freshFormula=false;elementPage=-1;hovering=false;
         elementHint->Hide();
         if(editingElement){
             editingElement=false;ime->ChangeValue("");ime->SetName("Page text input");
             inputClip->SetSize(pageInputPosition.x,pageInputPosition.y,1,1);
             ime->SetSize(0,0,180,48);
         }
+        if(shown)canvas->Refresh(false);
+    }
+    // An element's ink on page n (page units), near nearY: a formula's glyphs and rules (a
+    // fraction bar, a radical); a command's whole. None when the page does not show it.
+    std::optional<wxRect2DDouble> inkOf(const Element& e,int n,double nearY){
+        if(n<0||size_t(n)>=pages.size()||size_t(n)>=pageChanges.size())return {};
+        const auto& page=pages[n];
+        // (a formula's body: an equation's number comes from its \end)
+        int from=e.body<e.endBody?e.body:e.start,to=e.body<e.endBody?e.endBody:std::max(e.end,e.start+1);
+        double x0=1e20,y0=1e20,x1=-1e20,y1=-1e20;
+        for(const auto& i:page.items){
+            if(i.kind!='c'&&i.kind!='C'&&i.kind!='R')continue;
+            if(i.source.file.empty()||i.source.file.lexically_normal()!=file)continue;
+            auto at=liveSpan(i.source,pageChanges[n]).offset;
+            if(at<from||at>=to)continue;
+            double l,t,r,b;
+            if(i.kind=='R'){l=i.x;r=i.x+i.w;t=i.y-i.h;b=i.y;}
+            else{const auto& f=page.fonts.at(i.font);l=i.x;r=i.x+std::max(.1,painter->advance(page,i));t=i.y-f.size*.78;b=i.y+f.size*.22;}
+            if(std::abs((t+b)/2-nearY)>200)continue;
+            x0=std::min(x0,l);y0=std::min(y0,t);x1=std::max(x1,r);y1=std::max(y1,b);
+        }
+        if(x1<x0)return {};
+        return wxRect2DDouble(x0,y0,x1-x0,y1-y0);
+    }
+    std::optional<wxRect2DDouble> elementInk(){
+        if(!activeElement)return {};
+        return inkOf(*activeElement,elementPage,elementNearY);
+    }
+    // The ink in view coordinates.
+    std::optional<wxRect> inkInView(){
+        auto ink=elementInk();if(!ink)return {};
+        const auto& sheet=sheets[elementPage];
+        auto tl=canvas->CalcScrolledPosition(wxPoint(int(sheet.x+ink->m_x*sheet.scale),int(sheet.y+ink->m_y*sheet.scale)));
+        auto br=canvas->CalcScrolledPosition(wxPoint(int(sheet.x+(ink->m_x+ink->m_width)*sheet.scale),int(sheet.y+(ink->m_y+ink->m_height)*sheet.scale)));
+        return wxRect(tl,br);
+    }
+    // Where the LaTeX box goes: under the element's ink, clear of it (above it if there is no
+    // room), centred on it, in the view; under pt when the page does not show the element.
+    wxPoint elementBoxAt(wxSize s,wxPoint pt){
+        auto bounds=canvas->GetClientSize();
+        int cx=pt.x,below=pt.y+16,above=pt.y-16;
+        if(auto ink=inkInView()){cx=ink->x+ink->width/2;below=ink->GetBottom()+12;above=ink->y-12;}
+        int y=below+s.y<=bounds.y-4||above-s.y<4?below:above-s.y;
+        return {std::clamp(cx-s.x/2,4,std::max(4,bounds.x-s.x-4)),std::clamp(y,4,std::max(4,bounds.y-s.y-4))};
+    }
+    void locateElement(wxPoint pt){
+        elementPage=-1;
+        auto u=canvas->CalcUnscrolledPosition(pt);
+        for(size_t n=0;n<sheets.size();++n){
+            const auto& b=sheets[n];
+            if(u.y<b.y-8||u.y>b.y+b.h+8)continue;
+            elementPage=int(n);elementNearY=(u.y-b.y)/b.scale;break;
+        }
+    }
+    // The LaTeX box: the source in the editor's font, wrapped at words to the box's width as the
+    // editor wraps it; as wide as its longest line (up to 560 px), up to 8 lines high.
+    static std::vector<wxString> wrapped(const wxString& text,wxDC& dc,int width){
+        std::vector<wxString> rows;
+        for(auto& line:wxSplit(text,'\n','\0')){
+            wxString row;
+            for(auto& word:wxSplit(line,' ','\0')){
+                auto next=row.empty()?word:row+" "+word;
+                if(!row.empty()&&dc.GetTextExtent(next).x>width){rows.push_back(row);row=word;}
+                else row=next;
+            }
+            rows.push_back(row);
+        }
+        return rows;
+    }
+    wxSize formulaBox(const wxString& text){
+        auto bounds=canvas->GetClientSize();
+        wxClientDC dc(ime);dc.SetFont(ime->GetFont());
+        int widest=0;for(auto& l:wxSplit(text,'\n','\0'))widest=std::max(widest,dc.GetTextExtent(l).x);
+        int w=std::clamp(widest+2*boxPad+12,140,std::max(120,std::min(560,bounds.x-12)));
+        int rows=int(wrapped(text,dc,w-2*boxPad-8).size());
+        return {w,2*boxPad+std::clamp(rows,1,8)*(ime->GetCharHeight()+1)+2};
+    }
+    wxString elementSource(const Element& e){
+        auto s=source->GetTextRange(e.body,e.endBody);
+        s.Replace("\r\n","\n");s.Replace("\t"," ");
+        return s;
     }
     void peekElement(const Element& element,wxPoint pt){
-        activeElement=element;
-        auto snippet=source->GetTextRange(element.body,element.endBody);
-        snippet.Replace("\n"," ");
-        elementHint->SetLabel(snippet.Left(62)+"    (Enter to edit)");
-        elementHint->Fit();
-        auto bounds=canvas->GetClientSize();
-        pt.x=std::clamp(pt.x-elementHint->GetSize().x/2,2,std::max(2,bounds.x-elementHint->GetSize().x-2));
-        pt.y=std::clamp(pt.y+12,2,std::max(2,bounds.y-elementHint->GetSize().y-4));
-        elementHint->Move(pt);elementHint->Show();elementHint->Raise();
+        activeElement=element;locateElement(pt);
+        auto size=formulaBox(elementSource(element));
+        elementHint->SetSize(wxRect(elementBoxAt(size,pt),size));
+        elementHint->Show();elementHint->Raise();elementHint->Refresh();canvas->Refresh(false);
+    }
+    // A box's card: rounded, a soft shadow; the editor's border in the accent colour.
+    void paintCard(wxAutoBufferedPaintDC& dc,wxSize s,bool focused){
+        dc.SetBackground(*wxWHITE_BRUSH);dc.Clear();   // (the page under its corners)
+        std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));if(!gc)return;
+        gc->SetBrush(*wxTRANSPARENT_BRUSH);
+        for(int d=3;d>=1;--d){gc->SetPen(wxPen(wxColour(0,0,0,10*(4-d))));gc->DrawRoundedRectangle(d-.5,d+.5,s.x-2.*d,s.y-2.*d,7);}
+        gc->SetBrush(wxBrush(card));gc->SetPen(wxPen(focused?accent:line,focused?1.5:1));
+        gc->DrawRoundedRectangle(1,1,s.x-2.5,s.y-3.,6);
+    }
+    void paintHint(){
+        wxAutoBufferedPaintDC dc(elementHint);auto s=elementHint->GetClientSize();
+        paintCard(dc,s,false);
+        if(!activeElement)return;
+        dc.SetFont(ime->GetFont());dc.SetTextForeground(ink);dc.SetBackgroundMode(wxTRANSPARENT);
+        int y=boxPad,h=ime->GetCharHeight()+1,n=0;
+        for(auto& row:wrapped(elementSource(*activeElement),dc,s.x-2*boxPad-8)){
+            if(n++==8)break;
+            dc.DrawText(row,boxPad+3,y);y+=h;
+        }
+    }
+    // The page input's frame: a card when it is more than the hidden 1x1 input (the command picker,
+    // a reference's search, a formula's editor).
+    void paintInputFrame(){
+        wxAutoBufferedPaintDC dc(inputClip);auto s=inputClip->GetClientSize();
+        if(s.x<8||s.y<8){dc.SetBackground(*wxWHITE_BRUSH);dc.Clear();return;}
+        paintCard(dc,s,editingElement&&!refs.search->IsShown());
+    }
+    void layoutFormulaEditor(bool place){
+        if(!editingElement||refs.search->IsShown())return;
+        auto size=formulaBox(ime->GetValue());
+        auto at=place?elementBoxAt(size,inputClip->GetPosition()):inputClip->GetPosition();
+        inputClip->SetSize(wxRect(at,size));
+        ime->SetSize(boxPad+2,boxPad,size.x-2*boxPad-4,size.y-2*boxPad);
+        inputClip->Refresh();
+    }
+    // The pointer over a formula (or a command TeX prints, as \cite) shows its LaTeX under it.
+    void hoverAt(wxPoint pt){
+        if(editingElement||picking||drag||!project||!showingDoc()||pages.empty()||!valid)return;
+        if(activeElement&&!hovering)return;   // (the caret's own: the keys show and hide it)
+        if(hovering&&elementHint->IsShown()){
+            // (on its way to the box: the formula, the box and the gap between them)
+            auto ink=inkInView();auto box=elementHint->GetRect();
+            if(ink&&ink->Union(box).Inflate(4).Contains(pt))return;
+        }
+        const Element* found=nullptr;
+        if(auto hit=mapped(pt);hit&&hit->glyph.file.lexically_normal()==file){
+            prepareStops();
+            if(auto e=elementAt(elements,hit->glyph.offset);e&&overInk(*e,pt))found=e;
+        }
+        if(found){
+            if(hovering&&activeElement&&activeElement->start==found->start&&elementHint->IsShown())return;
+            peekElement(*found,pt);hovering=true;
+        }else if(hovering)hideElement();
+    }
+    // pt (view coordinates) on the element's ink as its page shows it.
+    bool overInk(const Element& e,wxPoint pt){
+        auto u=canvas->CalcUnscrolledPosition(pt);
+        for(size_t n=0;n<sheets.size();++n){
+            const auto& b=sheets[n];
+            if(u.y<b.y||u.y>b.y+b.h)continue;
+            double px=(u.x-b.x)/b.scale,py=(u.y-b.y)/b.scale,m=4/b.scale;
+            auto ink=inkOf(e,int(n),py);
+            return ink&&ink->m_x-m<=px&&px<=ink->m_x+ink->m_width+m&&ink->m_y-m<=py&&py<=ink->m_y+ink->m_height+m;
+        }
+        return false;
     }
     void editElement(){
         if(!activeElement)return;
         auto e=*activeElement;
         auto value=source->GetTextRange(e.body,e.endBody);
-        auto pos=elementHint->GetPosition();auto bounds=canvas->GetClientSize();
-        int w=std::min(350,std::max(80,bounds.x-12));
-        int h=std::clamp(34+18*int(value.Freq('\n')),42,140);
         // Resize the focused page input in place. Keys already in the OS queue
         // must continue to reach the same native window when the formula closes.
-        pageInputPosition=inputClip->GetPosition();editingElement=true;ime->SetName("LaTeX source");
+        pageInputPosition=inputClip->GetPosition();editingElement=true;hovering=false;ime->SetName("LaTeX source");
+        if(elementHint->IsShown())inputClip->Move(elementHint->GetPosition());
         elementHint->Hide();ime->ChangeValue(value);
-        inputClip->SetSize(std::clamp(pos.x,2,std::max(2,bounds.x-w-4)),
-            std::clamp(pos.y,2,std::max(2,bounds.y-h-4)),w,h);
-        ime->SetSize(0,0,w,h);
+        layoutFormulaEditor(true);
         inputClip->Show();inputClip->Raise();ime->SetFocus();
         auto p=std::clamp(source->GetCurrentPos(),e.body,e.endBody);
         ime->SetInsertionPoint(source->GetTextRange(e.body,p).length());
         openReferenceEditor();
+        canvas->Refresh(false);
     }
     void closeElement(bool escape){
         endGesture();
@@ -1607,6 +1781,7 @@ void closePicker(){
         source->SetTargetStart(e.body);source->SetTargetEnd(e.endBody);source->ReplaceTarget(value);
         e.end+=length-(e.endBody-e.body);e.endBody=e.body+length;
         if(refs.reopened)refreshReferenceEditor();
+        layoutFormulaEditor(false);
     }
     std::vector<int> wordStarts;
     std::map<int,double> lineMargins;
@@ -1930,7 +2105,8 @@ void closePicker(){
         // Keep the IME near the click without covering the pointer. The second
         // physical click of a double-click must still land on the canvas.
         inputClip->Move(e.GetX()+4,e.GetY()+4);inputClip->Show();ime->SetFocus();canvas->Refresh();
-        if(word && element&&!generated)editElement();
+        // (a click on a formula edits it in its box, under it)
+        if(element&&!generated&&!e.ShiftDown()&&(word||overInk(*element,e.GetPosition()))){drag=false;editElement();}
     }
     void pageKey(wxKeyEvent& e){
         int key=e.GetKeyCode();bool ctrl=e.ControlDown(),ext=e.ShiftDown();
@@ -2063,8 +2239,8 @@ public:
         settings.Read("ratio",&ratio,.5);
         if(!(ratio>=.15 && ratio<=.85))ratio=.5;
         SetMinSize({760,440});root=panel(this,paper);auto main=new wxBoxSizer(wxVERTICAL);root->SetSizer(main);
-        setWindowIcons();toolbar(main);workspace(main);
-        theme=settings.Read("theme","System");applyTheme(true);
+        setWindowIcons();toolbar(main);workspace(main);trace("widgets");
+        theme=settings.Read("theme","System");applyTheme(true);trace("theme");
         Bind(wxEVT_SYS_COLOUR_CHANGED,[this](wxSysColourChangedEvent& e){e.Skip();CallAfter([this]{applyTheme(true);});});
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){endGesture();},undoTimer.GetId());
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){report("");},hintTimer.GetId());
@@ -2118,7 +2294,18 @@ public:
             if(!(target==choices&&(picking||refs.reopened))&&!(target&&target==refs.search))hideElement();
             e.Skip();
         });
-        elementHint->Bind(wxEVT_LEFT_DOWN,[this](wxMouseEvent&){editElement();});
+        elementHint->Bind(wxEVT_LEFT_DOWN,[this](wxMouseEvent&){safely([&]{
+            // (the caret goes into the formula first: the editor opens with it there)
+            if(activeElement){source->GotoPos(activeElement->endBody);ime->SetFocus();}
+            editElement();});});
+        // (the pointer off the formula and its box: the box goes)
+        auto leave=[this](wxMouseEvent& e){e.Skip();CallAfter([this]{
+            if(!hovering||editingElement)return;
+            auto pt=canvas->ScreenToClient(wxGetMousePosition());
+            auto ink=inkInView();auto box=elementHint->GetRect();
+            if(!(ink?ink->Union(box):box).Inflate(4).Contains(pt))hideElement();
+        });};
+        canvas->Bind(wxEVT_LEAVE_WINDOW,leave);elementHint->Bind(wxEVT_LEAVE_WINDOW,leave);
         auto pageInputKey=[this,elementKey](wxKeyEvent& e){
             safely([&]{
                 if(referenceKey(e))return;
@@ -2140,7 +2327,7 @@ public:
         canvas->Bind(wxEVT_LEFT_DCLICK,[this](wxMouseEvent& e){safely([&]{pageClick(e,true);});});
         canvas->Bind(wxEVT_LEFT_UP,[this](wxMouseEvent&){drag=false;});
         canvas->Bind(wxEVT_MOTION,[this](wxMouseEvent& e){
-            if(!drag||!e.LeftIsDown()||!pageFocus)return;
+            if(!drag||!e.LeftIsDown()||!pageFocus){safely([&]{hoverAt(e.GetPosition());});return;}
             auto hit=mapped(e.GetPosition());
             if(!hit||hit->glyph.file!=file)return;
             selectOnPage(anchor,clickOffset(*hit));canvas->Refresh(false);
@@ -2182,10 +2369,10 @@ public:
             if((engine||exporter||preambler)&&e.CanVeto()){closing=true;if(pid)wxProcess::Kill(pid,wxSIGKILL);if(exportPid)wxProcess::Kill(exportPid,wxSIGKILL);if(preamblePid)wxProcess::Kill(preamblePid,wxSIGKILL);e.Veto();return;}e.Skip();
         });
         watch.Start(3000);layout();
-        startAgent();acceptHandOffs(GetHandle());
+        startAgent();acceptHandOffs(GetHandle());trace("agent");
         CallAfter([this,initial]{
             // Paint before indexing the project and querying its Git history.
-            canvas->Refresh(false);canvas->Update();
+            trace("first idle");canvas->Refresh(false);canvas->Update();trace("painted");
             auto folder=initial;
             fs::path show;
             // A file, as Explorer passes a double-clicked .tex: open the folder it is in and show it.
@@ -2231,7 +2418,7 @@ public:
         return wxApp::Initialize(argc,argv);
     }
     bool OnInit()override{
-        wxInitAllImageHandlers();
+        traceStep("init");wxInitAllImageHandlers();
         bool split=argc>1&&wxString(argv[1])=="--split";
         int folder=split?2:1;
         auto path=argc>folder?pathOf(wxString(argv[folder])):fs::path{};
@@ -2240,8 +2427,8 @@ public:
             // A second double-click: a running window with this file's project shows it.
             if(fs::is_regular_file(path)&&handOff(path))return false;
         }
-        auto f=new Frame(path,split);
-        f->Show();return true;
+        auto f=new Frame(path,split);traceStep("frame built");
+        f->Show();traceStep("shown");return true;
     }
 };
 wxIMPLEMENT_APP(App);

@@ -383,8 +383,8 @@ def command_editor(command, inner=None, preamble=""):
         path = editor.folder / "main.tex"
         source = path.read_text()
         before = editor.pages()
+        # A click on the formula (or command) opens its LaTeX box under it, focused.
         editor.click_command()
-        key(editor.tid, 13)
         inner = inner or command.strip("$")
         until(lambda: caption(focus(editor.tid)) == inner)
         if inner == r"\sim":
