@@ -72,6 +72,50 @@ def undo():
         source_check(ed, original.replace("morning", "moqrning"), "moqrning")
 
 
+def trailing_punctuation():
+    # page_hit_layout.cjs atomicPunctuation (web c080357): a click 2, 35 or 90
+    # pixels after the period that closes math, a reference, a citation or a
+    # command puts the caret after the period and selects nothing.
+    body = "\n".join([
+        r"\section{Sec}\label{sec:s}",
+        r"\begin{equation}y=2\label{eq:y}\end{equation}",
+        r"After math $x=1$.", "",
+        r"After eqref \eqref{eq:y}.", "",
+        r"After ref \ref{sec:s}.", "",
+        r"After cite \cite{k1}.", "",
+        r"After citep \citep[see][p.~4]{k1,k2}.", "",
+        r"After citet \citet{k1}.", "",
+        r"After cmd \LaTeX{}.", "",
+        "Closing words.", "",
+        r"\begin{thebibliography}{9}",
+        r"\bibitem[North(2020)]{k1} First.",
+        r"\bibitem[South(2022)]{k2} Second.",
+        r"\end{thebibliography}",
+    ])
+    preamble = "\\usepackage{amsmath,natbib}\n"
+    source = gui.document(body, preamble)
+    phrases = ["math $x=1$.", r"eqref \eqref{eq:y}.", r"ref \ref{sec:s}.", r"cite \cite{k1}.",
+               r"citep \citep[see][p.~4]{k1,k2}.", r"citet \citet{k1}.", r"cmd \LaTeX{}."]
+    starts = ["Aftermath", "Aftereqref", "Afterref", "Aftercite", "Aftercitep", "Aftercitet", "Aftercmd", "Closing"]
+    with gui.opened(body, preamble) as ed:
+        right = gui.dimensions(ed.canvas)[2] - 8
+        for n, phrase in enumerate(phrases):
+            end = source.index(phrase) + len(phrase)
+            for distance in (2, 35, 90):
+                glyphs = ed.glyphs()
+                text = "".join(g[0] for g in glyphs)
+                stop = text.index(starts[n + 1], text.index(starts[n]) + len(starts[n]))
+                _, x, y = glyphs[text.rindex(".", 0, stop)]
+                click(ed.canvas, min(x + distance, right), y)
+                gui.type_text(ed.tid, "Q")
+                try:
+                    source_check(ed, source[:end] + "Q" + source[end:])
+                except AssertionError as exc:
+                    raise AssertionError(f"{phrase} +{distance}px: {exc}") from None
+                ctrl(ed, ord("Z"))
+                source_check(ed, source)
+
+
 def burst_undo(replace):
     # preview.js edit() uses CodeMirror input.type for a typing burst.
     body = r"The \textbf{golden raven} returns."
@@ -401,6 +445,7 @@ def main():
         "word-after-math": lambda: nav(math_body, "returns", 0, [(control, 37)], "Alpha $x+y$q returns."),
         "paragraph-down": lambda: nav(paragraphs, "One", 1, [(control, 40)], paragraphs.replace("New", "qNew")),
         "paragraph-up": lambda: nav(paragraphs, "Second", 2, [(control, 38)], paragraphs.replace("One", "qOne")),
+        "trailing-punctuation": trailing_punctuation,
         "shift-left": lambda: nav("Read Nine.", "Nine.", 4, [(shift, 37)] * 2, "Read Niq."),
         "shift-right": lambda: nav("Read Nine.", "Nine.", 0, [(shift, 39)] * 2, "Read qne."),
         "mixed-math": mixed_math,
