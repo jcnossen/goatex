@@ -9,7 +9,8 @@
 #include <limits>
 #include "widgets.h"
 #include "theme.h"
-#include "comment_panel.h"
+#include "comment_card.h"
+#include "navigation.h"
 #include <wx/config.h>
 #include <wx/fileconf.h>
 #include <wx/filedlg.h>
@@ -21,6 +22,7 @@
 #include <wx/stopwatch.h>
 #include <wx/stc/stc.h>
 #include <wx/clipbrd.h>
+#include <wx/tokenzr.h>
 #include <fstream>
 #include <set>
 #include <cmath>
@@ -29,6 +31,29 @@
 using namespace ui;
 static wxString utf(const std::string& s){return wxString::FromUTF8(s);}
 static std::string str(const wxString& s){return s.ToStdString(wxConvUTF8);}
+// File names as people sort them: case aside, and "fig2" before "fig10".
+struct NaturalLess {
+    bool operator()(const std::string& a,const std::string& b) const {
+        size_t i=0,j=0;
+        while(i<a.size()&&j<b.size()){
+            auto x=static_cast<unsigned char>(a[i]),y=static_cast<unsigned char>(b[j]);
+            if(std::isdigit(x)&&std::isdigit(y)){
+                size_t e=i,f=j;while(e<a.size()&&std::isdigit(static_cast<unsigned char>(a[e])))++e;
+                while(f<b.size()&&std::isdigit(static_cast<unsigned char>(b[f])))++f;
+                auto m=a.substr(i,e-i),n=b.substr(j,f-j);
+                m.erase(0,std::min(m.find_first_not_of('0'),m.size()-1));n.erase(0,std::min(n.find_first_not_of('0'),n.size()-1));
+                if(m.size()!=n.size())return m.size()<n.size();
+                if(m!=n)return m<n;
+                i=e;j=f;continue;
+            }
+            x=std::tolower(x);y=std::tolower(y);
+            if(x!=y)return x<y;
+            ++i;++j;
+        }
+        if(a.size()-i!=b.size()-j)return a.size()-i<b.size()-j;
+        return a<b;
+    }
+};
 enum { Compile=wxID_HIGHEST+1, Export, SaveTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment };
 struct Sheet { double x,y,scale,w,h; };
 struct CommandChoice {std::string name,description;char kind;};
@@ -44,11 +69,14 @@ class Frame:public wxFrame {
     Comments comments;
     struct Erasure { fs::path file;std::string text;int start,length; };
     std::optional<Erasure> commentErase;
-    CommentPanel* commentPanel{};
+    CommentCard* commentCard{};
     Button* commentsButton{};
-    bool commentsShown=false;
+    bool commentsShown=true;
+    // Comment markers and highlighted text last drawn on the pages, in unscrolled canvas pixels.
     struct Pin {wxRect rect;std::string id;};
-    std::vector<Pin> pins;
+    std::vector<Pin> pins,commentBoxes;
+    wxTimer foldTimer{this};
+    using Where=CommentCard::Where;
     wxString theme;
     std::vector<Page> pages;
     std::vector<std::string> pageKeys;
@@ -59,14 +87,26 @@ class Frame:public wxFrame {
     wxTimer pageTimer{this};
     std::vector<Sheet> sheets;
     fs::path file;
-    std::vector<fs::path> fileRows;
+    // The files pane: documents, then the other files as a tree of folders, closed by default.
+    struct FileRow {fs::path path;bool folder=false;};
+    std::vector<FileRow> fileRows;
+    std::set<std::string> openFolders;
+    // A place on the pages shown a moment, where a double-click in the source landed.
+    struct Flash {PageBox box;wxLongLong start;};
+    std::optional<Flash> flash;
+    wxTimer flashTimer{this};
     std::string baseline,baseRev,endRev,rangeAnchor;
     std::map<fs::path,std::string> queuedSources;
     std::map<fs::path,Marks> marks;
     std::map<std::pair<std::string,fs::path>,std::string> blobs;
     std::optional<Span> caret;
     int anchor=-1,saveRetries=0;
-    bool splitMode=false,gitShown=true,showMarks=true,dirty=false,loading=false,valid=false,closing=false;
+    // LaTeX: the source alone; Document: the pages alone; Split: both side by side.
+public:
+    enum class View {Latex,Document,Split};
+private:
+    View view=View::Document;
+    bool gitShown=true,showMarks=true,dirty=false,loading=false,valid=false,closing=false;
     bool opening=true;
     bool pageFocus=false,drag=false,arranging=false,generated=false;
     double ratio=.5;
@@ -151,12 +191,14 @@ class Frame:public wxFrame {
     CommitEntry* message;
     List *files,*history;
     wxStaticText *filename,*stat,*saveStat,*changeTitle,*changeFiles,*gitNote;
-    Button *docButton,*splitButton,*marksButton,*gitButton,*commitButton,*branchButton,*push,*pull,*pdf,*baseButton,*figureButton;
+    Button *latexButton,*docButton,*splitButton,*marksButton,*gitButton,*commitButton,*branchButton,*push,*pull,*pdf,*baseButton,*figureButton;
     Button* referenceButton;
     wxBoxSizer* body;
     wxWindow* rightRule;
     std::vector<wxString> names;
     bool showingDoc() const {return project&&!project->entry.empty()&&isTex(file);}
+    bool pagesShown() const {return showingDoc()&&view!=View::Latex;}
+    bool sourceShown() const {return !showingDoc()||view!=View::Document;}
     void report(const wxString& s){hintTimer.Stop();if(saveStat->GetLabel()==s)return;saveStat->SetLabel(s);saveStat->SetToolTip(s);ribbon->Layout();}
     template<class F> void safely(F f){try{f();}catch(const std::exception& e){report(utf(e.what()));}}
     wxPanel* column(wxWindow* parent,int width){
@@ -186,9 +228,13 @@ class Frame:public wxFrame {
         create->SetToolTip("Create a paper from a template (Ctrl+N)");
         projects->Add(create);
         row->Add(projects,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);
-        docButton=new Button(ribbon,"Document",87,[this]{mode(false);},1);
-        splitButton=new Button(ribbon,"Split",74,[this]{mode(true);},2);
-        for(auto b:{docButton,splitButton})row->Add(b,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);
+        latexButton=new Button(ribbon,"LaTeX",74,[this]{mode(View::Latex);},4);
+        docButton=new Button(ribbon,"Document",87,[this]{mode(View::Document);},1);
+        splitButton=new Button(ribbon,"Split",74,[this]{mode(View::Split);},2);
+        latexButton->SetToolTip("LaTeX source only");
+        docButton->SetToolTip("The document only: edit directly on the pages");
+        splitButton->SetToolTip("LaTeX source next to the document");
+        for(auto b:{latexButton,docButton,splitButton})row->Add(b,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);
         figureButton=new Button(ribbon,"Edit figure",86,[this]{safely([&]{figureAction(false);});});
         row->Add(figureButton,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);
         referenceButton=new Button(ribbon,"Add reference",110,[this]{safely([&]{importReference();});});
@@ -216,7 +262,7 @@ class Frame:public wxFrame {
         auto themes=new Button(ribbon,"Theme",62,[this]{chooseTheme();});
         themes->SetToolTip("Choose System, Light or Dark");
         gitButton=new Button(ribbon,"Git",40,[this]{
-            gitShown=commentsShown||!gitShown;commentsShown=false;settings.Write("git",gitShown);layout();
+            gitShown=!gitShown;settings.Write("git",gitShown);layout();
         });
         for(auto b:{commentsButton,marksButton,pdf,gitButton,themes})row->Add(b,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);row->AddSpacer(8);
         main->Add(ribbon,0,wxEXPAND);rule(root,main);
@@ -247,7 +293,7 @@ class Frame:public wxFrame {
         if(!force&&next==ui::dark)return;
         themeWindow(this,next);
         styleSource();
-        if(commentPanel&&project)commentPanel->refresh();
+        if(commentCard){commentCard->refresh();markSource();}
         Refresh();
     }
     void chooseTheme(){
@@ -272,11 +318,45 @@ class Frame:public wxFrame {
         source->SetCaretLineVisible(true);source->SetCaretLineVisibleAlways(true);source->SetCaretLineBackground(wxColour(ui::dark?"#283444":"#edf6fa"));
         source->SetSelBackground(true,wxColour(ui::dark?"#344e74":"#c6d9fc"));source->SetExtraAscent(3);source->SetExtraDescent(3);
         source->SetWrapMode(wxSTC_WRAP_WORD);source->SetTabWidth(4);source->SetUseTabs(false);
+        // Comments: a shade over their text, a speech bubble in margin 1 at their first line.
+        for(int i:{CommentShade,ActiveShade}){
+            source->IndicatorSetStyle(i,wxSTC_INDIC_STRAIGHTBOX);source->IndicatorSetForeground(i,wxColour(255,i==ActiveShade?193:204,i==ActiveShade?7:0));
+            source->IndicatorSetAlpha(i,i==ActiveShade?120:(ui::dark?60:75));source->IndicatorSetOutlineAlpha(i,0);source->IndicatorSetUnder(i,true);
+        }
+        source->SetMarginType(1,wxSTC_MARGIN_SYMBOL);source->SetMarginMask(1,0x7);source->SetMarginMask(0,0);
+        source->SetMarginSensitive(1,true);source->SetMarginCursor(1,wxSTC_CURSORARROW);
+        source->SetMarginBackground(1,wxColour(ui::dark?"#181b20":"#f5f5f5"));
+        for(int m=0;m<3;++m){
+            wxBitmap bitmap(14,14,32);bitmap.UseAlpha();
+            {
+                wxMemoryDC dc(bitmap);dc.SetBackground(*wxTRANSPARENT_BRUSH);dc.Clear();
+                std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
+                if(gc){
+                    gc->SetPen(wxPen(m==2?wxColour(170,170,170):wxColour("#b07800")));
+                    gc->SetBrush(wxBrush(m==1?wxColour("#ffcb2b"):m==2?wxColour(225,225,225):wxColour("#fff0a8")));
+                    auto bubble=gc->CreatePath();
+                    bubble.AddRoundedRectangle(1.5,1.5,11,8,2);
+                    bubble.MoveToPoint(4,9.5);bubble.AddLineToPoint(4,12.5);bubble.AddLineToPoint(7,9.5);
+                    gc->DrawPath(bubble);
+                }
+            }
+            auto image=bitmap.ConvertToImage();
+            std::vector<unsigned char> rgba(14*14*4);
+            for(int y=0;y<14;++y)for(int x=0;x<14;++x){
+                auto* px=&rgba[(y*14+x)*4];
+                px[0]=image.GetRed(x,y);px[1]=image.GetGreen(x,y);px[2]=image.GetBlue(x,y);px[3]=image.HasAlpha()?image.GetAlpha(x,y):255;
+            }
+            source->RGBAImageSetWidth(14);source->RGBAImageSetHeight(14);
+            source->MarkerDefineRGBAImage(m,rgba.data());
+        }
     }
     void workspace(wxSizer* main){
         body=new wxBoxSizer(wxHORIZONTAL);main->Add(body,1,wxEXPAND);
         left=column(root,229);auto l=new wxBoxSizer(wxVERTICAL);left->SetSizer(l);
-        files=new List(left,false,[this](int n,bool){safely([&]{selectFile(fileRows.at(n),true);});});
+        files=new List(left,false,[this](int n,bool){safely([&]{
+            auto row=fileRows.at(n);
+            if(row.folder)toggleFolder(row.path);else selectFile(row.path,true);
+        });});
         l->Add(files,1,wxEXPAND|wxALL,8);body->Add(left,0,wxEXPAND);rule(root,body,true);
         middle=new wxSplitterWindow(root,wxID_ANY,wxDefaultPosition,wxDefaultSize,wxSP_LIVE_UPDATE|wxSP_THIN_SASH|wxBORDER_NONE);
         middle->SetMinimumPaneSize(64);middle->SetSashGravity(.5);middle->SetBackgroundColour(line);
@@ -314,50 +394,101 @@ class Frame:public wxFrame {
         middle->Bind(wxEVT_SIZE,[this](wxSizeEvent& e){e.Skip();CallAfter([this]{sizeMiddle();});});
         rightRule=panel(root,line);rightRule->SetMinSize({1,-1});body->Add(rightRule,0,wxEXPAND);
         right=column(root,269);body->Add(right,0,wxEXPAND);gitPane();
-        commentPanel=new CommentPanel(root,comments,settings,
-            [this]()->std::optional<CommentAnchor>{
-                if(!project||file.empty()||!flush())return {};
-                return captureComment(file,str(source->GetText()),source->GetSelectionStart(),source->GetSelectionEnd());
-            },
-            [this](const std::string& id){safely([&]{jumpComment(id);});},
-            [this]{saveComments();});
-        commentPanel->SetMinSize({300,-1});body->Add(commentPanel,0,wxEXPAND);
+        commentCard=new CommentCard(canvas,comments,settings,
+            [this]{saveComments();},
+            [this]{CallAfter([this]{markComments();});},
+            [this](const std::string& id){safely([&]{jumpComment(id);});});
     }
     void sizeMiddle(){
         if(!middle->IsSplit()||arranging)return;
         int x=int(ratio*middle->GetClientSize().x);
         if(std::abs(x-middle->GetSashPosition())>1){arranging=true;middle->SetSashPosition(x);arranging=false;}
     }
-    void mode(bool value){hideElement();splitMode=value;layout();}
+    void mode(View value){
+        hideElement();
+        if(value!=View::Split)flash.reset();
+        bool toSource=view==View::Document&&value==View::Latex;
+        view=value;layout();
+        if(view!=View::Document&&(toSource||!pageFocus)&&source->IsShownOnScreen())source->SetFocus();
+    }
     void layout(){
-        bool pv=opening||showingDoc(),s=!pv||splitMode;
+        // pv: a document to typeset; s: the source shown; pg: the pages shown.
+        bool pv=opening||showingDoc(),s=!pv||view!=View::Document,pg=pv&&view!=View::Latex;
         arranging=true;
-        if(middle->IsSplit()&&(!s||!pv))middle->Unsplit(s?previewPane:editorPane);
-        if(s&&pv&&!middle->IsSplit()){
+        if(middle->IsSplit()&&(!s||!pg))middle->Unsplit(s?previewPane:editorPane);
+        if(s&&pg&&!middle->IsSplit()){
             if(middle->GetWindow1()==previewPane)middle->ReplaceWindow(previewPane,editorPane);
             editorPane->Show();previewPane->Show();middle->SplitVertically(editorPane,previewPane,int(middle->GetClientSize().x*ratio));
         }else if(!middle->IsSplit()){
             auto wanted=s?editorPane:previewPane;
             if(middle->GetWindow1()!=wanted)middle->ReplaceWindow(middle->GetWindow1(),wanted);
-            editorPane->Show(s);previewPane->Show(pv);
+            editorPane->Show(s);previewPane->Show(pg);
         }
         arranging=false;
-        bool hasGit=project&&project->history.repository, openGit=hasGit&&gitShown&&!commentsShown;
-        body->Show(commentPanel,commentsShown);
+        bool hasGit=project&&project->history.repository, openGit=hasGit&&gitShown;
         commentsButton->Enable(project!=nullptr);commentsButton->on(commentsShown);
-        body->Show(right,openGit);body->Show(rightRule,openGit||commentsShown);gitButton->Show(hasGit);marksButton->Show(hasGit&&pv);
-        docButton->Enable(pv);splitButton->Enable(pv);docButton->on(pv&&!s);splitButton->on(pv&&s);
+        body->Show(right,openGit);body->Show(rightRule,openGit);gitButton->Show(hasGit);marksButton->Show(hasGit&&pg);
+        // A text-only file shows as its source: LaTeX on, the other views off.
+        latexButton->Enable(pv);docButton->Enable(pv);splitButton->Enable(pv);
+        latexButton->on(!pg);docButton->on(pg&&!s);splitButton->on(pg&&s);
         figureButton->Show(pv);
-        zoomChoice->Show(pv);
+        zoomChoice->Show(pg);
         referenceButton->Show(pv||label(file.extension()).Lower()==".bib");
         marksButton->on(showMarks);pdf->Show(pv);pdf->Enable(pv&&!exporter);ribbon->Layout();root->Layout();sizeMiddle();arrangePages();
+        if(commentCard)CallAfter([this]{placeCard();});
+    }
+    wxString foldersKey() const {
+        // One entry per project folder. Config keys cannot hold the path itself.
+        uint64_t h=1469598103934665603ull;
+        for(unsigned char c:project->folder.generic_u8string()){h^=c;h*=1099511628211ull;}
+        return wxString::Format("folders/%016llx",(unsigned long long)h);
+    }
+    void loadFolders(){
+        openFolders.clear();
+        wxStringTokenizer names(settings.Read(foldersKey(),""),"\t");
+        while(names.HasMoreTokens())openFolders.insert(str(names.GetNextToken()));
+    }
+    void toggleFolder(const fs::path& folder){
+        auto key=folder.generic_u8string();
+        if(!openFolders.erase(key))openFolders.insert(key);
+        wxString value;for(auto& f:openFolders)value+=(value.empty()?"":"\t")+utf(f);
+        if(value.empty())settings.DeleteEntry(foldersKey());else settings.Write(foldersKey(),value);
+        drawFiles();
     }
     void drawFiles(){
         std::vector<Row> rows;fileRows.clear();int sel=-1;
         auto heading=[&](const char* h){rows.push_back({h,"",true});fileRows.push_back({});};
-        auto add=[&](const fs::path& f,bool main){if(f==file)sel=int(rows.size());rows.push_back({label(f),"",false,main,!isText(f)});fileRows.push_back(f);};
-        heading("DOCUMENTS");for(auto& f:project->documents)add(f,true);
-        heading("FILES");for(auto& f:project->files)if(f!=".goatex/comments.json"&&std::find(project->documents.begin(),project->documents.end(),f)==project->documents.end())add(f,false);
+        heading("DOCUMENTS");
+        for(auto& f:project->documents){
+            if(f==file)sel=int(rows.size());
+            rows.push_back({label(f),"",false,true,!isText(f)});fileRows.push_back({f});
+        }
+        heading("FILES");
+        struct Folder {std::map<std::string,Folder,NaturalLess> folders;std::vector<fs::path> files;int count=0;};
+        Folder tree;
+        for(auto& f:project->files){
+            if(*f.begin()==".goatex"||std::find(project->documents.begin(),project->documents.end(),f)!=project->documents.end())continue;
+            auto* node=&tree;
+            for(auto part=f.begin();std::next(part)!=f.end();++part){node=&node->folders[part->u8string()];++node->count;}
+            node->files.push_back(f);
+        }
+        auto add=[&](auto& self,const Folder& node,const fs::path& prefix,int depth)->void{
+            for(auto& [name,child]:node.folders){
+                auto path=prefix/fs::u8path(name);
+                bool open=openFolders.count(path.generic_u8string());
+                bool current=!file.empty()&&file.generic_u8string().rfind(path.generic_u8string()+"/",0)==0;
+                rows.push_back({utf(name),wxString::Format("%d",child.count),false,false,false,false,depth,true,open,current});
+                fileRows.push_back({path,true});
+                if(open)self(self,child,path,depth+1);
+            }
+            auto names=node.files;
+            std::sort(names.begin(),names.end(),[](auto& a,auto& b){return NaturalLess{}(a.filename().u8string(),b.filename().u8string());});
+            for(auto& f:names){
+                if(f==file)sel=int(rows.size());
+                rows.push_back({label(f.filename()),"",false,false,!isText(f),false,depth});fileRows.push_back({f});
+            }
+        };
+        add(add,tree,{},0);
         files->update(std::move(rows),sel);
     }
     void drawHistory(){
@@ -426,7 +557,7 @@ class Frame:public wxFrame {
     void updateComments(){
         int count=comments.openCount();
         commentsButton->SetLabel(count?wxString::Format("Comments (%d)",count):wxString("Comments"));
-        commentsButton->Refresh();canvas->Refresh(false);
+        commentsButton->Refresh();markComments();
     }
     void saveComments(){
         if(comments.dirty()&&comments.save())gitTimer.StartOnce(250);
@@ -434,7 +565,7 @@ class Frame:public wxFrame {
     }
     void mapComments(const fs::path& path,const std::string& text,int at,int removed,int inserted){
         if(comments.hasFile(path))comments.edit(path,text,at,removed,inserted);
-        commentPanel->mapDraft(path,text,at,removed,inserted);
+        commentCard->mapDraft(path,text,at,removed,inserted);
     }
     void finishCommentErase(){
         if(!commentErase)return;
@@ -454,12 +585,172 @@ class Frame:public wxFrame {
             CallAfter([this]{safely([&]{finishCommentErase();});});
         }else mapComments(file,str(source->GetText()),at,removed,delta);
     }
+    // The Comments button shows or hides every comment: highlights, markers and cards.
     void showComments(bool visible){
         if(!project)return;
-        commentsShown=visible;
-        if(visible)commentPanel->refresh();
-        layout();
+        commentsShown=visible;settings.Write("comments",visible);
+        if(!visible)commentCard->fold();
+        layout();markComments();
     }
+    void markComments(){canvas->Refresh(false);markSource();placeCard();}
+    // The open file's comments in the source: a shade over the text, a marker in the margin.
+    enum {CommentShade=8,ActiveShade=9};
+    void markSource(){
+        int length=source->GetTextLength();
+        for(int i:{CommentShade,ActiveShade}){source->SetIndicatorCurrent(i);source->IndicatorClearRange(0,length);}
+        for(int m=0;m<3;++m)source->MarkerDeleteAll(m);
+        bool any=false;
+        if(commentsShown&&project&&!file.empty()){
+            auto shade=[&](int a,int b,bool active){
+                a=std::clamp(a,0,length);b=std::clamp(b,a,length);
+                source->SetIndicatorCurrent(active?ActiveShade:CommentShade);
+                source->IndicatorFillRange(a,std::max(b-a,a<length?1:0));
+            };
+            for(const auto& t:comments.threads()){
+                if(t.file!=file)continue;
+                bool active=t.id==commentCard->activeId();
+                if(!t.resolved||active)shade(t.from,t.to,active);
+                source->MarkerAdd(source->LineFromPosition(std::clamp(t.from,0,length)),active?1:t.resolved?2:0);
+                any=true;
+            }
+            if(commentCard->composing()&&commentCard->draft()->file==file)shade(commentCard->draft()->from,commentCard->draft()->to,true);
+        }
+        source->SetMarginWidth(1,any?18:0);
+    }
+    // The comment shown at a source position or on a source line.
+    std::string commentAtSource(int pos){
+        for(const auto& t:comments.threads()){
+            if(t.file!=file||(t.resolved&&t.id!=commentCard->activeId()))continue;
+            if(t.to>t.from?(pos>=t.from&&pos<t.to):pos==t.from)return t.id;
+        }
+        return {};
+    }
+    std::string commentOnLine(int line){
+        for(const auto& t:comments.threads())
+            if(t.file==file&&source->LineFromPosition(std::clamp(t.from,0,source->GetTextLength()))==line)return t.id;
+        return {};
+    }
+    std::string commentAtCanvas(const wxPoint& pt){
+        auto at=canvas->CalcUnscrolledPosition(pt);
+        for(const auto& p:pins)if(p.rect.Contains(at))return p.id;
+        for(const auto& b:commentBoxes)if(b.rect.Contains(at))return b.id;
+        return {};
+    }
+    // The mouse over a comment shows its card at once; it folds a moment after the mouse leaves,
+    // unless the mouse went into the card, it was clicked, or something is typed in it.
+    void hoverComment(const std::string& id,Where where){
+        if(!commentsShown||commentCard->composing())return;
+        if(!id.empty()){
+            foldTimer.Stop();
+            if(id==commentCard->activeId()&&where==commentCard->where())return;
+            if(commentCard->open()&&commentCard->busy())return;
+            commentCard->showThread(id,where,true);markComments();
+        }else if(commentCard->open()&&commentCard->peeking()&&!foldTimer.IsRunning())foldTimer.StartOnce(450);
+    }
+    void foldLater(){
+        if(!commentCard->open()||!commentCard->peeking())return;
+        if(commentCard->hovered()||commentCard->busy()){foldTimer.StartOnce(300);return;}
+        commentCard->fold();
+    }
+    // A marker clicked: its card stays open; clicked again, it folds.
+    void openThread(const std::string& id,Where where){
+        foldTimer.Stop();
+        if(commentCard->activeId()==id&&commentCard->where()==where){
+            if(commentCard->peeking())commentCard->keep();else commentCard->fold();
+            return;
+        }
+        commentCard->showThread(id,where,false);markComments();
+    }
+    struct CommentMark {std::string id;std::vector<PageBox> lines;bool active=false,resolved=false,draft=false;int count=0;};
+    struct PagePin {std::string id;double x,y,w;bool active,resolved,draft;int count;};
+    // Page n's comments: each line of commented text, and the markers beside them (sheet pixels).
+    std::vector<PagePin> pageComments(size_t n,double k,double width,std::vector<CommentMark>* lines=nullptr){
+        std::vector<CommentMark> marks;
+        const auto& page=pages[n];
+        auto add=[&](const std::string& id,int a,int b,bool active,bool resolved,bool draft,int count){
+            CommentMark m{id,{},active,resolved,draft,count};
+            std::map<int,PageBox> rows;
+            for(const auto& i:page.items){
+                if(i.source.file!=file||(i.kind!='c'&&i.kind!='C'))continue;
+                auto span=liveSpan(i.source,pageChanges[n]);
+                int s=span.offset,e=s+std::max(1,span.length);
+                if(b>a?(e<=a||s>=b):(s>a||e<a))continue;
+                auto font=page.fonts.find(i.font);if(font==page.fonts.end())continue;
+                double size=font->second.size;
+                PageBox r{n,i.x,i.y-size*.82,i.x+painter->advance(page,i),i.y+size*.22};
+                auto [it,fresh]=rows.emplace(int(std::round(i.y)),r);
+                if(!fresh){
+                    auto& l=it->second;l.x0=std::min(l.x0,r.x0);l.x1=std::max(l.x1,r.x1);
+                    l.y0=std::min(l.y0,r.y0);l.y1=std::max(l.y1,r.y1);
+                }
+            }
+            for(auto& [y,box]:rows)m.lines.push_back(box);
+            if(!m.lines.empty())marks.push_back(std::move(m));
+        };
+        if(commentsShown&&!file.empty()){
+            for(const auto& t:comments.threads())
+                if(t.file==file)add(t.id,t.from,t.to,t.id==commentCard->activeId(),t.resolved,false,1+int(t.replies.size()));
+            if(commentCard->composing()&&commentCard->draft()->file==file)add({},commentCard->draft()->from,commentCard->draft()->to,true,false,true,0);
+        }
+        double right=0;
+        for(const auto& i:page.items)if(i.kind=='c'||i.kind=='C')right=std::max(right,i.x+painter->advance(page,i));
+        double left=std::min(width-26,std::max(4.,right*k+8));
+        std::vector<PagePin> placed;
+        for(const auto& m:marks)placed.push_back({m.id,left,m.lines.front().y0*k,m.count>1?32.:22.,m.active,m.resolved,m.draft,m.count});
+        std::stable_sort(placed.begin(),placed.end(),[](auto& a,auto& b){return a.y<b.y;});
+        double last=-99;
+        for(auto& p:placed){p.y=std::max({2.,p.y-2,last+22});last=p.y;}
+        if(lines)*lines=std::move(marks);
+        return placed;
+    }
+    // The open card beside its marker: on the pages, or at its line in the source.
+    void placeCard(){
+        if(!commentCard||!commentCard->open())return;
+        std::string id=commentCard->composing()?std::string():commentCard->activeId();
+        if(commentCard->where()==Where::Page){
+            if(!pagesShown()||sheets.empty()){
+                if(commentCard->composing()&&sourceShown()){commentCard->showNew(*commentCard->draft(),Where::Source);placeCard();}
+                else commentCard->fold();
+                return;
+            }
+            for(size_t n=0;n<sheets.size()&&n<pages.size();++n){
+                const auto& sheet=sheets[n];
+                for(const auto& p:pageComments(n,sheet.scale,sheet.w)){
+                    if(p.id!=id||p.draft!=commentCard->composing())continue;
+                    int w=std::min(300,int(sheet.w)-12);
+                    int x=std::clamp(int(p.x+22-w),6,std::max(6,int(sheet.w)-w-6)),y=int(p.y+22);
+                    commentCard->place(canvas,canvas->CalcScrolledPosition(wxPoint(int(sheet.x)+x,int(sheet.y)+y)),w);
+                    return;
+                }
+            }
+            // Not on any page (the preamble, say): a new comment's card goes to the source.
+            if(commentCard->composing()&&sourceShown()){commentCard->showNew(*commentCard->draft(),Where::Source);placeCard();}
+            else if(commentCard->composing())commentCard->place(canvas,{12,12},std::min(300,canvas->GetClientSize().x-24));
+            else commentCard->fold();
+            return;
+        }
+        if(!sourceShown()){commentCard->fold();return;}
+        const auto* t=comments.find(id);
+        int from=commentCard->composing()?commentCard->draft()->from:t?t->from:0;
+        from=std::clamp(from,0,source->GetTextLength());
+        int line=source->LineFromPosition(from);
+        auto at=source->PointFromPosition(source->PositionFromLine(line));
+        int w=std::min(320,std::max(160,source->GetClientSize().x-48));
+        int x=source->GetPosition().x+source->GetClientSize().x-w-6;
+        int y=std::clamp(source->GetPosition().y+at.y+source->TextHeight(line)+2,source->GetPosition().y,
+                         std::max(source->GetPosition().y,editorPane->GetClientSize().y-60));
+        commentCard->place(editorPane,{x,y},w);
+    }
+    void startComment(){
+        if(!project||file.empty()||!isText(file)||!flush())return;
+        auto anchor=captureComment(file,str(source->GetText()),source->GetSelectionStart(),source->GetSelectionEnd());
+        if(!commentsShown){commentsShown=true;settings.Write("comments",true);layout();}
+        foldTimer.Stop();
+        auto where=!pagesShown()?Where::Source:!sourceShown()?Where::Page:pageFocus?Where::Page:Where::Source;
+        commentCard->showNew(std::move(anchor),where);
+        markComments();
+    }
+    // The commented text selected: on the page in the Document view, else in the source.
     void jumpComment(const std::string& id){
         auto t=comments.find(id);
         if(!t||!project)return;
@@ -474,19 +765,15 @@ class Frame:public wxFrame {
         int a=std::clamp(t->from,0,source->GetTextLength());
         int b=std::clamp(t->to,a,source->GetTextLength());
         endGesture();hideElement();generated=false;generatedPosition.reset();preferredX.reset();
-        selectOnPage(a,b);source->EnsureCaretVisible();
         bool onPage=false;
-        if(showingDoc()&&valid){
+        if(view==View::Document&&showingDoc()&&valid){
+            selectOnPage(a,b);
             prepareStops();
             auto it=std::lower_bound(stops.begin(),stops.end(),a,[](const Stop& s,int n){return s.offset<n;});
             if(it!=stops.end()&&it->offset<=b){revealStop(*it);onPage=true;}
         }
-        if(!splitMode&&onPage){
-            pageFocus=true;caret=Span{file,a,b-a};inputClip->Show();ime->SetFocus();
-        }else{
-            if(!splitMode&&showingDoc()&&valid)mode(true);
-            if(source->IsShownOnScreen())source->SetFocus();
-        }
+        if(onPage){pageFocus=true;caret=Span{file,a,b-a};inputClip->Show();ime->SetFocus();}
+        else showSource(file,a,b);
         canvas->Refresh(false);
     }
     void note(const wxString& msg){gitNote->SetLabel(msg);gitNote->Wrap(245);gitNote->Show(!msg.empty());right->Layout();}
@@ -539,8 +826,12 @@ class Frame:public wxFrame {
             source->SetEOLMode(raw.find("\r\n")!=raw.npos?wxSTC_EOL_CRLF:wxSTC_EOL_LF);source->GotoPos(0);loading=false;dirty=false;
             caret.reset();pageFocus=false;inputClip->Hide();filename->SetLabel(label(f));filename->GetParent()->Layout();
         }
-        commentPanel->setFile(file);
-        drawFiles();layout();compare();if(activate&&(!doc||splitMode))source->SetFocus();
+        if(commentCard->open()){
+            auto* t=comments.find(commentCard->activeId());
+            if((t&&t->file!=file)||(commentCard->composing()&&commentCard->draft()->file!=file))commentCard->fold();
+        }
+        markComments();
+        drawFiles();layout();compare();if(activate&&(!doc||view!=View::Document))source->SetFocus();
         if(doc)compile();
     }
     bool flush(){
@@ -552,7 +843,7 @@ class Frame:public wxFrame {
             queuedSources[file]=content;
             baseline=std::move(content);saveRetries=0;dirty=false;source->SetSavePoint();report("saved");
             gitTimer.StartOnce(700);if(!project->entry.empty())compile();
-            if(comments.dirty()){saveComments();if(commentsShown)commentPanel->refresh();}
+            if(comments.dirty()){saveComments();commentCard->refresh();}
             return true;
         }catch(const SaveAccessError& e){
             if(saveRetries<4){
@@ -564,12 +855,12 @@ class Frame:public wxFrame {
     }
     void external(){
         if(!project||file.empty()||dirty||engine||exporter||!IsActive())return;
-        if(comments.refresh()){updateComments();commentPanel->refresh();}
+        if(comments.refresh()){updateComments();commentCard->refresh();}
         if(!fs::is_regular_file(project->folder/file))return;
         auto actual=bytes(project->folder/file);if(actual==baseline)return;
         hideElement();stopsReady=false;auto pos=source->GetCurrentPos();loading=true;source->SetText(utf(actual));source->GotoPos(std::min(pos,source->GetTextLength()));loading=false;
         figures.clear();put(project->mirror/file,actual);baseline=actual;++revision;valid=false;report("updated from disk");compile();gitTimer.StartOnce(350);
-        if(comments.reanchor(file,actual)){updateComments();commentPanel->refresh();}
+        if(comments.reanchor(file,actual)){updateComments();commentCard->refresh();}
     }
     void clonePaper(){
         endGesture();
@@ -602,9 +893,10 @@ class Frame:public wxFrame {
         figures.clear();
         project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();queuedSources.clear();caret.reset();painter=std::make_unique<Painter>();
         baseRev=endRev=rangeAnchor="";dirty=false;valid=false;pageFocus=false;++revision;message->reset();note("");report("");
-        commentsShown=false;
+        commentCard->fold();
+        loadFolders();
         safely([&]{comments.open(project->folder,head());});
-        commentPanel->reset();updateComments();
+        updateComments();
         settings.Write("lastFolder",label(project->folder));
         auto name=label(project->folder.filename());SetTitle("GOATeX - "+name);
         fs::path first=project->entry;
@@ -858,7 +1150,7 @@ class Frame:public wxFrame {
         canvas->SetVirtualSize(int(std::ceil(w))+44,std::max(1,int(y+2)));canvas->Refresh(false);
     }
     void paint(wxPaintEvent&){
-        pins.clear();
+        pins.clear();commentBoxes.clear();
         wxAutoBufferedPaintDC dc(canvas);dc.SetBackground(wxBrush(desk));dc.Clear();
         if(pages.empty()){
             dc.SetFont(font(16));dc.SetTextForeground(muted);
@@ -877,8 +1169,9 @@ class Frame:public wxFrame {
             gc->PushState();gc->Translate(box.x,box.y);
             painter->drawSheet(*gc,pages[n],project->mirror,pageKeys[n],box.scale,canvas->GetContentScaleFactor());
             gc->Scale(box.scale,box.scale);
-            drawComments(*gc,pages[n],box);
+            drawComments(*gc,n,box);
             drawMarks(*gc,pages[n],box.scale);
+            drawFlash(*gc,n,box.scale);
             if(pageFocus && valid && !editingElement && source->GetSelectionStart()==source->GetSelectionEnd()){
                 const auto* stop=generatedPosition?&*generatedPosition:stopAt(source->GetCurrentPos());
                 if(stop&&stop->page==n){
@@ -888,49 +1181,48 @@ class Frame:public wxFrame {
             gc->PopState();
         }
     }
-    void drawComments(wxGraphicsContext& gc,const Page& page,const Sheet& sheet){
-        if(!comments.hasFile(file))return;
+    // Highlights over commented text, and a marker beside each comment's first line.
+    void drawComments(wxGraphicsContext& gc,size_t n,const Sheet& sheet){
+        if(!commentsShown)return;
         double k=sheet.scale;
-        std::vector<std::pair<int,const CommentThread*>> labels;
-        for(const auto& t:comments.threads()){
-            bool active=t.id==commentPanel->activeId();
-            if(t.file!=file||(t.resolved&&!active))continue;
-            struct Box {double left,top,right,bottom;};
-            std::map<int,Box> lines;
-            for(const auto& i:page.items){
-                if(i.source.file!=file)continue;
-                int a=i.source.offset,b=a+i.source.length;
-                if(t.to>t.from?(a>=t.to||b<=t.from):(a>t.from||b<t.from))continue;
-                auto font=page.fonts.find(i.font);if(font==page.fonts.end())continue;
-                double size=font->second.size;
-                Box r{i.x,i.y-size*.82,i.x+painter->advance(page,i),i.y+size*.22};
-                auto [it,fresh]=lines.emplace(int(std::round(i.y)),r);
-                if(!fresh){
-                    auto& l=it->second;l.left=std::min(l.left,r.left);l.right=std::max(l.right,r.right);
-                    l.top=std::min(l.top,r.top);l.bottom=std::max(l.bottom,r.bottom);
-                }
+        std::vector<CommentMark> marks;
+        auto placed=pageComments(n,k,sheet.w,&marks);
+        if(placed.empty())return;
+        gc.SetPen(*wxTRANSPARENT_PEN);
+        for(const auto& m:marks){
+            if(m.resolved&&!m.active)continue;   // resolved: only its faint marker
+            gc.SetBrush(wxBrush(m.resolved?wxColour(128,128,128,41):m.active?wxColour(255,193,7,117):wxColour(255,204,0,71)));
+            for(const auto& l:m.lines){
+                double x=l.x0-1/k,w=std::max(4/k,l.x1-l.x0+2/k);
+                gc.DrawRectangle(x,l.y0,w,l.y1-l.y0);
+                if(!m.draft)commentBoxes.push_back({wxRect(int(sheet.x+x*k),int(sheet.y+l.y0*k),int(w*k)+1,int((l.y1-l.y0)*k)+1),m.id});
             }
-            if(lines.empty())continue;
-            gc.SetPen(*wxTRANSPARENT_PEN);
-            gc.SetBrush(wxBrush(t.resolved?wxColour(128,128,128,41):active?wxColour(255,193,7,117):wxColour(255,204,0,71)));
-            for(auto& [y,l]:lines)gc.DrawRectangle(l.left-1/k,l.top,std::max(4/k,l.right-l.left+2/k),l.bottom-l.top);
-            labels.emplace_back(int(lines.begin()->second.top*k),&t);
         }
-        std::stable_sort(labels.begin(),labels.end(),[](auto a,auto b){return a.first<b.first;});
-        int last=-20;
         gc.PushState();gc.Scale(1/k,1/k);
-        gc.SetFont(font(11,true),wxColour("#6b4700"));
-        for(auto& [top,t]:labels){
-            bool active=t->id==commentPanel->activeId();
-            int x=int(sheet.w)-24,y=std::max(last+20,top);last=y;
-            auto number=wxString::Format("%zu",1+t->replies.size());
-            double width,height;gc.GetTextExtent(number,&width,&height);
-            gc.SetPen(wxPen(wxColour("#d49600")));gc.SetBrush(wxBrush(wxColour(active?"#ffcb2b":"#fff6cc")));
-            gc.DrawRoundedRectangle(x,y,18,18,9);
-            gc.DrawText(number,x+9-width/2,y+9-height/2);
-            pins.push_back({wxRect(int(sheet.x)+x,int(sheet.y)+y,18,18),t->id});
+        gc.SetFont(font(11,true),wxColour(ui::dark?"#3d2a00":"#6b4700"));
+        for(const auto& p:placed){
+            if(p.draft)continue;
+            wxColour fill=p.active?wxColour("#ffcb2b"):p.resolved?wxColour(235,235,235,170):wxColour("#fff6cc");
+            gc.SetPen(wxPen(p.resolved?wxColour(190,190,190,170):wxColour("#d49600")));
+            gc.SetBrush(wxBrush(fill));
+            gc.DrawRoundedRectangle(p.x,p.y,p.w,18,5);
+            // A speech bubble, and the number of messages when there are replies.
+            auto bubble=gc.CreatePath();
+            double bx=p.x+6,by=p.y+4;
+            bubble.AddRoundedRectangle(bx,by,10,7.5,1.5);
+            bubble.MoveToPoint(bx+2.5,by+7.5);bubble.AddLineToPoint(bx+2.5,by+10.5);bubble.AddLineToPoint(bx+5.5,by+7.5);
+            gc.SetPen(*wxTRANSPARENT_PEN);
+            gc.SetBrush(wxBrush(p.resolved?wxColour(150,150,150):wxColour("#8a5c00")));
+            gc.FillPath(bubble);
+            if(p.count>1){
+                auto number=wxString::Format("%d",p.count);
+                double width,height;gc.GetTextExtent(number,&width,&height);
+                gc.DrawText(number,p.x+20,p.y+9-height/2);
+            }
+            pins.push_back({wxRect(int(sheet.x+p.x),int(sheet.y+p.y),int(p.w),18),p.id});
         }
         gc.PopState();
+        if(commentCard->open()&&commentCard->where()==Where::Page)CallAfter([this]{placeCard();});
     }
     void drawMarks(wxGraphicsContext& gc,const Page& page,double k){
         bool hasCaret=caret&&pageFocus;int pos=source->GetCurrentPos(),a=source->GetSelectionStart(),b=source->GetSelectionEnd();
@@ -1766,13 +2058,153 @@ void closePicker(){
         if(forward)return it==wordStarts.end()?wordStarts.back():*it;
         return it==wordStarts.begin()?wordStarts.front():*std::prev(it);
     }
+    // Offsets a..b of path selected in the source, the line centred. From the Document view the
+    // LaTeX view takes its place; Split keeps both.
+    void showSource(const fs::path& path,int a,int b){
+        endGesture();hideElement();
+        if(file!=path)selectFile(path,false);
+        if(file!=path)return;
+        generated=false;generatedPosition.reset();preferredX.reset();pageFocus=false;caret.reset();inputClip->Hide();
+        if(view==View::Document)mode(View::Latex);
+        a=std::clamp(a,0,source->GetTextLength());b=std::clamp(b,a,source->GetTextLength());
+        source->SetSelection(a,b);
+        int line=source->VisibleFromDocLine(source->LineFromPosition(a));
+        source->SetFirstVisibleLine(std::max(0,line-source->LinesOnScreen()/2));
+        source->SetFocus();canvas->Refresh(false);
+    }
+    std::string textOf(const fs::path& path){
+        if(path==file)return str(source->GetText());
+        auto pending=queuedSources.find(path);
+        return pending!=queuedSources.end()?pending->second:bytes(project->mirror/path);
+    }
+    // The image drawn under a canvas point: its page and item.
+    std::optional<std::pair<size_t,size_t>> imageAt(const wxPoint& pt){
+        auto at=canvas->CalcUnscrolledPosition(pt);
+        for(size_t n=0;n<sheets.size()&&n<pages.size();++n){
+            const auto& sheet=sheets[n];
+            if(at.y<sheet.y||at.y>sheet.y+sheet.h)continue;
+            double x=(at.x-sheet.x)/sheet.scale,y=(at.y-sheet.y)/sheet.scale;
+            for(size_t i=0;i<pages[n].items.size();++i){
+                if(pages[n].items[i].kind!='I')continue;
+                auto box=imageBox(pages[n],i,n);
+                if(x>=box.x0&&x<=box.x1&&y>=box.y0&&y<=box.y1)return std::make_pair(n,i);
+            }
+        }
+        return {};
+    }
+    // The figure environment (or \includegraphics) that drew an image, in the open file first.
+    bool showFigureSource(size_t pageIndex,size_t itemIndex){
+        auto key=figurePathKey(pages[pageIndex].items[itemIndex].image.generic_u8string());
+        int occurrence=0;
+        for(size_t n=0;n<=pageIndex;++n)for(size_t i=0;i<pages[n].items.size();++i){
+            if(n==pageIndex&&i==itemIndex)break;
+            const auto& item=pages[n].items[i];
+            if(item.kind=='I'&&figurePathKey(item.image.generic_u8string())==key)++occurrence;
+        }
+        std::vector<fs::path> order;
+        if(isTex(file))order.push_back(file);
+        for(auto& f:project->files)if(isTex(f)&&f!=file)order.push_back(f);
+        for(auto& f:order){
+            if(auto range=figureInText(textOf(f),pages[pageIndex].items[itemIndex].image.generic_u8string(),occurrence)){
+                showSource(f,range->start,range->end);return true;
+            }
+        }
+        return false;
+    }
+    // Where source offsets a..b of the open file are on the pages: the first line's box.
+    std::optional<PageBox> placeOf(int a,int b){
+        std::optional<PageBox> nearest;int distance=std::numeric_limits<int>::max();
+        for(size_t n=0;n<pages.size();++n){
+            const auto& page=pages[n];
+            std::optional<PageBox> found;double baseline=0;
+            for(const auto& item:page.items){
+                if(item.source.file!=file||(item.kind!='c'&&item.kind!='C'))continue;
+                auto font=page.fonts.find(item.font);if(font==page.fonts.end())continue;
+                auto span=liveSpan(item.source,pageChanges[n]);
+                int s=span.offset,e=span.offset+std::max(1,span.length);
+                double size=font->second.size;
+                PageBox box{n,item.x,item.y-size*.78,item.x+painter->advance(page,item),item.y+size*.22};
+                if(b>a?(e>a&&s<b):(s<=a&&a<e)){
+                    if(!found){found=box;baseline=item.y;}
+                    else if(std::abs(item.y-baseline)<size*.5){
+                        found->x0=std::min(found->x0,box.x0);found->x1=std::max(found->x1,box.x1);
+                        found->y0=std::min(found->y0,box.y0);found->y1=std::max(found->y1,box.y1);
+                    }
+                }else if(!found){
+                    int d=s>=a?s-a:a-e+1;
+                    if(d<distance){distance=d;nearest=box;}
+                }
+            }
+            if(found)return found;
+        }
+        return nearest;
+    }
+    // The pages scrolled to show a box a third of the way down the view.
+    void scrollToBox(const PageBox& box){
+        if(box.page>=sheets.size())return;
+        const auto& sheet=sheets[box.page];
+        auto size=canvas->GetClientSize();
+        int y=int(sheet.y+box.y0*sheet.scale)-size.y/3;
+        int x=int(sheet.x+box.x0*sheet.scale),left=canvas->GetViewStart().x;
+        canvas->Scroll(x<left+16||x>left+size.x-16?std::max(0,x-size.x/2):-1,std::max(0,y));
+    }
+    // A double-click in the source. In the LaTeX view: the Document view at that place, the word
+    // selected on the page. In Split: the place on the pages flashes; the focus stays in the source.
+    void revealFromSource(int pos){
+        if(!showingDoc()||view==View::Document||pages.empty()||sheets.empty())return;
+        int a=source->GetSelectionStart(),b=source->GetSelectionEnd();
+        bool word=a<b&&a<=pos&&pos<=b;
+        std::optional<PageBox> target;bool figure=false;
+        if(auto image=figureAtOffset(str(source->GetText()),pos)){
+            auto key=figurePathKey(*image);
+            for(size_t n=0;n<pages.size()&&!target;++n)for(size_t i=0;i<pages[n].items.size();++i){
+                const auto& item=pages[n].items[i];
+                if(item.kind!='I')continue;
+                auto name=figurePathKey(item.image.generic_u8string());
+                if(name==key||(name.size()>key.size()&&name.compare(name.size()-key.size(),key.size(),key)==0)){
+                    target=imageBox(pages[n],i,n);figure=true;break;
+                }
+            }
+        }
+        if(!target)target=word?placeOf(a,b):placeOf(pos,pos);
+        if(!target)return;
+        if(view==View::Latex){
+            mode(View::Document);
+            scrollToBox(*target);
+            if(!figure){
+                hideElement();generated=false;generatedPosition.reset();preferredX.reset();
+                if(word)selectOnPage(a,b);else selectOnPage(pos,pos);
+                caret=Span{file,word?a:pos,word?b-a:0};pageFocus=true;
+                const auto& sheet=sheets[target->page];
+                auto pt=canvas->CalcScrolledPosition(wxPoint(int(sheet.x+target->x1*sheet.scale),int(sheet.y+target->y1*sheet.scale)));
+                inputClip->Move(pt+wxPoint(4,4));inputClip->Show();ime->SetFocus();
+            }else showFlash(*target);
+            canvas->Refresh(false);
+        }else{
+            scrollToBox(*target);showFlash(*target);
+        }
+    }
+    void showFlash(const PageBox& box){
+        flash=Flash{box,wxGetLocalTimeMillis()};flashTimer.Start(40);canvas->Refresh(false);
+    }
+    void drawFlash(wxGraphicsContext& gc,size_t n,double k){
+        if(!flash||flash->box.page!=n)return;
+        double t=(wxGetLocalTimeMillis()-flash->start).ToDouble(),alpha=t<1100?1:std::max(0.,1-(t-1100)/500);
+        const auto& b=flash->box;double pad=2/k;
+        gc.SetBrush(wxBrush(wxColour(255,190,0,int(115*alpha))));
+        gc.SetPen(wxPen(wxColour(255,170,0,int(204*alpha)),2/k));
+        gc.DrawRoundedRectangle(b.x0-pad,b.y0-pad,b.x1-b.x0+2*pad,b.y1-b.y0+2*pad,3/k);
+    }
     void pageClick(wxMouseEvent& e,bool word){
         endGesture();
         auto pt=canvas->CalcUnscrolledPosition(e.GetPosition());
-        for(const auto& pin:pins)if(pin.rect.Contains(pt)){
-            auto id=pin.id;showComments(true);commentPanel->activate(id);jumpComment(id);return;
-        }
-        if(!project||!showingDoc())return;auto i=mapped(e.GetPosition());if(!i)return;
+        for(const auto& pin:pins)if(pin.rect.Contains(pt)){auto id=pin.id;openThread(id,Where::Page);return;}
+        // A click elsewhere folds the open thread; a new comment's card stays until posted or cancelled.
+        if(commentCard->open()&&!commentCard->composing())commentCard->fold();
+        if(!project||!showingDoc())return;
+        // A double-clicked figure: its LaTeX selected in the source.
+        if(word)if(auto image=imageAt(e.GetPosition());image&&showFigureSource(image->first,image->second))return;
+        auto i=mapped(e.GetPosition());if(!i)return;
         preferredX.reset();
         undoList.reset();
         auto hit=i->glyph;hideElement();auto f=hit.file.lexically_normal();
@@ -1812,6 +2244,11 @@ void closePicker(){
         if(word){selectOnPage(source->WordStartPosition(p,true),source->WordEndPosition(p,true));}
         else{selectOnPage(e.ShiftDown()&&caret?source->GetAnchor():p,p);}
         auto element=elementAt(elements,hit.offset);
+        // The Document view: a double-clicked word, formula or citation shows its LaTeX instead.
+        if(word&&!generated&&view==View::Document){
+            int a=element?element->start:source->GetSelectionStart(),b=element?element->end:source->GetSelectionEnd();
+            showSource(file,a,b);return;
+        }
         if(!generated&&!e.ShiftDown() && element){
             peekElement(*element,e.GetPosition());
             if(element->body==element->start)selectOnPage(element->start,element->end);
@@ -1875,18 +2312,7 @@ void closePicker(){
                     }
                 }
             }
-            else if(key=='C'||key=='X'||key=='V'){
-                if(key=='V'&&figureAction(true))return;
-                wxClipboardLocker lock;if(!lock)return;
-                int a=source->GetSelectionStart(),b=source->GetSelectionEnd();auto text=str(source->GetText());
-                if(key=='V'){
-                    wxTextDataObject data;
-                    if(wxTheClipboard->GetData(data))applyEdit(pagePaste(text,a,b,str(data.GetText())));
-                }else if(a!=b){
-                    auto copy=pageCopy(text,a,b);
-                    if(wxTheClipboard->SetData(new wxTextDataObject(utf(copy)))&&key=='X')applyEdit(pageCut(text,a,b));
-                }
-            }
+            else if(key=='C'||key=='X'||key=='V'){if(!pageClipboard(key))return;}
             else if(key=='Z'||key=='Y'){
                 bool redo=ext||key=='Y';
                 if(!figureUndo(redo)){if(redo)source->Redo();else source->Undo();}
@@ -1928,14 +2354,108 @@ void closePicker(){
         else if(key==WXK_TAB)return;
         else {e.Skip();return;}canvas->Refresh(false);
     }
+    // Copy, cut or paste on the page, with the selection's LaTeX markup. False: a figure was pasted.
+    bool pageClipboard(int key){
+        if(key=='V'&&figureAction(true))return false;
+        wxClipboardLocker lock;if(!lock)return true;
+        int a=source->GetSelectionStart(),b=source->GetSelectionEnd();auto text=str(source->GetText());
+        if(key=='V'){
+            wxTextDataObject data;
+            if(wxTheClipboard->GetData(data))applyEdit(pagePaste(text,a,b,str(data.GetText())));
+        }else if(a!=b){
+            auto copy=pageCopy(text,a,b);
+            if(wxTheClipboard->SetData(new wxTextDataObject(utf(copy)))&&key=='X')applyEdit(pageCut(text,a,b));
+        }
+        return true;
+    }
+    void insertEnvironment(const std::string& name,char kind){
+        endGesture();hideElement();
+        auto text=str(source->GetText());int a=source->GetSelectionStart(),b=source->GetSelectionEnd();
+        applyEdit(pageEnvironment(text,a,b,name,kind,""));
+        if(kind=='f'){
+            auto ranges=findElements(str(source->GetText()));
+            if(auto elem=elementAt(ranges,source->GetCurrentPos())){peekElement(*elem,inputClip->GetPosition());editElement();return;}
+        }
+        ime->SetFocus();
+    }
+    // A figure cropped from its page, with its caption: to the clipboard, or saved as a PNG.
+    void figureImage(std::pair<size_t,size_t> at,bool save){
+        auto path=pages[at.first].items[at.second].image.generic_u8string();
+        FigureQuery query;query.paths={path};query.page=int(at.first)+1;
+        auto box=findFigure(pages,*painter,query);
+        if(!box)box=imageBox(pages[at.first],at.second,at.first);
+        auto image=renderRegion(*painter,pages[box->page],project->mirror,*box,1100);
+        if(save){
+            wxFileDialog dialog(this,"Save figure image",label(project->folder),label(fs::u8path(path).stem())+".png",
+                                "PNG images (*.png)|*.png",wxFD_SAVE|wxFD_OVERWRITE_PROMPT);
+            if(dialog.ShowModal()!=wxID_OK)return;
+            report(image.SaveFile(dialog.GetPath(),wxBITMAP_TYPE_PNG)?"Figure image saved":"Could not save the figure image");
+        }else{
+            wxClipboardLocker lock;
+            if(!!lock&&wxTheClipboard->SetData(new wxBitmapDataObject(wxBitmap(image))))report("Figure image copied");
+        }
+    }
+    // The pages' right-click menu: clipboard, an Insert submenu, Add comment while comments are
+    // shown, the figure's image, and the source of the place.
+    void pageMenu(wxContextMenuEvent& e){
+        if(!project||!showingDoc()||pages.empty())return;
+        auto pt=e.GetPosition()==wxDefaultPosition?inputClip->GetPosition():canvas->ScreenToClient(e.GetPosition());
+        auto image=imageAt(pt);
+        auto hit=mapped(pt);
+        if(hit&&!image){
+            // A right-click away from the selection puts the caret there first, as a click does.
+            int a=source->GetSelectionStart(),b=source->GetSelectionEnd();
+            bool inside=pageFocus&&hit->glyph.file==file&&a<b&&hit->glyph.offset>=a&&hit->glyph.offset<b;
+            if(!inside){wxMouseEvent click(wxEVT_LEFT_DOWN);click.SetPosition(pt);pageClick(click,false);drag=false;}
+        }
+        enum {Cut=3100,Copy,Paste,Reference,Equation,Bullets,Numbers,Comment,CopyFigure,SaveFigure,Source};
+        bool editing=pageFocus&&!generated&&caret&&isTex(file);
+        int a=source->GetSelectionStart(),b=source->GetSelectionEnd();
+        auto text=str(source->GetText());
+        bool equation=editing&&pageEnvironment(text,a,b,"equation",'f',"").has_value();
+        bool list=editing&&pageEnvironment(text,a,b,"itemize",'l',"").has_value();
+        bool reference=editing&&a==b&&canTypeCommand(text,a);
+        wxMenu menu;
+        menu.Append(Cut,"Cut\tCtrl+X")->Enable(editing&&a<b);
+        menu.Append(Copy,"Copy\tCtrl+C")->Enable(pageFocus&&a<b);
+        menu.Append(Paste,"Paste\tCtrl+V")->Enable(editing);
+        menu.AppendSeparator();
+        auto insert=new wxMenu;
+        insert->Append(Reference,"Reference...")->Enable(reference);
+        insert->Append(Equation,"Equation")->Enable(equation);
+        insert->Append(Bullets,"Bulleted list")->Enable(list);
+        insert->Append(Numbers,"Numbered list")->Enable(list);
+        menu.AppendSubMenu(insert,"Insert")->Enable(reference||equation||list);
+        if(commentsShown)menu.Append(Comment,"Add comment\tCtrl+Alt+M")->Enable(!file.empty());
+        if(image){menu.AppendSeparator();menu.Append(CopyFigure,"Copy figure image");menu.Append(SaveFigure,"Save figure image...");}
+        Span where=hit?hit->glyph:Span{};
+        if(!where.file.empty()){menu.AppendSeparator();menu.Append(Source,"Go to source");}
+        int choice=canvas->GetPopupMenuSelectionFromUser(menu,pt);
+        switch(choice){
+        case Cut:pageClipboard('X');break;
+        case Copy:pageClipboard('C');break;
+        case Paste:pageClipboard('V');break;
+        case Reference:
+            endGesture();startPicker();ime->ChangeValue("\\autoref{");ime->SetInsertionPointEnd();fillPicker();return;
+        case Equation:insertEnvironment("equation",'f');return;
+        case Bullets:insertEnvironment("itemize",'l');return;
+        case Numbers:insertEnvironment("enumerate",'l');return;
+        case Comment:startComment();return;
+        case CopyFigure:case SaveFigure:figureImage(*image,choice==SaveFigure);break;
+        case Source:showSource(where.file,where.offset,where.offset);return;
+        default:break;
+        }
+        if(pageFocus)ime->SetFocus();
+        canvas->Refresh(false);
+    }
     void navigate(int direction){
         if(sheets.empty())return;int y=canvas->GetViewStart().y;
         size_t n=0;while(n+1<sheets.size()&&sheets[n+1].y-21<=y)++n;
         n=std::clamp(int(n)+direction,0,int(sheets.size()-1));canvas->Scroll(-1,int(sheets[n].y)-20);
     }
 public:
-    Frame(const fs::path& initial,bool split):wxFrame(nullptr,wxID_ANY,"GOATeX",wxDefaultPosition,{1440,900}){
-        splitMode=split;gitShown=settings.ReadBool("git",true);showMarks=settings.ReadBool("changes",true);
+    Frame(const fs::path& initial,View initialView):wxFrame(nullptr,wxID_ANY,"GOATeX",wxDefaultPosition,{1440,900}){
+        view=initialView;gitShown=settings.ReadBool("git",true);commentsShown=settings.ReadBool("comments",true);showMarks=settings.ReadBool("changes",true);
         settings.Read("ratio",&ratio,.5);
         if(!(ratio>=.15 && ratio<=.85))ratio=.5;
         SetMinSize({760,440});root=panel(this,paper);auto main=new wxBoxSizer(wxVERTICAL);root->SetSizer(main);
@@ -1964,8 +2484,8 @@ public:
             preferredX.reset();
             int delta=(type&wxSTC_MOD_INSERTTEXT)?e.GetLength():-e.GetLength();
             if(!project->entry.empty())pendingChanges.push_back({file,e.GetPosition(),delta});
-            if(comments.hasFile(file)||commentPanel->composing())
-                safely([&]{commentChange(e.GetPosition(),delta);});
+            if(comments.hasFile(file)||commentCard->composing())
+                safely([&]{commentChange(e.GetPosition(),delta);markSource();});
         });
         source->Bind(wxEVT_STC_CHANGE,[this](wxStyledTextEvent&){if(loading||!project||file.empty())return;stopsReady=false;
             if(!dirty&&str(source->GetText())==baseline)return;
@@ -2016,6 +2536,7 @@ public:
         canvas->Bind(wxEVT_LEFT_DCLICK,[this](wxMouseEvent& e){safely([&]{pageClick(e,true);});});
         canvas->Bind(wxEVT_LEFT_UP,[this](wxMouseEvent&){drag=false;});
         canvas->Bind(wxEVT_MOTION,[this](wxMouseEvent& e){
+            if(!e.LeftIsDown())hoverComment(commentAtCanvas(e.GetPosition()),Where::Page);
             if(!drag||!e.LeftIsDown()||!pageFocus)return;
             auto hit=mapped(e.GetPosition());
             if(!hit||hit->glyph.file!=file)return;
@@ -2027,11 +2548,47 @@ public:
                 canvas->Scroll(std::max(0,canvas->GetViewStart().x-e.GetWheelRotation()/3),-1);
             else canvas->Scroll(-1,std::max(0,canvas->GetViewStart().y-e.GetWheelRotation()/3));
         });
-        canvas->Bind(wxEVT_CONTEXT_MENU,[this](wxContextMenuEvent& e){
-            auto pt=canvas->ScreenToClient(e.GetPosition());auto hit=mapped(pt);if(!hit)return;auto where=hit->glyph;
-            wxMenu menu;menu.Append(900,"Go to source");if(canvas->GetPopupMenuSelectionFromUser(menu,pt)==900)safely([&]{
-                mode(true);selectFile(where.file,false);source->GotoPos(where.offset);source->EnsureCaretVisible();source->SetFocus();});
+        canvas->Bind(wxEVT_CONTEXT_MENU,[this](wxContextMenuEvent& e){safely([&]{pageMenu(e);});});
+        canvas->Bind(wxEVT_LEAVE_WINDOW,[this](wxMouseEvent& e){hoverComment({},Where::Page);e.Skip();});
+        source->Bind(wxEVT_MOTION,[this](wxMouseEvent& e){
+            e.Skip();
+            if(e.LeftIsDown()||!commentsShown||!project)return;
+            int margins=source->GetMarginWidth(0)+source->GetMarginWidth(1);
+            std::string id;
+            if(e.GetX()<margins&&e.GetX()>=source->GetMarginWidth(0))
+                id=commentOnLine(source->LineFromPosition(source->PositionFromPoint({margins+4,e.GetY()})));
+            else if(e.GetX()>=margins){
+                int pos=source->PositionFromPointClose(e.GetX(),e.GetY());
+                if(pos>=0)id=commentAtSource(pos);
+            }
+            hoverComment(id,Where::Source);
         });
+        source->Bind(wxEVT_LEAVE_WINDOW,[this](wxMouseEvent& e){hoverComment({},Where::Source);e.Skip();});
+        source->Bind(wxEVT_STC_MARGINCLICK,[this](wxStyledTextEvent& e){
+            if(e.GetMargin()!=1)return;
+            auto id=commentOnLine(source->LineFromPosition(e.GetPosition()));
+            if(!id.empty())openThread(id,Where::Source);
+        });
+        source->Bind(wxEVT_LEFT_DOWN,[this](wxMouseEvent& e){
+            int margin=source->GetMarginWidth(0);
+            bool pin=e.GetX()>=margin&&e.GetX()<margin+source->GetMarginWidth(1);
+            if(!pin&&commentCard->open()&&!commentCard->composing())commentCard->fold();
+            e.Skip();
+        });
+        source->Bind(wxEVT_STC_UPDATEUI,[this](wxStyledTextEvent& e){
+            if(commentCard->open()&&commentCard->where()==Where::Source&&(e.GetUpdated()&(wxSTC_UPDATE_V_SCROLL|wxSTC_UPDATE_CONTENT)))
+                CallAfter([this]{placeCard();});
+            e.Skip();
+        });
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){foldLater();},foldTimer.GetId());
+        source->Bind(wxEVT_LEFT_DCLICK,[this](wxMouseEvent& e){
+            int pos=source->PositionFromPoint(e.GetPosition());e.Skip();
+            CallAfter([this,pos]{safely([&]{revealFromSource(pos);});});
+        });
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){
+            if(!flash||(wxGetLocalTimeMillis()-flash->start).ToDouble()>1650){flash.reset();flashTimer.Stop();}
+            canvas->Refresh(false);
+        },flashTimer.GetId());
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){
             if(!engine||closing||previewPass.runningBibtex||runEntry!=project->entry)return;
             try{publishPages(false);}
@@ -2045,7 +2602,7 @@ public:
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{finished(e);});},Compile);
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{exported(e);});},Export);
         wxAcceleratorEntry keys[]={{wxACCEL_CTRL,'O',CmdOpen},{wxACCEL_CTRL,'S',CmdSave},{wxACCEL_ALT,WXK_RIGHT,NextPage},{wxACCEL_ALT,WXK_LEFT,PrevPage},{wxACCEL_CTRL,'N',CmdNew},{wxACCEL_CTRL|wxACCEL_ALT,'M',CmdComment}};
-        Bind(wxEVT_MENU,[this](wxCommandEvent&){if(project){showComments(true);commentPanel->startNew();}},CmdComment);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{startComment();});},CmdComment);
         SetAcceleratorTable(wxAcceleratorTable(WXSIZEOF(keys),keys));
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{newPaper();});},CmdNew);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{open({});});},CmdOpen);
@@ -2090,9 +2647,11 @@ class App:public wxApp {
 public:
     bool OnInit()override{
         wxInitAllImageHandlers();
-        bool split=argc>1&&wxString(argv[1])=="--split";
-        int folder=split?2:1;
-        auto f=new Frame(argc>folder?pathOf(wxString(argv[folder])):fs::path{},split);
+        // --split or --latex choose the starting view; Document is the default.
+        auto view=Frame::View::Document;int folder=1;
+        if(argc>1&&wxString(argv[1])=="--split"){view=Frame::View::Split;folder=2;}
+        else if(argc>1&&wxString(argv[1])=="--latex"){view=Frame::View::Latex;folder=2;}
+        auto f=new Frame(argc>folder?pathOf(wxString(argv[folder])):fs::path{},view);
         f->Show();return true;
     }
 };
