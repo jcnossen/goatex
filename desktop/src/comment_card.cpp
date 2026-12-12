@@ -126,6 +126,7 @@ struct CommentCard::Impl {
         if (text.empty()) { reply->SetFocus(); return; }
         run([&] {
             model.reply(active, user(), text);
+            reply->ChangeValue("");   // posted: the field starts empty again
             peek = false;
             changed();
             rebuild(true);
