@@ -179,12 +179,13 @@ static struct srv {
   gfile *files; int nfiles, capfiles;
   char runtime[MAX_PATH * 3];        /* TeX's tree (TEXMFCNF's folder): not the project's */
   char cmd[256]; int cmdlen;
+  char why[MAX_PATH * 3 + 64];       /* (no checkpoint holds: which file changed where, read how far) */
   size_t restored;
   struct { char *p; size_t pages; } pool[32]; int npool;   /* blocks of dropped checkpoints, for reuse */
   size_t ck_pages, max_pages;        /* the live checkpoints' pages; at most (GTX_RESIDENT_MB) */
   double freq, last_ck, run_start, ck_ms;
 } *srv;
-/* a checkpoint after a page only once TeX has worked this long since the last one (its cost, ~1 ms,
+/* a checkpoint once TeX has worked this long since the last one, after a page if it can (its cost, ~1 ms,
  * stays small next to TeX's; an edit goes back at most about this much further) */
 #define CK_EVERY_MS 20
 
@@ -299,7 +300,7 @@ int __wrap_fclose(FILE *f) {
 extern boolean __real_open_input(FILE **f_ptr, int filefmt, const_string fopen_mode);
 boolean __wrap_open_input(FILE **f_ptr, int filefmt, const_string fopen_mode) {
   boolean ok = __real_open_input(f_ptr, filefmt, fopen_mode);
-  if (ok && srv) {
+  if (ok && srv && filefmt != kpse_fmt_format) {   /* (a format is opened here too: a binary file) */
     int fi = file_of(*f_ptr);
     if (fi >= 0) {
       gpath *p = &srv->paths[srv->files[fi].path];
@@ -523,6 +524,14 @@ static int choose(int full) {
     if (ok) { best = c; break; }
     if (full) break;
   }
+  if (best < 0 && srv->nck) {   /* (why: the first checkpoint's first changed file) */
+    ckpt *k = &srv->ck[0];
+    for (int i = 0; i < k->nreads; i++)
+      if (d[k->reads[i].path] < k->reads[i].pos) {
+        snprintf(srv->why, sizeof srv->why, " %s %ld %ld", srv->paths[k->reads[i].path].path, d[k->reads[i].path], k->reads[i].pos);
+        break;
+      }
+  }
   sxfree(d);
   return best;
 }
@@ -555,7 +564,12 @@ void gtx_big_switch(void) {
   if (!srv) { gtx_bs_count = 0x3fffffff; return; }
   gtx_bs_count = 1024;
   if (srv->ck_due) { srv->ck_due = 0; checkpoint(); }
-  else if (srv->in_run && input_waiting()) { srv->code = -1; srv->in_run = 0; __builtin_longjmp(srv->jb, 1); }
+  else if (srv->in_run) {
+    if (input_waiting()) { srv->code = -1; srv->in_run = 0; __builtin_longjmp(srv->jb, 1); }
+    /* also within a page, when TeX has worked as long without one: the first page's
+     * \begin{document} (the .aux, fonts) and a slow page are not typeset again */
+    if (srv->ck_pages < srv->max_pages && now_ms() - srv->last_ck >= CK_EVERY_MS) checkpoint();
+  }
 }
 void gtx_resident_shipped(void) {
   if (!srv) return;
@@ -619,7 +633,7 @@ void __wrap_mainbody(void) {
     double t0 = now_ms();
     int c = srv->nck ? choose(strcmp(srv->cmd, "full") == 0) : -1;
     double t1 = now_ms();
-    if (c < 0) { printf("\n@gtx stale\n"); fflush(NULL); ExitProcess(3); }
+    if (c < 0) { printf("\n@gtx stale%s\n", srv->why); fflush(NULL); ExitProcess(3); }
     restore(c);
     desktop_manifest_restored();
     printf("\n@gtx from %d %d %.1f\n", c, srv->ck[c].pages, now_ms() - t0);

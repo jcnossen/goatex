@@ -24,6 +24,7 @@ Document view is the startup default. The page area shows “Loading...” until
 | Application colors and custom controls | [src/theme.h](src/theme.h), [src/widgets.h](src/widgets.h) |
 | Agent connection: local MCP server, stdio bridge, its tools | [src/mcp.cpp](src/mcp.cpp), [src/mcp_frame.inc](src/mcp_frame.inc) |
 | Preamble format: dumped at `\begin{document}`, when to use it | [src/preamble.cpp](src/preamble.cpp), `buildPreamble` in [src/main.cpp](src/main.cpp), `gtx_fmt_dump` in [../engine/c/pdftex0.c](../engine/c/pdftex0.c) |
+| Resident engine: checkpoints inside the body, for long papers (Windows) | [tools/desktop-resident.h](tools/desktop-resident.h), [src/resident.cpp](src/resident.cpp), [src/resident_frame.inc](src/resident_frame.inc) |
 | Opening a file, one window per project, Windows installer | [src/launch.cpp](src/launch.cpp), [tools/windows-installer.nsi](tools/windows-installer.nsi) |
 
 The desktop builds against the parent repository’s engine sources. The build README covers compiling the UI and staging the engine, TeX tree, fonts, BibTeX, starters, PDFium and platform libraries beside the executable. Windows ships with MinGit. Linux targets Ubuntu 24.04 with GTK 3 and uses system Git. [Build and staging instructions](README.md)
@@ -117,8 +118,47 @@ So an engine kept loaded in-process would save at most about 60 ms. It would als
     - TeX done to "up to date": 5–30 ms, reading the last page when the 40 ms page poll hasn't.
     
     The edit-to-"up to date" times above also include up to 150 ms of the test's `build_status` poll, which agents see but users don't.
-  - For long papers the body dominates. The next step there is the web worker's approach: resume from a checkpoint inside the body. That needs `fork()` (as in `build/gtxserve.c`) or a long-lived engine with memory snapshots, neither of which is on Windows yet.
+  - For long papers the body dominates. On Windows the [resident engine](#resident-engine-long-papers) now resumes from a checkpoint inside the body.
   - Set `GOATEX_PREAMBLE=0` to turn the format off.
+
+## Resident engine (long papers)
+
+With the preamble skipped, a pass still typesets the whole body: about 10 ms a page, so 850–950 ms for a generated 88-page paper, whichever page the edit is on. On Windows the preview engine now stays running and goes on from a checkpoint before the edit, as the web worker does.
+
+- **How.** The app starts the engine with `GTX_RESIDENT=1` and its stdin and stdout as pipes. The first pass is a normal one. Then the engine waits for a command instead of exiting. The protocol is in [src/resident.h](src/resident.h); the engine side is [tools/desktop-resident.h](tools/desktop-resident.h).
+  - **Memory.** The link wraps `malloc`, `free`, C++ `new`/`delete`, `fopen`, `fclose`, `_wfopen`'s import slot, `open_input`, `uexit` and `mainbody`. Every allocation goes to one 16 GB region reserved with `MEM_WRITE_WATCH`.
+  - **Checkpoints.** At TeX's main loop (`big_switch`, the hook the wasm build uses), once 20 ms of TeX time have passed since the last checkpoint, the engine saves the pages Windows reports written and the changed pages of the executable's writable sections. It takes the checkpoint right after a page ships when it can, and within a page otherwise. Within a page matters for short papers: `\begin{document}`'s setup (the `.aux`, fonts) sits before page 1, and an edit on page 1 no longer redoes it. That made page 1 of a 2-page article ship 17 ms after `run` instead of 38 ms. A checkpoint costs about 1.3 ms. The first is about 32 MB; 88 pages take about 126 MB in 42 checkpoints. `GTX_RESIDENT_MB` caps it (1536 MB by default).
+  - **Going back.** Restoring copies those pages in place, 3–5 ms. Files TeX had open are kept open while a checkpoint refers to them. They are seeked back; the files it writes are cut back with `_chsize`. The page manifest is cut back to the pages the checkpoint had shipped, and those pages stay as shown.
+  - **Which checkpoint.** The engine compares each file of the project it read with its text as read. The newest checkpoint before the first changed byte, among the files read up to that checkpoint, is used. A figure, the preamble format or another non-text file must be unchanged (size and time). When none holds, the engine prints `@gtx stale` with the file, where it changed and how far the first checkpoint had read it; `GOATEX_TRACE` logs that line. Files TeX writes and reads back (`.aux`, `.toc`, `.out`) don't decide the checkpoint. At the end of a pass, if one of them differs from what TeX read, the engine asks for a rerun from the start (`full`). LaTeX doesn't always say "Rerun" when a resumed pass changed the contents.
+- **In the app** ([src/resident_frame.inc](src/resident_frame.inc), small hooks in `startPass`, `compile`, `finishedPass` and `publishPages` in [src/main.cpp](src/main.cpp)):
+  - An edit sends `run` to the engine; a rerun for references or a bibliography sends `full`.
+  - A thread reads the engine's stdout and posts an event for each line. A timer would add up to 15 ms (Windows' timer resolution), and Windows delivers timer messages only when no other message is waiting: in the typing test, `run` to the first reply took 6–95 ms on an 8 ms timer and 3–5 ms with the thread. Pages are published as the engine reports them (`@gtx page`), not on the 40 ms poll. Pages whose manifest line hasn't changed aren't loaded again.
+  - An edit during a pass sends `stop`: the pass ends within a few milliseconds. The next pass starts once the mirror has the new text, because the engine must not see a file change while it runs.
+  - A new engine is started for another project or main file, for other engine arguments, and when an engine that loaded the preamble format no longer matches the preamble. Once the format is built, a new engine is started that loads it, so its first checkpoint is after the preamble. An engine typesetting the preamble itself would go back to the start for an edit on the first pages.
+  - BibTeX and the PDF export keep their own processes. If the engine exits without being asked (`@gtx stale`, exit 3, means no checkpoint holds), the pass runs again in a new process. After two crashes the app goes back to one process per pass. `GOATEX_RESIDENT=0` turns it off. The engine's resident mode is Windows only; Linux runs a process per pass as before.
+- **Checked.**
+  - **Engine.** On the 88-page paper, every edit gave the same display lists as a fresh run repeated until `.aux`, `.toc` and `.out` were stable. This covered edits at 10, 50, 52 and 90%, a heading (the contents change), an equation number, an edit after a stopped pass, and a preamble edit. The changed page shipped 16–30 ms after `run`; a fresh pass took 760–880 ms. A pass with no change ended in about 45 ms. The first pass is about 10% slower, mostly the checkpoints.
+  - **App.** [tools/review/windows-resident.py](tools/review/windows-resident.py) makes 10 MCP edits spread over the paper, and a heading edit, once with `GOATEX_RESIDENT=0` and once as shipped. Edit to the first page loaded: median 496 → 160 ms (123–166 ms, but 636 ms for the first edit: that pass starts the engine that loads the newly built preamble format). Edit to "up to date": 705 → 508 ms. The pages are the same images both ways, the contents page after the heading edit included. A first version counted the format as a text input, so every edit found it "changed" and restarted the engine; this test caught it.
+  - Of the 140 ms, about 40 ms is edit to save and 45–60 ms is save to the engine command. Both are as before, outside TeX. The rest is TeX from the checkpoint to the changed page, and loading the pages.
+  - **Typing.** The typing script from the MCP session types on a private desktop into a public 2-page article and reads the pixels back. Median per key, installed app (`ce158aa`) → this build:
+    - saved: 58 → 61 ms;
+    - display list written: 251 → 97 ms;
+    - on screen: 341 → 150 ms.
+
+    The app's trace for one key (`GOATEX_TRACE`, which now also logs the engine's page lines and each paint):
+    - edit to save: 22 ms, mostly the deliberate typing pause;
+    - save to `run`: 11 ms;
+    - `run` to page 1 shipped: 22 ms;
+    - shipped to painted: 16 ms, including an 11–13 ms paint.
+
+    That is about 75 ms from the edit to the new page on screen. The script's figure is higher because it captures with `PrintWindow`, which makes the app paint (12 ms) for every sample.
+  - **Short papers.** With the engine resident, the preamble format hardly matters any more: the run resumes after the preamble either way. In `windows-preamble.py`, edit to "up to date" for aps was 209 ms without the format and 202 ms with it; for article, 223 and 226 ms. With checkpoints only after a page, whose first comes before the preamble, it was 721 and 287 ms for aps, and 544 and 232 ms for article. Both starters pass all three checks.
+  - `windows-mcp.py` (8/8), `windows-open.py` (3/3) and `figures-windows.py` (3/3) pass.
+- **Still to do.**
+  - The checkpoint is up to 20 ms of TeX before the edit, a few pages. Pages from the checkpoint to the edit are typeset again, and each is compared by its manifest line.
+  - Typing now spends about as long in the app as in TeX: the typing pause and save (22 ms), save to `run` (11 ms), and the paint (12 ms, the whole canvas).
+  - Edits change the source positions of every later page, so those pages are loaded again even when they look the same.
+  - The Linux engine has no resident mode. It could use `fork()` as `build/gtxserve.c` does.
 
 ## Packaged builds
 

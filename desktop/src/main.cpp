@@ -13,6 +13,7 @@
 #include "mcp.h"
 #include "launch.h"
 #include "preamble.h"
+#include "resident.h"
 #include <wx/config.h>
 #include <wx/fileconf.h>
 #include <wx/filedlg.h>
@@ -29,13 +30,14 @@
 #include <cmath>
 #include <regex>
 #include <chrono>
+#include <sstream>
 #include <tuple>
 #include <wx/mstream.h>
 
 using namespace ui;
 static wxString utf(const std::string& s){return wxString::FromUTF8(s);}
 static std::string str(const wxString& s){return s.ToStdString(wxConvUTF8);}
-enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment };
+enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment, ResidentExit, ResidentLine };
 struct Sheet { double x,y,scale,w,h; };
 struct CommandChoice {std::string name,description;char kind;};
 static const CommandChoice commandCatalog[]={
@@ -57,7 +59,7 @@ class Frame:public wxFrame {
     std::vector<Pin> pins;
     wxString theme;
     std::vector<Page> pages;
-    std::vector<std::string> pageKeys;
+    std::vector<std::string> pageKeys,pageLines;
     // An in-flight run may have replaced only the first few sheets. Each
     // page needs to know which queued source edits it already incorporates.
     std::vector<size_t> pageChanges;
@@ -617,7 +619,7 @@ class Frame:public wxFrame {
         if(!flush()||engine)return;
         if(dir.empty()){wxDirDialog dialog(this,"Open a project folder");if(dialog.ShowModal()!=wxID_OK)return;dir=pathOf(dialog.GetPath());}
         auto next=std::make_unique<Project>(dir);
-        stopPreamble();
+        stopPreamble();stopResident();
         opening=false;
         previewPass={};exportPass={};
         pendingChanges.clear();
@@ -746,8 +748,10 @@ class Frame:public wxFrame {
         }else{
             args.insert(args.end(),{"-progname=pdflatex",fastPass?"-fmt="+label(pass.entry.stem()):wxString("-fmt=pdflatex"),"-no-shell-escape","-interaction=batchmode","-halt-on-error","-no-parse-first-line","-output-directory="+label(state),label(pass.entry.filename())});
         }
+        if(!output&&!pass.runningBibtex&&residentUsable()&&startResident(args,env,state))return;
         std::vector<const wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.wc_str());argv.push_back(nullptr);
         if(!output&&!pass.runningBibtex){
+            stopResident();   // (it holds the manifest open)
             published=0;
             // A new TeX pass does not open its manifest until first shipout.
             // Never expose a previous pass under the new revision.
@@ -791,13 +795,18 @@ class Frame:public wxFrame {
             }
         }
         auto log=bytes(fs::path(base).concat(".log"));
+        // (the resident engine also says when a file it read before, a .toc, changed)
         if(log.find("Rerun to get cross-references right")==std::string::npos&&
            log.find("Rerun to get citations correct")==std::string::npos&&
-           log.find("No file "+pass.entry.stem().u8string()+".toc")==std::string::npos)return false;
+           log.find("No file "+pass.entry.stem().u8string()+".toc")==std::string::npos&&
+           !(!output&&residentRerun))return false;
         ++pass.reruns;
         return true;
     }
     void compile(){
+        if(engine&&residentPass&&!residentStop&&revision!=runRevision&&!previewPass.runningBibtex){
+            residentStop=resident->send("stop");trace("resident stop");
+        }
         if(!project||project->entry.empty()||engine)return;
         for(const auto& [path,content]:queuedSources){
             put(project->mirror/path,content);
@@ -853,20 +862,26 @@ class Frame:public wxFrame {
     void publishPages(bool final){
         std::ifstream manifest(project->state/"pages");
         std::vector<Page> result;
-        std::vector<std::string> keys;
+        std::vector<std::string> keys,texts;
+        std::vector<char> kept;
         size_t lines=0;
         std::string s;
         while(std::getline(manifest,s)){
             if(!final&&manifest.eof())break; // writer has not flushed the newline
             if(lines++<published)continue;
-            result.push_back(Page::load(project->state,s));
+            // A line as the shown page's there (the same display list and source bases,
+            // as the resident engine's kept pages): that page stays.
+            const size_t at=published+result.size();
+            const bool same=at<pages.size()&&at<pageLines.size()&&pageLines[at]==s;
+            result.push_back(same?Page{}:Page::load(project->state,s));kept.push_back(same);
             // The rest of the manifest line holds source offsets, not ink.
-            keys.push_back(s.substr(0,16));
+            keys.push_back(s.substr(0,16));texts.push_back(s);
         }
         if(result.empty())return;
-        trace("read "+std::to_string(result.size())+" page(s)"+(final?" at exit":""));
+        const auto loaded=std::count(kept.begin(),kept.end(),0);
+        if(loaded)trace("read "+std::to_string(loaded)+" page(s)"+(final?" at exit":""));
         if(!runEntry.parent_path().empty()){
-            for(auto& page:result)for(auto& item:page.items){
+            for(size_t i=0;i<result.size();++i)if(!kept[i])for(auto& item:result[i].items){
                 if(!item.source.file.empty())item.source.file=(runEntry.parent_path()/item.source.file).lexically_normal();
                 if(!item.image.empty())item.image=(runEntry.parent_path()/item.image).lexically_normal();
             }
@@ -876,23 +891,28 @@ class Frame:public wxFrame {
         if(count>pages.size()){
             pages.resize(count);pageKeys.resize(count);pageChanges.resize(count);
         }
+        pageLines.resize(pages.size());
         for(size_t i=0;i<result.size();++i,++published){
-            pages[published]=std::move(result[i]);
-            pageKeys[published]=std::move(keys[i]);
+            if(!kept[i])pages[published]=std::move(result[i]);
+            pageKeys[published]=std::move(keys[i]);pageLines[published]=std::move(texts[i]);
             pageChanges[published]=runChangeCount;
         }
         stopsReady=false;
         if(!final)arrangePages();
     }
     void finished(wxProcessEvent& e){
-        pageTimer.Stop();passMs=passWatch.Time();trace("exit "+std::to_string(e.GetExitCode()));
         delete engine;engine=nullptr;pid=0;
+        finishedPass(e.GetExitCode());
+    }
+    // (code -1: the resident engine stopped the pass for a newer edit)
+    void finishedPass(int code){
+        pageTimer.Stop();passMs=passWatch.Time();trace("exit "+std::to_string(code));
         if(pages.empty())canvas->Refresh(false);
         if(closing){if(!exporter&&!preambler)Destroy();return;}
         const bool current=revision==runRevision;
         if(runEntry!=project->entry){if(!dirty)compile();return;}
         if(previewPass.runningBibtex){
-            if(e.GetExitCode()!=0){
+            if(code!=0){
                 previewPass.bibliography.clear();previewPass.runningBibtex=false;
                 if(current)report("BibTeX failed. Check bibliography keys and files.");
                 else if(!dirty)compile();
@@ -900,14 +920,15 @@ class Frame:public wxFrame {
             }
             if(!current){if(!dirty)compile();return;}
         }
-        if(fastPass&&e.GetExitCode()!=0&&fastPassBroke()){
+        if(code==-1){if(!dirty)compile();return;}
+        if(fastPass&&code!=0&&fastPassBroke()){
             // Never again for this preamble: typeset it in full.
             auto pre=preambleOf(runEntry);if(pre.usable)preamble::reject(pre.dir,pre.text,pre.stamp);
             if(current)startPass(false);else if(!dirty)compile();
             return;
         }
-        if(!current && e.GetExitCode()!=0){if(!dirty)compile();return;}
-        if(e.GetExitCode()!=0){stat->SetLabel("preview failed");std::ifstream log(project->state/(project->entry.stem().u8string()+".log"));
+        if(!current && code!=0){if(!dirty)compile();return;}
+        if(code!=0){stat->SetLabel("preview failed");std::ifstream log(project->state/(project->entry.stem().u8string()+".log"));
             std::string msg;while(std::getline(log,msg))if(!msg.empty()&&msg[0]=='!'){report(utf(msg));break;}ribbon->Layout();return;}
         publishPages(true);
         if(current&&needsPass(false)){trace("rerun");arrangePages();startPass(false);return;}
@@ -917,7 +938,7 @@ class Frame:public wxFrame {
             return;
         }
         pendingChanges.erase(pendingChanges.begin(),pendingChanges.begin()+runChangeCount);
-        pages.resize(published);pageKeys.resize(published);pageChanges.assign(published,0);
+        pages.resize(published);pageKeys.resize(published);pageLines.resize(published);pageChanges.assign(published,0);
         valid=current;stopsReady=false;
         // Edits after this frame started are still needed to rebase clicks.
         if(!current){arrangePages();if(!dirty)compile();return;}
@@ -976,6 +997,7 @@ class Frame:public wxFrame {
             return;
         }
         canvas->PrepareDC(dc);
+        wxStopWatch painting;
         std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));if(!gc||!painter)return;
         if(pageFocus && valid)prepareStops();
         int top=canvas->GetViewStart().y,bottom=top+canvas->GetClientSize().y;
@@ -997,6 +1019,7 @@ class Frame:public wxFrame {
             }
             gc->PopState();
         }
+        gc.reset();trace("painted in "+std::to_string(painting.Time())+" ms");
     }
     void drawComments(wxGraphicsContext& gc,const Page& page,const Sheet& sheet){
         if(!comments.hasFile(file))return;
@@ -2057,6 +2080,7 @@ void closePicker(){
     }
 #endif
 #include "mcp_frame.inc"
+#include "resident_frame.inc"
 public:
     Frame(const fs::path& initial,bool split):wxFrame(nullptr,wxID_ANY,"GOATeX",wxDefaultPosition,{1440,900}){
         splitMode=split;gitShown=settings.ReadBool("git",true);showMarks=settings.ReadBool("changes",true);
@@ -2169,6 +2193,8 @@ public:
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{finished(e);});},Compile);
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{exported(e);});},Export);
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{preambleBuilt(e);});},Preamble);
+        Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{residentExited(e);});},ResidentExit);
+        Bind(wxEVT_THREAD,[this](wxThreadEvent&){safely([&]{pollResident();});},ResidentLine);
         wxAcceleratorEntry keys[]={{wxACCEL_CTRL,'O',CmdOpen},{wxACCEL_CTRL,'S',CmdSave},{wxACCEL_ALT,WXK_RIGHT,NextPage},{wxACCEL_ALT,WXK_LEFT,PrevPage},{wxACCEL_CTRL,'N',CmdNew},{wxACCEL_CTRL|wxACCEL_ALT,'M',CmdComment}};
         Bind(wxEVT_MENU,[this](wxCommandEvent&){if(project){showComments(true);commentPanel->startNew();}},CmdComment);
         SetAcceleratorTable(wxAcceleratorTable(WXSIZEOF(keys),keys));
@@ -2179,6 +2205,7 @@ public:
         Bind(wxEVT_CLOSE_WINDOW,[this](wxCloseEvent& e){
             if(!flush()&&e.CanVeto()&&wxMessageBox("Discard the conflicting edit?","GOATeX",wxYES_NO|wxNO_DEFAULT,this)!=wxYES){e.Veto();return;}
             agentServer.stop();
+            stopResident();
             if((engine||exporter||preambler)&&e.CanVeto()){closing=true;if(pid)wxProcess::Kill(pid,wxSIGKILL);if(exportPid)wxProcess::Kill(exportPid,wxSIGKILL);if(preamblePid)wxProcess::Kill(preamblePid,wxSIGKILL);e.Veto();return;}e.Skip();
         });
         watch.Start(3000);layout();
