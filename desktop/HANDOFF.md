@@ -79,7 +79,8 @@ python tools/review/windows-project.py dist/windows-x64 /path/to/paper --pages 1
   - Opening `notes.tex` through the `GOATeX.tex` type started the installed app on its folder, and a second file went to the same window.
   - A plain double-click showed Windows' "How do you want to open this?" chooser.
   - The silent uninstall removed every file and key, and the `.tex` keys were back exactly as before.
-- **Open.** The installer packages whatever the staged folder holds. A release needs a dist with MinGit (`git/`) and PDFium beside the app, and a current Windows engine. The test dist had neither and used the Dec 4 engine. The installer isn't signed, so SmartScreen will warn about it.
+- **PDFium.** It was then staged from the `pypdfium2==5.15.2` win_amd64 wheel (PDFium 159.0.8149, no JavaScript or XFA) with `tools/stage-pdf-figures.py`. `figures-windows.py` passed 3/3 on the staged folder and again on the copy installed from the rebuilt installer.
+- **Open.** The installer packages whatever the staged folder holds. A release needs MinGit (`git/`) beside the app and a current Windows engine. The test dist had no MinGit and used the Dec 4 engine. The installer isn't signed, so SmartScreen will warn about it.
 
 ## Rendering performance
 
