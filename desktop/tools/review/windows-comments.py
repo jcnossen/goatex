@@ -273,6 +273,8 @@ def create(ed, mode):
         press_in_card(ed, "Reply")
     thread(ed, root_id=root_id)
     until(lambda: in_card(ed, DELETE_REPLY))
+    # A posted reply leaves the field empty for the next one.
+    until(lambda: (edits := card_edits(ed)) and gui.caption(edits[-1]) == "")
     grab(ed.frame, gui.output / f"{gui.case}-thread.png")
     return root_id
 
