@@ -80,7 +80,7 @@ python tools/review/windows-project.py dist/windows-x64 /path/to/paper --pages 1
   - A plain double-click showed Windows' "How do you want to open this?" chooser.
   - The silent uninstall removed every file and key, and the `.tex` keys were back exactly as before.
 - **PDFium.** It was then staged from the `pypdfium2==5.15.2` win_amd64 wheel (PDFium 159.0.8149, no JavaScript or XFA) with `tools/stage-pdf-figures.py`. `figures-windows.py` passed 3/3 on the staged folder and again on the copy installed from the rebuilt installer.
-- **Open.** The installer packages whatever the staged folder holds. A release needs MinGit (`git/`) beside the app and a current Windows engine. The test dist had no MinGit and used the Dec 4 engine. The installer isn't signed, so SmartScreen will warn about it.
+- **Open.** The installer packages whatever the staged folder holds. A release needs MinGit (`git/`) beside the app. The test dist has none, and uses the system Git. Its engine, PDF exporter and BibTeX came from a Windows build of the current engine sources made on 12 December with `tools/link-engine.sh`. With those, the MCP, opening and figures tests passed and a PDF export worked, and the MCP suite passed again on the installed copy. The installer isn't signed, so SmartScreen will warn about it.
 
 ## Rendering performance
 
