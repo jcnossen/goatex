@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <set>
 #include <system_error>
 #include <vector>
 
@@ -36,9 +37,22 @@ fs::path resolved(const fs::path& p) {
     auto c = fs::weakly_canonical(p, ec);
     return ec ? p.lexically_normal() : c;
 }
-bool within(const fs::path& base, const fs::path& p) {
-    auto rel = p.lexically_relative(base);
-    return !rel.empty() && *rel.begin() != "..";
+// A path as compared: on Windows names ignore case (TeX's recorder file says
+// "c:/Users/..." where the app has "C:\Users\...").
+std::string keyOf(const fs::path& p) {
+    auto s = generic(p);
+#ifdef _WIN32
+    for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+#endif
+    return s;
+}
+bool same(const fs::path& a, const fs::path& b) { return keyOf(a) == keyOf(b); }
+// p's path below base, if p lies in base.
+std::optional<std::string> below(const fs::path& base, const fs::path& p) {
+    auto b = keyOf(base), k = keyOf(p);
+    if (!b.empty() && b.back() != '/') b += '/';
+    if (k.size() <= b.size() || k.compare(0, b.size(), b) != 0) return std::nullopt;
+    return generic(p).substr(b.size());
 }
 void inflate(const fs::path& format) {
     auto plain = fs::path(format).concat(".plain");
@@ -157,6 +171,7 @@ bool record(const fs::path& dir, const fs::path& root, const fs::path& runtime, 
     const auto base = resolved(root), tree = resolved(runtime), mainFile = resolved(root / entry.filename());
     fs::path pwd = root;
     std::vector<std::pair<std::string, std::string>> inputs;
+    std::set<std::string> seen;
     std::string line;
     while (std::getline(fls, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -168,15 +183,16 @@ bool record(const fs::path& dir, const fs::path& root, const fs::path& runtime, 
         auto full = resolved(path.is_absolute() ? path : pwd / path);
         if (kind == "OUTPUT") {
             auto name = full.filename().u8string();
-            if (resolved(full.parent_path()) == resolved(dir) &&
+            if (same(full.parent_path(), resolved(dir)) &&
                 (name == stem + ".fmt" || name == stem + ".log" || name == stem + ".fls")) continue;
             reject(dir, preamble, stamp);
             return false;
         }
-        if (kind != "INPUT" || within(tree, full) || full == mainFile) continue;
+        if (kind != "INPUT" || below(tree, full) || same(full, mainFile) || !seen.insert(keyOf(full)).second) continue;
         auto hash = hashOf(full);
         if (hash.empty()) { reject(dir, preamble, stamp); return false; }
-        inputs.emplace_back(hash, within(base, full) ? generic(full.lexically_relative(base)) : generic(full));
+        auto inside = below(base, full);
+        inputs.emplace_back(hash, inside ? *inside : generic(full));
     }
     // TeX writes formats compressed and reads them either way. Loading one that
     // is not compressed saves about a hundred milliseconds a pass.

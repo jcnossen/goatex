@@ -129,6 +129,14 @@ class Frame:public wxFrame {
     wxProcess* preambler=nullptr; long preamblePid=0;
     fs::path preambleEntry,preambleDir; std::string preambleText,preambleStamp;
     bool fastPass=false;
+    // GOATEX_TRACE=<file>: a line per step from an edit to the page, with milliseconds since start.
+    void trace(const std::string& what){
+        static FILE* out=[]{wxString v;return wxGetEnv("GOATEX_TRACE",&v)&&!v.empty()?wxFopen(v,"w"):nullptr;}();
+        if(!out)return;
+        static auto start=std::chrono::steady_clock::now();
+        auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        fprintf(out,"%.1f %s\n",ms,what.c_str());fflush(out);
+    }
     wxStopWatch passWatch; long passMs=0;
     struct TypesetPass {
         fs::path entry;
@@ -561,7 +569,7 @@ class Frame:public wxFrame {
         try{
             finishCommentErase();
             if(!dirty){if(comments.dirty())saveComments();return true;}
-            auto content=str(source->GetText());project->save(file,baseline,content);
+            trace("save");auto content=str(source->GetText());project->save(file,baseline,content);
             queuedSources[file]=content;
             baseline=std::move(content);saveRetries=0;dirty=false;source->SetSavePoint();report("saved");
             gitTimer.StartOnce(700);if(!project->entry.empty())compile();
@@ -746,7 +754,9 @@ class Frame:public wxFrame {
             fs::remove(state/"pages");
         }
         auto proc=std::make_unique<wxProcess>(this,output?Export:Compile);
+        trace("spawn "+exe.filename().u8string()+(fastPass?" (preamble format)":""));
         long child=wxExecute(argv.data(),wxEXEC_ASYNC|wxEXEC_HIDE_CONSOLE,proc.get(),&env);
+        trace("spawned");
         if(child<=0)throw std::runtime_error("Could not start "+exe.filename().u8string());
         (output?exportPid:pid)=child;
         (output?exporter:engine)=proc.release();
@@ -854,6 +864,7 @@ class Frame:public wxFrame {
             keys.push_back(s.substr(0,16));
         }
         if(result.empty())return;
+        trace("read "+std::to_string(result.size())+" page(s)"+(final?" at exit":""));
         if(!runEntry.parent_path().empty()){
             for(auto& page:result)for(auto& item:page.items){
                 if(!item.source.file.empty())item.source.file=(runEntry.parent_path()/item.source.file).lexically_normal();
@@ -874,7 +885,7 @@ class Frame:public wxFrame {
         if(!final)arrangePages();
     }
     void finished(wxProcessEvent& e){
-        pageTimer.Stop();passMs=passWatch.Time();
+        pageTimer.Stop();passMs=passWatch.Time();trace("exit "+std::to_string(e.GetExitCode()));
         delete engine;engine=nullptr;pid=0;
         if(pages.empty())canvas->Refresh(false);
         if(closing){if(!exporter&&!preambler)Destroy();return;}
@@ -899,7 +910,7 @@ class Frame:public wxFrame {
         if(e.GetExitCode()!=0){stat->SetLabel("preview failed");std::ifstream log(project->state/(project->entry.stem().u8string()+".log"));
             std::string msg;while(std::getline(log,msg))if(!msg.empty()&&msg[0]=='!'){report(utf(msg));break;}ribbon->Layout();return;}
         publishPages(true);
-        if(current&&needsPass(false)){arrangePages();startPass(false);return;}
+        if(current&&needsPass(false)){trace("rerun");arrangePages();startPass(false);return;}
         if(!published){
             if(!current&&!dirty)compile();
             else if(current)report("Waiting for a complete page");
@@ -911,6 +922,7 @@ class Frame:public wxFrame {
         // Edits after this frame started are still needed to rebase clicks.
         if(!current){arrangePages();if(!dirty)compile();return;}
         stat->SetLabel(wxString::Format("%zu page%s",pages.size(),pages.size()==1?"":"s"));ribbon->Layout();arrangePages();compare();
+        trace("up to date");
         safely([&]{buildPreamble();});
     }
     void exportPdf(){
@@ -2082,7 +2094,7 @@ public:
         source->Bind(wxEVT_STC_CHANGE,[this](wxStyledTextEvent&){if(loading||!project||file.empty())return;stopsReady=false;
             if(!dirty&&str(source->GetText())==baseline)return;
             if(!dirty)typingBurst.Start();
-            ++revision;saveRetries=0;dirty=true;valid=false;report("editing...");
+            ++revision;saveRetries=0;dirty=true;valid=false;report("editing...");trace("edit");
             // A short pause produces a frame promptly. Continuous typing also
             // produces frames, without starting a native process for every key.
             saveTimer.StartOnce(std::clamp(90-int(typingBurst.Time()),1,24));
