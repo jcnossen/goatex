@@ -7,6 +7,9 @@
 
 using namespace ui;
 
+// A path as Windows writes it (label() gives forward slashes).
+static wxString shown(fs::path p) { return wxString::FromUTF8(p.make_preferred().u8string()); }
+
 // The starters (templates/catalog.tsv: key, title, note), each card its first page
 // (templates/<key>/preview.png, tools/template-previews.py) with its title and note.
 class TemplateGallery : public wxScrolledWindow {
@@ -173,7 +176,7 @@ private:
         dc.DrawText(wxControl::Ellipsize(label(f.filename()), dc, wxELLIPSIZE_END, r.width - 20), r.x + 10, r.y + 6);
         dc.SetFont(font(11));
         dc.SetTextForeground(muted);
-        dc.DrawText(wxControl::Ellipsize(label(fs::path(f).make_preferred().parent_path()), dc, wxELLIPSIZE_START, r.width - 20), r.x + 10, r.y + 25);
+        dc.DrawText(wxControl::Ellipsize(shown(f.parent_path()), dc, wxELLIPSIZE_START, r.width - 20), r.x + 10, r.y + 25);
     }
     wxCoord OnMeasureItem(size_t) const override { return 48; }
     void OnDrawBackground(wxDC& dc, const wxRect& r, size_t n) const override {
@@ -183,7 +186,7 @@ private:
     }
 };
 
-StartPage::StartPage(wxWindow* parent, const fs::path& templates, const fs::path& logo, Actions a)
+StartScreen::StartScreen(wxWindow* parent, const fs::path& templates, const fs::path& logo, Actions a)
     : wxPanel(parent, wxID_ANY), actions(std::move(a)) {
     SetBackgroundColour(card);
     auto row = new wxBoxSizer(wxHORIZONTAL);
@@ -218,7 +221,8 @@ StartPage::StartPage(wxWindow* parent, const fs::path& templates, const fs::path
     clone->SetToolTip("Clone a Git repository into a new folder and open it");
     s->Add(clone, 0, wxLEFT, 24);
     s->AddSpacer(28);
-    s->Add(text(side, "RECENT", 12, true, muted), 0, wxLEFT, 26);
+    recentTitle = text(side, "RECENT", 12, true, muted);
+    s->Add(recentTitle, 0, wxLEFT, 26);
     s->AddSpacer(6);
     recents = new RecentList(side);
     recents->open = [this](const fs::path& f) { if (actions.open) actions.open(f); };
@@ -247,7 +251,7 @@ StartPage::StartPage(wxWindow* parent, const fs::path& templates, const fs::path
     form->Add(location, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
     auto browse = new Button(this, "Browse...", 82, [this] {
         wxDirDialog dialog(this, "Create the paper in", location->GetValue(), wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
-        if (dialog.ShowModal() == wxID_OK) { location->ChangeValue(dialog.GetPath()); error->SetLabel(""); }
+        if (dialog.ShowModal() == wxID_OK) { location->ChangeValue(dialog.GetPath()); setError(""); }
     });
     form->Add(browse, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 14);
     auto createButton = new Button(this, "Create paper", 116, [this] { create(); }, 0, true);
@@ -255,7 +259,8 @@ StartPage::StartPage(wxWindow* parent, const fs::path& templates, const fs::path
     main->Add(form, 0, wxEXPAND | wxLEFT | wxRIGHT, 32);
     error = text(this, "", 12, false, wxColour(196, 52, 46));
     main->Add(error, 0, wxLEFT | wxRIGHT | wxTOP, 32);
-    main->AddSpacer(6);
+    error->Hide();   // (shown with a message, between the form and the gallery)
+    main->AddSpacer(14);
     gallery = new TemplateGallery(this, templates);
     gallery->SetName("Templates");
     gallery->activate = [this] { create(); };
@@ -263,7 +268,7 @@ StartPage::StartPage(wxWindow* parent, const fs::path& templates, const fs::path
     row->Add(main, 1, wxEXPAND);
 
     for (auto field : {name, location}) {
-        field->Bind(wxEVT_TEXT, [this](wxCommandEvent& e) { error->SetLabel(""); e.Skip(); });
+        field->Bind(wxEVT_TEXT, [this](wxCommandEvent& e) { setError(""); e.Skip(); });
         field->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent&) { create(); });
     }
     Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
@@ -272,14 +277,15 @@ StartPage::StartPage(wxWindow* parent, const fs::path& templates, const fs::path
     });
 }
 
-void StartPage::show(const std::vector<fs::path>& recent, const fs::path& where, const wxString& back, const wxString& version) {
+void StartScreen::show(const std::vector<fs::path>& recent, const fs::path& where, const wxString& back, const wxString& version) {
     recents->set(recent);
-    location->ChangeValue(label(fs::path(where).make_preferred()));
+    recentTitle->Show(!recent.empty());
+    location->ChangeValue(shown(where));
     // (a name no folder there has yet)
     wxString base = "Untitled paper", candidate = base;
     for (int n = 2; n < 100 && fs::exists(where / pathOf(candidate)); ++n) candidate = wxString::Format("%s %d", base, n);
     name->ChangeValue(candidate);
-    error->SetLabel("");
+    setError("");
     versionText->SetLabel(version);
     backButton->SetLabel(back.empty() ? wxString("Back") : wxString::FromUTF8("\xE2\x86\x90  Back to ") + back);
     backButton->Show(!back.empty());
@@ -287,9 +293,9 @@ void StartPage::show(const std::vector<fs::path>& recent, const fs::path& where,
     Layout();
 }
 
-void StartPage::focusName() { name->SetFocus(); name->SelectAll(); }
+void StartScreen::focusName() { name->SetFocus(); name->SelectAll(); }
 
-void StartPage::create() {
+void StartScreen::create() {
     try {
         auto value = name->GetValue().Trim().Trim(false);
         if (value.empty() || value == "." || value == ".." || value.find_first_of("\\/:*?\"<>|") != wxString::npos)
@@ -310,7 +316,14 @@ void StartPage::create() {
         for (const auto& [file, data] : contents) put(target / file, data);
         if (actions.open) actions.open(target);
     } catch (const std::exception& e) {
-        error->SetLabel(wxString::FromUTF8(e.what()));
+        setError(wxString::FromUTF8(e.what()));
         Layout();
     }
+}
+
+void StartScreen::setError(const wxString& message) {
+    if (message == error->GetLabel() && error->IsShown() == !message.empty()) return;
+    error->SetLabel(message);
+    error->Show(!message.empty());
+    Layout();
 }

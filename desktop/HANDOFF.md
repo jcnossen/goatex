@@ -10,7 +10,11 @@ The wxWidgets app lives in `desktop/` alongside the web editor in `app/`. Extrac
 .\goatex-desktop.exe path\to\paper
 ```
 
-Document view is the startup default. The page area shows “Loading...” until TeX publishes the first sheet. Split is available on the ribbon and through `--split`. Both views have a vertical scrollbar. Theme offers System, Light and Dark. The Windows System setting follows the user’s app color preference. The typeset paper keeps its print colors.
+Launched without a file or folder, and not from a folder with a top-level TeX file, the app does not reopen the last paper. It shows the start page: a gallery of the templates, each drawn from its first page (`assets/templates/<key>/preview.png`, rendered by [tools/template-previews.py](tools/template-previews.py)), the new paper’s name and folder, the recent papers (settings `recent`), Open folder and Open repository. File > New paper and the ribbon’s New paper show the same page, with a Back button (or Escape) to the open paper. In the gallery, Home, End and the arrows choose a template and Enter creates the paper; the gallery window’s text is the chosen template’s title, which the GUI tests read. The class is `StartScreen` in [src/start_page.cpp](src/start_page.cpp), since the Win32 `StartPage()` hides that name.
+
+The menu bar has File (New paper, Open folder, Open repository, Open recent, Save, Export PDF, Close paper, Exit), View (Document or Split, Comments, Changes, Git panel, Theme) and Help (Check for updates, GOATeX on GitHub, About). The About box shows the version that `tools/build-windows-ui.sh` stamps from `git describe` (`GOATEX_VERSION`, “dev” otherwise).
+
+Document view is the startup default. While a paper opens and until TeX publishes the first sheet, the page area shows a blank sheet with “Opening...” or “Typesetting <paper>...”. Split is available on the ribbon and through `--split`. Both views have a vertical scrollbar. Theme offers System, Light and Dark. The Windows System setting follows the user’s app color preference. The typeset paper keeps its print colors.
 
 ## Where to work
 
@@ -21,6 +25,7 @@ Document view is the startup default. The page area shows “Loading...” until
 | Source editing rules and LaTeX elements | [src/edit.cpp](src/edit.cpp), [src/elements.cpp](src/elements.cpp) |
 | Git, working copies and remote operations | [src/project.cpp](src/project.cpp), [src/remote.cpp](src/remote.cpp) |
 | Comments, anchor mapping and the thread pane | [src/comments.cpp](src/comments.cpp), [src/comment_panel.cpp](src/comment_panel.cpp), [web reference](../app/comments.js) |
+| Start page (template gallery, recent papers) and the menu bar | [src/start_page.cpp](src/start_page.cpp), `showStart` and `menus` in [src/main.cpp](src/main.cpp) |
 | Application colors and custom controls | [src/theme.h](src/theme.h), [src/widgets.h](src/widgets.h) |
 | Agent connection: local MCP server, stdio bridge, its tools | [src/mcp.cpp](src/mcp.cpp), [src/mcp_frame.inc](src/mcp_frame.inc) |
 | Preamble format: dumped at `\begin{document}`, when to use it | [src/preamble.cpp](src/preamble.cpp), `buildPreamble` in [src/main.cpp](src/main.cpp), `gtx_fmt_dump` in [../engine/c/pdftex0.c](../engine/c/pdftex0.c) |

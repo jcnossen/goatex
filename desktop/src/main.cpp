@@ -165,7 +165,7 @@ class Frame:public wxFrame {
     } previewPass,exportPass;
     wxPanel *root,*left,*right,*editorPane,*previewPane,*ribbon;
     // The start page (a new paper, the recent ones) in place of the ribbon and the workspace.
-    StartPage* startPage=nullptr;wxWindow* ribbonRule=nullptr;wxSizer* mainSizer=nullptr;bool starting=false;
+    StartScreen* startPage=nullptr;wxWindow* ribbonRule=nullptr;wxSizer* mainSizer=nullptr;bool starting=false;
     wxMenu *recentMenu=nullptr,*viewMenu=nullptr;
     wxTimer idleTimer{this,IdleTimer};std::function<void()> whenIdle;
     wxSplitterWindow* middle;
@@ -664,12 +664,12 @@ class Frame:public wxFrame {
         if(project&&project->folder.parent_path()!=bin/"examples")return project->folder.parent_path();
         return pathOf(wxStandardPaths::Get().GetDocumentsDir());
     }
-    void showStart(bool on){
+    void showStart(bool on,bool offerBack=true){
         if(on){endGesture();hideElement();}
         starting=on;
         mainSizer->Show(ribbon,!on);mainSizer->Show(ribbonRule,!on);mainSizer->Show(body,!on);mainSizer->Show(startPage,on);
         if(on){
-            startPage->show(recentFolders(),paperParent(),project?label(project->folder.filename()):wxString(),"Version " GOATEX_VERSION);
+            startPage->show(recentFolders(),paperParent(),project&&offerBack?label(project->folder.filename()):wxString(),"Version " GOATEX_VERSION);
             SetTitle("GOATeX");
         }else if(project)SetTitle("GOATeX - "+label(project->folder.filename()));
         root->Layout();
@@ -742,7 +742,7 @@ class Frame:public wxFrame {
         SetMenuBar(bar);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{clonePaper();});},CmdClone);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{exportPdf();});},CmdExport);
-        Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{if(flush())showStart(true);});},CmdClose);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{if(flush())showStart(true,false);});},CmdClose);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){Close();},wxID_EXIT);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(false);},CmdDocView);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(true);},CmdSplitView);
@@ -788,7 +788,9 @@ class Frame:public wxFrame {
         centred(text(&dialog,"A LaTeX editor that typesets as you type.",13),14);
         centred(text(&dialog,wxString::FromUTF8("pdfTeX (TeX Live 2026)  \xC2\xB7  PDFium  \xC2\xB7  ")+wxString(wxVERSION_STRING),12,false,muted),10);
         auto link=new wxHyperlinkCtrl(&dialog,wxID_ANY,"github.com/jcnossen/goatex","https://github.com/jcnossen/goatex");
-        link->SetFont(font(13));centred(link,18);
+        link->SetFont(font(13));link->SetBackgroundColour(card);
+        link->SetNormalColour(accent);link->SetVisitedColour(accent);link->SetHoverColour(accent);
+        centred(link,18);
         auto buttons=new wxBoxSizer(wxHORIZONTAL);
         auto licenses=new Button(&dialog,"Licenses",90,[this]{wxLaunchDefaultApplication(label(bin/"licenses"));});
         auto done=new Button(&dialog,"Close",90,[&dialog]{dialog.EndModal(wxID_OK);},0,true);
@@ -1182,8 +1184,8 @@ class Frame:public wxFrame {
             // Before the first page: a blank sheet where it will be, saying what is happening.
             auto area=canvas->GetClientSize();
             double w=std::max(120,std::min(area.x-44,760)),h=w*1.294,x=(area.x-w)/2,y=20;
-            std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
-            if(gc){
+            // (the context is gone before the text: it would paint over what the DC draws)
+            if(std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::Create(dc)}){
                 gc->SetPen(*wxTRANSPARENT_PEN);
                 for(int d=3;d>=1;--d){gc->SetBrush(wxBrush(wxColour(0,0,0,7)));gc->DrawRectangle(x-d,y-d+1,w+2*d,h+2*d);}
                 gc->SetBrush(*wxWHITE_BRUSH);gc->DrawRectangle(x,y,w,h);
@@ -1193,9 +1195,10 @@ class Frame:public wxFrame {
                 bar(.30,.16,.40,.028);bar(.38,.215,.24,.016);
                 for(int p=0;p<3;++p)for(int l=0;l<5;++l)bar(.14,.30+p*.17+l*.028,l==4?.42:.72,.012);
             }
-            dc.SetFont(font(15));dc.SetTextForeground(muted);
+            // (below the paragraphs, on the white sheet in either theme)
+            dc.SetFont(font(15));dc.SetTextForeground(wxColour("#86868b"));
             wxString what=opening?wxString("Opening..."):project?"Typesetting "+label(project->folder.filename())+"...":wxString("Typesetting...");
-            dc.DrawLabel(what,wxRect(int(x),int(y+h*.84),int(w),30),wxALIGN_CENTER);
+            dc.DrawLabel(what,wxRect(int(x),int(y+w*.82),int(w),30),wxALIGN_CENTER);
             return;
         }
         canvas->PrepareDC(dc);
@@ -2423,7 +2426,10 @@ void closePicker(){
 #ifdef __WXMSW__
     WXLRESULT MSWWindowProc(WXUINT message,WXWPARAM wParam,WXLPARAM lParam)override{
         if(auto path=handOffMessage(message,(long long)lParam))return takeHandOff(*path)?1:0;
-        return wxFrame::MSWWindowProc(message,wParam,lParam);
+        LRESULT drawn;if(ui::menuBar(GetHWND(),message,lParam,drawn))return drawn;
+        auto result=wxFrame::MSWWindowProc(message,wParam,lParam);
+        ui::menuBarLine(GetHWND(),message);
+        return result;
     }
 #endif
 #include "mcp_frame.inc"
@@ -2435,7 +2441,7 @@ public:
         SetMinSize({760,440});root=panel(this,paper);auto main=new wxBoxSizer(wxVERTICAL);root->SetSizer(main);
         setWindowIcons();toolbar(main);workspace(main);trace("widgets");
         mainSizer=main;
-        startPage=new StartPage(root,bin/"templates",bin/"goat.png",{
+        startPage=new StartScreen(root,bin/"templates",bin/"goat.png",{
             [this](const fs::path& f){safely([&]{openWhenIdle(f);});},
             [this]{wxDirDialog dialog(this,"Open a paper's folder");if(dialog.ShowModal()==wxID_OK)safely([&]{openWhenIdle(pathOf(dialog.GetPath()));});},
             [this]{safely([&]{clonePaper();});},
