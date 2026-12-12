@@ -1,5 +1,4 @@
 #include "project.h"
-#include "templates.h"
 #include "remote.h"
 #include "elements.h"
 #include "edit.h"
@@ -13,6 +12,8 @@
 #include "mcp.h"
 #include "launch.h"
 #include "preamble.h"
+#include "start_page.h"
+#include <wx/hyperlink.h>
 #include <wx/config.h>
 #include <wx/fileconf.h>
 #include <wx/filedlg.h>
@@ -35,7 +36,12 @@
 using namespace ui;
 static wxString utf(const std::string& s){return wxString::FromUTF8(s);}
 static std::string str(const wxString& s){return s.ToStdString(wxConvUTF8);}
-enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment };
+enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment,
+    CmdClone, CmdExport, CmdClose, CmdUpdates, CmdWebsite, CmdDocView, CmdSplitView, CmdShowComments, CmdShowGit, CmdShowChanges,
+    CmdThemeSystem, CmdThemeLight, CmdThemeDark, IdleTimer, CmdRecent=wxID_HIGHEST+500 };
+#ifndef GOATEX_VERSION
+#define GOATEX_VERSION "dev"
+#endif
 // GOATEX_TRACE=<file>: a line per step (startup, an edit to its page), in milliseconds since
 // the process started.
 static void traceStep(const std::string& what){
@@ -158,6 +164,10 @@ class Frame:public wxFrame {
         bool runningBibtex=false;
     } previewPass,exportPass;
     wxPanel *root,*left,*right,*editorPane,*previewPane,*ribbon;
+    // The start page (a new paper, the recent ones) in place of the ribbon and the workspace.
+    StartPage* startPage=nullptr;wxWindow* ribbonRule=nullptr;wxSizer* mainSizer=nullptr;bool starting=false;
+    wxMenu *recentMenu=nullptr,*viewMenu=nullptr;
+    wxTimer idleTimer{this,IdleTimer};std::function<void()> whenIdle;
     wxSplitterWindow* middle;
     wxScrolledWindow* canvas;
     wxStyledTextCtrl* source;
@@ -259,7 +269,8 @@ class Frame:public wxFrame {
         });
         for(auto b:{commentsButton,marksButton,pdf,gitButton,themes})row->Add(b,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);
         row->Add(agentButton(ribbon),0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);row->AddSpacer(8);
-        main->Add(ribbon,0,wxEXPAND);rule(root,main);
+        main->Add(ribbon,0,wxEXPAND);
+        ribbonRule=panel(root,line);ribbonRule->SetMinSize({-1,1});main->Add(ribbonRule,0,wxEXPAND);
     }
     void gitPane(){
         auto s=new wxBoxSizer(wxVERTICAL);right->SetSizer(s);s->AddSpacer(26);
@@ -396,6 +407,7 @@ class Frame:public wxFrame {
         zoomChoice->Show(pv);
         referenceButton->Show(pv||label(file.extension()).Lower()==".bib");
         marksButton->on(showMarks);pdf->Show(pv);pdf->Enable(pv&&!exporter);ribbon->Layout();root->Layout();sizeMiddle();arrangePages();
+        updateMenus();
     }
     void drawFiles(){
         std::vector<Row> rows;fileRows.clear();int sel=-1;
@@ -631,9 +643,169 @@ class Frame:public wxFrame {
         endGesture();
         if(!flush())return;
         if(engine||exporter){report("Wait for typesetting to finish.");return;}
-        auto base=project&&project->folder.parent_path()!=bin/"examples"?project->folder.parent_path():pathOf(wxStandardPaths::Get().GetDocumentsDir());
-        auto folder=newPaperDialog(this,bin/"templates",base);
-        if(!folder.empty())open(folder);
+        showStart(true);
+    }
+    // Where a new paper goes by default: beside the open one, else in Documents.
+    // A shell started in a paper should open that paper. Avoid
+    // recursively indexing a home or install folder on a GUI launch.
+    static fs::path texFolderHere(){
+        std::error_code ec;
+        auto cwd=fs::current_path(ec);
+        if(ec)return {};
+        fs::directory_iterator it(cwd,ec),end;
+        for(;!ec&&it!=end;it.increment(ec)){
+            if(!isTex(it->path()))continue;
+            std::error_code entryError;
+            if(it->is_regular_file(entryError)&&!it->is_symlink(entryError))return cwd;
+        }
+        return {};
+    }
+    fs::path paperParent(){
+        if(project&&project->folder.parent_path()!=bin/"examples")return project->folder.parent_path();
+        return pathOf(wxStandardPaths::Get().GetDocumentsDir());
+    }
+    void showStart(bool on){
+        if(on){endGesture();hideElement();}
+        starting=on;
+        mainSizer->Show(ribbon,!on);mainSizer->Show(ribbonRule,!on);mainSizer->Show(body,!on);mainSizer->Show(startPage,on);
+        if(on){
+            startPage->show(recentFolders(),paperParent(),project?label(project->folder.filename()):wxString(),"Version " GOATEX_VERSION);
+            SetTitle("GOATeX");
+        }else if(project)SetTitle("GOATeX - "+label(project->folder.filename()));
+        root->Layout();
+        if(on)startPage->focusName();
+        updateMenus();
+    }
+    // The papers opened last, newest first (settings "recent": one folder a line).
+    std::vector<fs::path> recentFolders(){
+        std::vector<fs::path> list;
+        auto add=[&](const fs::path& f){
+            std::error_code ec;
+            if(f.empty()||!fs::is_directory(f,ec)||f.parent_path()==bin/"examples")return;
+            for(auto& g:list)if(g.lexically_normal()==f.lexically_normal())return;
+            if(list.size()<8)list.push_back(f);
+        };
+        for(auto& line:wxSplit(settings.Read("recent",wxString()),'\n','\0'))add(pathOf(line));
+        add(pathOf(settings.Read("lastFolder",wxString())));
+        return list;
+    }
+    void rememberFolder(const fs::path& folder){
+        if(folder.parent_path()==bin/"examples")return;
+        wxString value=label(folder);
+        for(auto& f:recentFolders())if(f.lexically_normal()!=folder.lexically_normal())value+="\n"+label(f);
+        settings.Write("recent",value);settings.Flush();
+        fillRecentMenu();
+    }
+    void fillRecentMenu(){
+        if(!recentMenu)return;
+        while(recentMenu->GetMenuItemCount())recentMenu->Destroy(recentMenu->FindItemByPosition(0));
+        auto list=recentFolders();
+        for(size_t i=0;i<list.size();++i){
+            auto text=label(list[i].filename())+"\t"+label(fs::path(list[i]).make_preferred().parent_path());
+            recentMenu->Append(CmdRecent+int(i),wxString::Format("&%zu  ",i+1)+label(list[i].filename()))->SetHelp(text);
+        }
+        if(list.empty())recentMenu->Append(CmdRecent+99,"No recent papers")->Enable(false);
+    }
+    void setTheme(const wxString& name){theme=name;settings.Write("theme",theme);settings.Flush();applyTheme(true);updateMenus();}
+    void menus(){
+        auto bar=new wxMenuBar;
+        auto file=new wxMenu;
+        file->Append(CmdNew,"&New paper...\tCtrl+N","Start a paper from a template");
+        file->Append(CmdOpen,"&Open folder...\tCtrl+O","Open a paper's folder");
+        file->Append(CmdClone,"Open &repository...","Clone a Git repository into a new folder and open it");
+        recentMenu=new wxMenu;file->AppendSubMenu(recentMenu,"Open r&ecent");fillRecentMenu();
+        file->AppendSeparator();
+        file->Append(CmdSave,"&Save\tCtrl+S");
+        file->Append(CmdExport,"&Export PDF...","Typeset the paper to a PDF file");
+        file->AppendSeparator();
+        file->Append(CmdClose,"&Close paper","Back to the start page");
+        file->Append(wxID_EXIT,"E&xit");
+        bar->Append(file,"&File");
+        viewMenu=new wxMenu;
+        viewMenu->AppendRadioItem(CmdDocView,"&Document");
+        viewMenu->AppendRadioItem(CmdSplitView,"&Split: source and pages");
+        viewMenu->AppendSeparator();
+        viewMenu->AppendCheckItem(CmdShowComments,"&Comments");
+        viewMenu->AppendCheckItem(CmdShowChanges,"C&hanges since a commit");
+        viewMenu->AppendCheckItem(CmdShowGit,"&Git panel");
+        viewMenu->AppendSeparator();
+        auto themes=new wxMenu;
+        themes->AppendRadioItem(CmdThemeSystem,"&System");themes->AppendRadioItem(CmdThemeLight,"&Light");themes->AppendRadioItem(CmdThemeDark,"&Dark");
+        viewMenu->AppendSubMenu(themes,"&Theme");
+        bar->Append(viewMenu,"&View");
+        auto help=new wxMenu;
+        help->Append(CmdUpdates,"Check for &updates...","Open the page with GOATeX's releases");
+        help->Append(CmdWebsite,"GOATeX on &GitHub");
+        help->AppendSeparator();
+        help->Append(wxID_ABOUT,"&About GOATeX");
+        bar->Append(help,"&Help");
+        SetMenuBar(bar);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{clonePaper();});},CmdClone);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{exportPdf();});},CmdExport);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{if(flush())showStart(true);});},CmdClose);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){Close();},wxID_EXIT);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(false);},CmdDocView);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(true);},CmdSplitView);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){if(project)showComments(!commentsShown);updateMenus();},CmdShowComments);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){showMarks=!showMarks;settings.Write("changes",showMarks);marksButton->on(showMarks);canvas->Refresh();updateMenus();},CmdShowChanges);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){gitShown=commentsShown||!gitShown;commentsShown=false;settings.Write("git",gitShown);layout();},CmdShowGit);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("System");},CmdThemeSystem);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Light");},CmdThemeLight);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Dark");},CmdThemeDark);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){wxLaunchDefaultBrowser("https://github.com/jcnossen/goatex/releases");},CmdUpdates);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){wxLaunchDefaultBrowser("https://github.com/jcnossen/goatex");},CmdWebsite);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){about();},wxID_ABOUT);
+        Bind(wxEVT_MENU,[this](wxCommandEvent& e){
+            auto list=recentFolders();size_t i=size_t(e.GetId()-CmdRecent);
+            if(i<list.size()){auto f=list[i];safely([&]{openWhenIdle(f);});}
+        },CmdRecent,CmdRecent+20);
+        updateMenus();
+    }
+    void updateMenus(){
+        auto bar=GetMenuBar();if(!bar||!viewMenu)return;
+        bool pv=!starting&&showingDoc(),open=!starting&&project,hasGit=open&&project->history.repository;
+        bar->Enable(CmdSave,open);bar->Enable(CmdExport,pv&&!exporter);bar->Enable(CmdClose,open);
+        bar->Enable(CmdDocView,pv);bar->Enable(CmdSplitView,pv);
+        bar->Check(splitMode?CmdSplitView:CmdDocView,true);
+        bar->Enable(CmdShowComments,open);bar->Check(CmdShowComments,commentsShown);
+        bar->Enable(CmdShowChanges,hasGit&&pv);bar->Check(CmdShowChanges,showMarks);
+        bar->Enable(CmdShowGit,hasGit);bar->Check(CmdShowGit,gitShown&&!commentsShown);
+        bar->Check(theme=="Dark"?CmdThemeDark:theme=="Light"?CmdThemeLight:CmdThemeSystem,true);
+    }
+    void about(){
+        wxDialog dialog(this,wxID_ANY,"About GOATeX");
+        dialog.SetBackgroundColour(card);
+        auto s=new wxBoxSizer(wxVERTICAL);s->AddSpacer(24);
+        wxImage goat(label(bin/"goat.png"),wxBITMAP_TYPE_PNG);
+        if(goat.IsOk()){
+            double k=dialog.GetContentScaleFactor();goat.Rescale(int(72*k),int(72*k),wxIMAGE_QUALITY_HIGH);
+            s->Add(new wxStaticBitmap(&dialog,wxID_ANY,wxBitmap(goat,-1,k)),0,wxALIGN_CENTER_HORIZONTAL);
+            s->AddSpacer(10);
+        }
+        auto centred=[&](wxWindow* w,int below){s->Add(w,0,wxALIGN_CENTER_HORIZONTAL|wxLEFT|wxRIGHT,36);s->AddSpacer(below);};
+        centred(text(&dialog,"GOATeX",24,true),2);
+        centred(text(&dialog,"Version " GOATEX_VERSION ", built " __DATE__,13,false,muted),14);
+        centred(text(&dialog,"A LaTeX editor that typesets as you type.",13),14);
+        centred(text(&dialog,wxString::FromUTF8("pdfTeX (TeX Live 2026)  \xC2\xB7  PDFium  \xC2\xB7  ")+wxString(wxVERSION_STRING),12,false,muted),10);
+        auto link=new wxHyperlinkCtrl(&dialog,wxID_ANY,"github.com/jcnossen/goatex","https://github.com/jcnossen/goatex");
+        link->SetFont(font(13));centred(link,18);
+        auto buttons=new wxBoxSizer(wxHORIZONTAL);
+        auto licenses=new Button(&dialog,"Licenses",90,[this]{wxLaunchDefaultApplication(label(bin/"licenses"));});
+        auto done=new Button(&dialog,"Close",90,[&dialog]{dialog.EndModal(wxID_OK);},0,true);
+        buttons->Add(licenses,0,wxRIGHT,8);buttons->Add(done);
+        s->Add(buttons,0,wxALIGN_CENTER_HORIZONTAL|wxBOTTOM,22);
+        dialog.SetSizerAndFit(s);dialog.CentreOnParent();
+        dialog.Bind(wxEVT_CHAR_HOOK,[&dialog](wxKeyEvent& e){if(e.GetKeyCode()==WXK_ESCAPE||e.GetKeyCode()==WXK_RETURN)dialog.EndModal(wxID_OK);else e.Skip();});
+        ui::titleBar(&dialog);
+        dialog.ShowModal();
+    }
+    // Open a folder once no pass is running (open() refuses during one): from the start page or
+    // the recent menu, where the old paper's pass may still be finishing.
+    void openWhenIdle(const fs::path& folder){
+        if(!engine&&!exporter){open(folder);return;}
+        whenIdle=[this,folder]{open(folder);};
+        if(engine&&pid)wxProcess::Kill(pid,wxSIGKILL);
+        idleTimer.Start(50);
     }
     void open(fs::path dir){
         endGesture();
@@ -658,6 +830,8 @@ class Frame:public wxFrame {
         hideElement();stopsReady=false;
         if(!first.empty()){selectFile(first,false);trace("file shown");}
         else{loading=true;source->ClearAll();source->SetReadOnly(true);loading=false;filename->SetLabel("");}
+        if(starting)showStart(false);
+        rememberFolder(project->folder);
         drawFiles();trace("files");drawHistory();trace("history");compare();trace("compared");layout();if(!project->entry.empty())compile();else stat->SetLabel("");trace("opened");
     }
     fs::path executable(const char* name){auto p=bin/name;
@@ -1000,8 +1174,28 @@ class Frame:public wxFrame {
         pins.clear();
         wxAutoBufferedPaintDC dc(canvas);dc.SetBackground(wxBrush(desk));dc.Clear();
         if(pages.empty()){
-            dc.SetFont(font(16));dc.SetTextForeground(muted);
-            dc.DrawLabel(opening||engine?"Loading...":"No preview available",canvas->GetClientRect(),wxALIGN_CENTER);
+            if(!(opening||engine)){
+                dc.SetFont(font(16));dc.SetTextForeground(muted);
+                dc.DrawLabel("No preview available",canvas->GetClientRect(),wxALIGN_CENTER);
+                return;
+            }
+            // Before the first page: a blank sheet where it will be, saying what is happening.
+            auto area=canvas->GetClientSize();
+            double w=std::max(120,std::min(area.x-44,760)),h=w*1.294,x=(area.x-w)/2,y=20;
+            std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
+            if(gc){
+                gc->SetPen(*wxTRANSPARENT_PEN);
+                for(int d=3;d>=1;--d){gc->SetBrush(wxBrush(wxColour(0,0,0,7)));gc->DrawRectangle(x-d,y-d+1,w+2*d,h+2*d);}
+                gc->SetBrush(*wxWHITE_BRUSH);gc->DrawRectangle(x,y,w,h);
+                // (the shape of a first page: a title, its authors, paragraphs)
+                gc->SetBrush(wxBrush(wxColour("#eceef2")));
+                auto bar=[&](double bx,double by,double bw,double bh){gc->DrawRoundedRectangle(x+bx*w,y+by*w,bw*w,bh*w,bh*w/2);};
+                bar(.30,.16,.40,.028);bar(.38,.215,.24,.016);
+                for(int p=0;p<3;++p)for(int l=0;l<5;++l)bar(.14,.30+p*.17+l*.028,l==4?.42:.72,.012);
+            }
+            dc.SetFont(font(15));dc.SetTextForeground(muted);
+            wxString what=opening?wxString("Opening..."):project?"Typesetting "+label(project->folder.filename())+"...":wxString("Typesetting...");
+            dc.DrawLabel(what,wxRect(int(x),int(y+h*.84),int(w),30),wxALIGN_CENTER);
             return;
         }
         canvas->PrepareDC(dc);
@@ -2240,6 +2434,18 @@ public:
         if(!(ratio>=.15 && ratio<=.85))ratio=.5;
         SetMinSize({760,440});root=panel(this,paper);auto main=new wxBoxSizer(wxVERTICAL);root->SetSizer(main);
         setWindowIcons();toolbar(main);workspace(main);trace("widgets");
+        mainSizer=main;
+        startPage=new StartPage(root,bin/"templates",bin/"goat.png",{
+            [this](const fs::path& f){safely([&]{openWhenIdle(f);});},
+            [this]{wxDirDialog dialog(this,"Open a paper's folder");if(dialog.ShowModal()==wxID_OK)safely([&]{openWhenIdle(pathOf(dialog.GetPath()));});},
+            [this]{safely([&]{clonePaper();});},
+            [this]{if(project)showStart(false);}});
+        main->Add(startPage,1,wxEXPAND);startPage->Hide();
+        menus();
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){
+            if(engine||exporter)return;
+            idleTimer.Stop();auto f=std::move(whenIdle);whenIdle=nullptr;if(f)safely([&]{f();});
+        },IdleTimer);
         theme=settings.Read("theme","System");applyTheme(true);trace("theme");
         Bind(wxEVT_SYS_COLOUR_CHANGED,[this](wxSysColourChangedEvent& e){e.Skip();CallAfter([this]{applyTheme(true);});});
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){endGesture();},undoTimer.GetId());
@@ -2370,9 +2576,13 @@ public:
         });
         watch.Start(3000);layout();
         startAgent();acceptHandOffs(GetHandle());trace("agent");
-        CallAfter([this,initial]{
+        // Nothing to open (no file or folder given, no paper in the current folder): the start page.
+        const bool blank=initial.empty()&&texFolderHere().empty();
+        if(blank){opening=false;showStart(true);}
+        CallAfter([this,initial,blank]{
+            if(blank)return;
             // Paint before indexing the project and querying its Git history.
-            trace("first idle");canvas->Refresh(false);canvas->Update();trace("painted");
+            trace("first idle");Refresh(false);Update();trace("painted");
             auto folder=initial;
             fs::path show;
             // A file, as Explorer passes a double-clicked .tex: open the folder it is in and show it.
@@ -2383,28 +2593,9 @@ public:
                     folder.clear();show.clear();
                 }
             }
-            // A shell started in a paper should open that paper. Avoid
-            // recursively indexing a home or install folder on a GUI launch.
-            if(folder.empty()){
-                std::error_code ec;
-                auto cwd=fs::current_path(ec);
-                if(!ec){
-                    fs::directory_iterator it(cwd,ec),end;
-                    for(;!ec&&it!=end;it.increment(ec)){
-                        if(!isTex(it->path()))continue;
-                        std::error_code entryError;
-                        if(it->is_regular_file(entryError)&&!it->is_symlink(entryError)){
-                            folder=cwd;
-                            break;
-                        }
-                    }
-                }
-            }
-            if(folder.empty()){
-                folder=pathOf(settings.Read("lastFolder",wxString()));
-                if(folder.empty()||!fs::is_directory(folder))folder=bin/"examples"/"paper";
-            }
-            if(!initial.empty()||fs::is_directory(folder))safely([&]{open(folder);});
+            if(folder.empty())folder=texFolderHere();
+            if(folder.empty()){opening=false;showStart(true);return;}
+            safely([&]{open(folder);});
             if(!show.empty()&&project)safely([&]{selectFile(show,true);});
             if(opening){opening=false;canvas->Refresh(false);}
         });
