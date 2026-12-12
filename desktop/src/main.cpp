@@ -12,6 +12,7 @@
 #include "comment_card.h"
 #include "navigation.h"
 #include "mcp.h"
+#include "launch.h"
 #include <wx/config.h>
 #include <wx/fileconf.h>
 #include <wx/filedlg.h>
@@ -2481,6 +2482,19 @@ void closePicker(){
         size_t n=0;while(n+1<sheets.size()&&sheets[n+1].y-21<=y)++n;
         n=std::clamp(int(n)+direction,0,int(sheets.size()-1));canvas->Scroll(-1,int(sheets[n].y)-20);
     }
+    // A file given to a running window (a .tex double-clicked in Explorer): show it if it is in this project.
+    bool takeHandOff(const fs::path& path){
+        if(!project||!within(project->folder,path))return false;
+        auto relative=fs::weakly_canonical(path).lexically_relative(project->folder);
+        CallAfter([this,relative]{if(IsIconized())Iconize(false);Raise();safely([&]{selectFile(relative,true);});});
+        return true;
+    }
+#ifdef __WXMSW__
+    WXLRESULT MSWWindowProc(WXUINT message,WXWPARAM wParam,WXLPARAM lParam)override{
+        if(auto path=handOffMessage(message,(long long)lParam))return takeHandOff(*path)?1:0;
+        return wxFrame::MSWWindowProc(message,wParam,lParam);
+    }
+#endif
 #include "mcp_frame.inc"
 public:
     Frame(const fs::path& initial,View initialView):wxFrame(nullptr,wxID_ANY,"GOATeX",wxDefaultPosition,{1440,900}){
@@ -2648,11 +2662,20 @@ public:
             if((engine||exporter)&&e.CanVeto()){closing=true;if(pid)wxProcess::Kill(pid,wxSIGKILL);if(exportPid)wxProcess::Kill(exportPid,wxSIGKILL);e.Veto();return;}e.Skip();
         });
         watch.Start(3000);layout();
-        startAgent();
+        startAgent();acceptHandOffs(GetHandle());
         CallAfter([this,initial]{
             // Paint before indexing the project and querying its Git history.
             canvas->Refresh(false);canvas->Update();
             auto folder=initial;
+            fs::path show;
+            // A file, as Explorer passes a double-clicked .tex: open the folder it is in and show it.
+            if(!folder.empty()&&fs::is_regular_file(folder)){
+                auto target=launchTarget(folder);folder=target.folder;show=target.file;
+                if(largeFolder(folder)&&wxMessageBox("The folder "+utf(fs::path(folder).make_preferred().u8string())+" holds many files, and GOATeX copies "
+                       "a project's files to typeset it. Open the folder anyway?","GOATeX",wxYES_NO|wxNO_DEFAULT|wxICON_QUESTION,this)!=wxYES){
+                    folder.clear();show.clear();
+                }
+            }
             // A shell started in a paper should open that paper. Avoid
             // recursively indexing a home or install folder on a GUI launch.
             if(folder.empty()){
@@ -2675,6 +2698,7 @@ public:
                 if(folder.empty()||!fs::is_directory(folder))folder=bin/"examples"/"paper";
             }
             if(!initial.empty()||fs::is_directory(folder))safely([&]{open(folder);});
+            if(!show.empty()&&project)safely([&]{selectFile(show,true);});
             if(opening){opening=false;canvas->Refresh(false);}
         });
     }
@@ -2692,7 +2716,13 @@ public:
         auto view=Frame::View::Document;int folder=1;
         if(argc>1&&wxString(argv[1])=="--split"){view=Frame::View::Split;folder=2;}
         else if(argc>1&&wxString(argv[1])=="--latex"){view=Frame::View::Latex;folder=2;}
-        auto f=new Frame(argc>folder?pathOf(wxString(argv[folder])):fs::path{},view);
+        auto path=argc>folder?pathOf(wxString(argv[folder])):fs::path{};
+        if(!path.empty()){
+            std::error_code ec;auto full=fs::absolute(path,ec);if(!ec)path=full;
+            // A second double-click: a running window with this file's project shows it.
+            if(fs::is_regular_file(path)&&handOff(path))return false;
+        }
+        auto f=new Frame(path,view);
         f->Show();return true;
     }
 };

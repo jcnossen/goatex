@@ -30,6 +30,14 @@ On Windows, `--suite remote` tests clone, commit, push, pull and error handling 
 
 Run `python tools/review/windows-mcp.py dist/windows-x64 --out build/review/mcp`. It starts the app on a private desktop with a disposable Git copy of the example paper and a local bare remote, and a temporary key file (`GOATEX_MCP_CONFIG`). Over HTTP it selects text, reads the selection, replaces it, waits for the page to change, presses Ctrl+Z and checks that text and page are restored. It types over a selection and checks that edits based on the older version are refused. It also covers the file, search, comment and Git tools, a TeX error in `build_status`, requests without the key or from a foreign Origin or Host, and `goatex-desktop --mcp` with the app running and closed. The page images go to the output folder.
 
+Run `python tools/review/windows-open.py dist/windows-x64` to test opening files as Explorer does. It covers three cases:
+
+- A `.tex` file opens its folder and shows the file.
+- A second file of the same project is handed to the running window, and the second process exits.
+- A chapter in a subfolder of a Git repository opens the repository in a new window.
+
+The test reads each window's state through its MCP server.
+
 ### Measure Windows preview latency
 
 Run `python tools/review/windows-latency.py dist/windows-x64 --project /path/to/paper --out build/review/latency --frames 30 --keys 10` on an otherwise idle machine. This test uses a disposable copy of a manuscript project. It measures synchronous repaints, Page Down and Page Up with a forced repaint, and typing an X and deleting it in the title. The title check samples a region beyond the caret to confirm reflow and exact restoration. The capture itself costs time, reported separately. Compare the same viewport, OS and project, and retain each build's timings.json.

@@ -6,6 +6,10 @@ Open a LaTeX project, edit its sources or type directly on the typeset page, and
 
 Extract the entire Windows x64 ZIP and start `goatex-desktop.exe`. On Linux, extract the x86-64 tarball onto a Linux filesystem and run `./goatex-desktop`. The Linux build targets Ubuntu 24.04 with GTK 3 and uses the installed Git CLI. Windows includes MinGit.
 
+On Windows you can instead run `GOATeX-Setup-x64.exe`. It installs GOATeX for your account only, with no administrator rights, into `%LOCALAPPDATA%\Programs\GOATeX`. It adds a Start menu entry and an uninstaller under Settings > Apps. It also registers GOATeX for `.tex` files, unless you clear that option. Windows lets you choose the default app yourself: the first time you double-click a `.tex` file, pick GOATeX and Always. You can also set it in Settings > Apps > Default apps > GOATeX.
+
+Opening a `.tex` file, by double-clicking it or as `goatex-desktop path\to\file.tex`, opens the folder the file is in and shows the file. If that folder has no main document (`\documentclass`) but is inside a Git repository, the repository opens instead. On Windows, a file from a project that is already open goes to that window. Outside Git, GOATeX asks before opening a folder with more than 5,000 files or 1 GB.
+
 Pass a project folder as the first command-line argument, or start GOATeX from a directory containing a `.tex` or `.ltx` file. An explicit argument takes priority. With neither, the app reopens the last project or the bundled example. Use `goatex-desktop .` to open the current directory even if its LaTeX sources are in subfolders. Choose Open folder on the ribbon or press Ctrl+O to switch projects.
 
 - Theme offers Auto, Light and Dark, with the web editor's colours. Auto follows the Windows app color setting or GTK appearance. The typeset paper retains its print colors. The pointer over the page is a dark I-beam.

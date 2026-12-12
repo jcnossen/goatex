@@ -24,6 +24,7 @@ Document view is the startup default. The page area shows “Loading...” until
 | Figure lookup and crop capture, figure source lookup for double-click | [src/navigation.cpp](src/navigation.cpp) |
 | Application colors and custom controls | [src/theme.h](src/theme.h), [src/widgets.h](src/widgets.h) |
 | Agent connection: local MCP server, stdio bridge, its tools | [src/mcp.cpp](src/mcp.cpp), [src/mcp_frame.inc](src/mcp_frame.inc) |
+| Opening a file, one window per project, Windows installer | [src/launch.cpp](src/launch.cpp), [tools/windows-installer.nsi](tools/windows-installer.nsi) |
 
 The desktop builds against the parent repository’s engine sources. The build README covers compiling the UI and staging the engine, TeX tree, fonts, BibTeX, starters, PDFium and platform libraries beside the executable. Windows ships with MinGit. Linux targets Ubuntu 24.04 with GTK 3 and uses system Git. [Build and staging instructions](README.md)
 
@@ -67,6 +68,22 @@ python tools/review/windows-project.py dist/windows-x64 /path/to/paper --pages 1
   - On Linux the CMake build links. An ad-hoc run under Xvfb covered the server, the 0600 file, an edit, refusals and the bridge.
   - Claude Code was run twice with `claude -p --mcp-config ... --strict-mcp-config`, which leaves the user's Claude config alone. Over HTTP it rewrote a selected sentence and checked the build. Through the bridge it added a sentence to `notes.tex`, selected it in the app and checked the page image.
 - **Open.** The server has no SSE stream and no server-initiated notifications. Two app instances overwrite each other's key-file entry: the bridge follows the newest. Pull reloads the project, like the Pull button.
+
+## Opening .tex files and the Windows installer
+
+- **Opening a file.** `goatex-desktop <file>` opens the folder the file is in and shows the file, as a double-click in Explorer does. If that folder has no `\documentclass` file but lies in a Git repository, the repository's top folder opens instead. The code is in [src/launch.cpp](src/launch.cpp). Outside Git, the app asks first when a folder has more than 5,000 files or 1 GiB, because the project mirror copies every file.
+- **One window per project.** On Windows the frames carry a `GOATeX.Desktop` window property. A new launch sends the file path with `WM_COPYDATA`. The window whose project contains the file selects it and comes forward through `AllowSetForegroundWindow`, and the new process exits. A file of another project gets a window of its own. On Linux every launch opens its own window.
+- **Installer.** [tools/windows-installer.nsi](tools/windows-installer.nsi) is NSIS. Build it with `bash tools/build-windows-installer.sh DIST OUT.exe [VERSION]` from WSL or Linux. On this machine NSIS 3.09 was unpacked from Ubuntu's packages into `~/.local/nsis`, so the build needs `MAKENSIS=~/.local/nsis/usr/bin/makensis NSISDIR=~/.local/nsis/usr/share/nsis`.
+  - It installs per user into `%LOCALAPPDATA%\Programs\GOATeX`, with no administrator rights. It adds a Start menu shortcut and an uninstall entry, and adds GOATeX to Open with.
+  - The optional "Open .tex files" section, on by default, registers the `GOATeX.tex` ProgID, adds it to `.tex\OpenWithProgids`, and registers GOATeX for Default apps. It sets the `.tex` default only for a user who has none.
+  - Windows never lets an installer take over a type that other apps also register. On this machine VS Code, Cursor and Antigravity register `.tex`, so the first double-click shows Windows' own chooser.
+  - The uninstaller removes only the staged top-level entries and its own keys. It keeps the app's settings (`HKCU\Software\GOATeX Desktop`, `%APPDATA%\GOATeX\mcp.json`).
+  - It doesn't close a running GOATeX first.
+- **Verification.** `windows-open.py` passed 3/3, and `windows-mcp.py` still passed 8/8. The installer was built from the test distribution (30 MB) and installed silently on this machine with the user's OK. In that test:
+  - Opening `notes.tex` through the `GOATeX.tex` type started the installed app on its folder, and a second file went to the same window.
+  - A plain double-click showed Windows' "How do you want to open this?" chooser.
+  - The silent uninstall removed every file and key, and the `.tex` keys were back exactly as before.
+- **Open.** The installer packages whatever the staged folder holds. A release needs a dist with MinGit (`git/`) and PDFium beside the app, and a current Windows engine. The test dist had neither and used the Dec 4 engine. The installer isn't signed, so SmartScreen will warn about it.
 
 ## Rendering performance
 
