@@ -23,6 +23,7 @@
 #include <wx/stc/stc.h>
 #include <wx/clipbrd.h>
 #include <wx/tokenzr.h>
+#include <cstring>
 #include <fstream>
 #include <set>
 #include <cmath>
@@ -260,7 +261,7 @@ private:
         commentsButton=new Button(ribbon,"Comments",118,[this]{showComments(!commentsShown);});
         commentsButton->SetToolTip("Show comments. Ctrl+Alt+M adds a comment to the selection.");
         auto themes=new Button(ribbon,"Theme",62,[this]{chooseTheme();});
-        themes->SetToolTip("Choose System, Light or Dark");
+        themes->SetToolTip("Colours: Auto (as the system), Light or Dark");
         gitButton=new Button(ribbon,"Git",40,[this]{
             gitShown=!gitShown;settings.Write("git",gitShown);layout();
         });
@@ -298,8 +299,9 @@ private:
     }
     void chooseTheme(){
         wxMenu menu;
-        const wxString modes[]={"System","Light","Dark"};
-        for(int i=0;i<3;++i)menu.AppendRadioItem(2000+i,modes[i])->Check(theme==modes[i]);
+        // "System" is the stored name of Auto.
+        const wxString modes[]={"System","Light","Dark"},names[]={"Auto (as the system)","Light","Dark"};
+        for(int i=0;i<3;++i)menu.AppendRadioItem(2000+i,names[i])->Check(theme==modes[i]);
         int id=GetPopupMenuSelectionFromUser(menu);
         if(id<2000||id>=2003)return;
         theme=modes[id-2000];settings.Write("theme",theme);settings.Flush();applyTheme(true);
@@ -315,8 +317,12 @@ private:
         source->SetMarginType(0,wxSTC_MARGIN_NUMBER);source->SetMarginWidth(0,32);
         source->StyleSetForeground(wxSTC_STYLE_LINENUMBER,muted);source->StyleSetBackground(wxSTC_STYLE_LINENUMBER,wxColour(ui::dark?"#181b20":"#f5f5f5"));
         source->SetMarginWidth(1,0);source->SetMarginLeft(5);
-        source->SetCaretLineVisible(true);source->SetCaretLineVisibleAlways(true);source->SetCaretLineBackground(wxColour(ui::dark?"#283444":"#edf6fa"));
-        source->SetSelBackground(true,wxColour(ui::dark?"#344e74":"#c6d9fc"));source->SetExtraAscent(3);source->SetExtraDescent(3);
+        source->SetCaretLineVisible(true);source->SetCaretLineVisibleAlways(true);source->SetCaretLineBackground(wxColour(ui::dark?"#26292e":"#f3f3f4"));
+        source->SetSelBackground(true,wxColour(ui::dark?"#34508c":"#bcd3fb"));
+        // The bracket matching the one at the caret.
+        source->StyleSetBackground(wxSTC_STYLE_BRACELIGHT,wxColour(ui::dark?"#36503a":"#cfe3c8"));
+        source->StyleSetForeground(wxSTC_STYLE_BRACELIGHT,ink);
+        source->StyleSetForeground(wxSTC_STYLE_BRACEBAD,wxColour(ui::dark?"#ff6b5b":"#c62828"));source->SetExtraAscent(3);source->SetExtraDescent(3);
         source->SetWrapMode(wxSTC_WRAP_WORD);source->SetTabWidth(4);source->SetUseTabs(false);
         // Comments: a shade over their text, a speech bubble in margin 1 at their first line.
         for(int i:{CommentShade,ActiveShade}){
@@ -369,7 +375,7 @@ private:
         previewPane=column(middle,0);auto pv=new wxBoxSizer(wxVERTICAL);previewPane->SetSizer(pv);
         canvas=new wxScrolledWindow(previewPane,wxID_ANY,wxDefaultPosition,wxDefaultSize,wxVSCROLL|wxHSCROLL|wxBORDER_NONE);
         canvas->SetName("Typeset pages");canvas->SetBackgroundStyle(wxBG_STYLE_PAINT);canvas->SetScrollRate(1,1);
-        canvas->SetCursor(wxCursor(wxCURSOR_IBEAM));
+        canvas->SetCursor(pageCursor());
         canvas->ShowScrollbars(wxSHOW_SB_DEFAULT,wxSHOW_SB_DEFAULT);pv->Add(canvas,1,wxEXPAND);
         // Win32 multiline edits reject input if their client area cannot fit a line.
         // Clip the native control at the page caret while keeping its editing area usable.
@@ -398,6 +404,22 @@ private:
             [this]{saveComments();},
             [this]{CallAfter([this]{markComments();});},
             [this](const std::string& id){safely([&]{jumpComment(id);});});
+    }
+    // A dark I-beam outlined in white: the system's text pointer can be white (Windows' white
+    // pointer style) and then is lost on the white page.
+    static wxCursor pageCursor(){
+        wxImage image(32,32);image.InitAlpha();
+        for(int y=0;y<32;++y)for(int x=0;x<32;++x){image.SetRGB(x,y,0,0,0);image.SetAlpha(x,y,0);}
+        auto put=[&](int x,int y,unsigned char v){image.SetRGB(x,y,v,v,v);image.SetAlpha(x,y,255);};
+        std::vector<std::pair<int,int>> beam;
+        for(int y=8;y<=24;++y)beam.push_back({16,y});
+        for(int x=12;x<=20;++x)if(x!=16){beam.push_back({x,7});beam.push_back({x,25});}
+        beam.push_back({15,8});beam.push_back({17,8});beam.push_back({15,24});beam.push_back({17,24});
+        for(auto [x,y]:beam)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)put(x+dx,y+dy,255);
+        for(auto [x,y]:beam)put(x,y,20);
+        image.SetOption(wxIMAGE_OPTION_CUR_HOTSPOT_X,16);image.SetOption(wxIMAGE_OPTION_CUR_HOTSPOT_Y,16);
+        wxCursor cursor(image);
+        return cursor.IsOk()?cursor:wxCursor(wxCURSOR_IBEAM);
     }
     void sizeMiddle(){
         if(!middle->IsSplit()||arranging)return;
@@ -453,6 +475,7 @@ private:
         if(!openFolders.erase(key))openFolders.insert(key);
         wxString value;for(auto& f:openFolders)value+=(value.empty()?"":"\t")+utf(f);
         if(value.empty())settings.DeleteEntry(foldersKey());else settings.Write(foldersKey(),value);
+        settings.Flush();
         drawFiles();
     }
     void drawFiles(){
@@ -735,11 +758,11 @@ private:
         from=std::clamp(from,0,source->GetTextLength());
         int line=source->LineFromPosition(from);
         auto at=source->PointFromPosition(source->PositionFromLine(line));
+        // A child of the source control: its painting leaves the card alone.
         int w=std::min(320,std::max(160,source->GetClientSize().x-48));
-        int x=source->GetPosition().x+source->GetClientSize().x-w-6;
-        int y=std::clamp(source->GetPosition().y+at.y+source->TextHeight(line)+2,source->GetPosition().y,
-                         std::max(source->GetPosition().y,editorPane->GetClientSize().y-60));
-        commentCard->place(editorPane,{x,y},w);
+        int x=source->GetClientSize().x-w-6;
+        int y=std::clamp(at.y+source->TextHeight(line)+2,0,std::max(0,source->GetClientSize().y-60));
+        commentCard->place(source,{x,y},w);
     }
     void startComment(){
         if(!project||file.empty()||!isText(file)||!flush())return;
@@ -2576,6 +2599,11 @@ public:
             e.Skip();
         });
         source->Bind(wxEVT_STC_UPDATEUI,[this](wxStyledTextEvent& e){
+            int pos=source->GetCurrentPos(),at=-1;
+            for(int p:{pos,pos-1})if(p>=0&&std::strchr("{}[]()",source->GetCharAt(p))&&source->GetCharAt(p)){at=p;break;}
+            if(at<0)source->BraceHighlight(wxSTC_INVALID_POSITION,wxSTC_INVALID_POSITION);
+            else if(int match=source->BraceMatch(at);match>=0)source->BraceHighlight(at,match);
+            else source->BraceBadLight(at);
             if(commentCard->open()&&commentCard->where()==Where::Source&&(e.GetUpdated()&(wxSTC_UPDATE_V_SCROLL|wxSTC_UPDATE_CONTENT)))
                 CallAfter([this]{placeCard();});
             e.Skip();
