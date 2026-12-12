@@ -20,7 +20,10 @@ if a.pdf:
 
 # Exactly the same character-node propagation and display-only shipout as the Web build.
 code = (src / "pdftex0.c").read_text()
-(out / "pdftex0.c").write_text("#define GTX_SERVE 1\n#define GTX_DISCARD_PDF 1\n" + code)
+# On Windows the preview engine can also stay resident, with checkpoints (desktop-resident.h;
+# link it with RESIDENT_WRAPS below).
+(out / "pdftex0.c").write_text("#define GTX_SERVE 1\n#define GTX_DISCARD_PDF 1\n"
+                               "#ifdef _WIN32\n#define GTX_RESIDENT 1\n#endif\n" + code)
 # Compile the original display-list writer with the same build flags as pdftex.
 # The path separator change preserves font/encoding filenames containing spaces.
 dl = (a.goatex / "build/gtxdl.c").read_text()
@@ -32,3 +35,4 @@ dl = dl.replace('static int on =', '#ifndef O_BINARY\n#define O_BINARY 0\n#endif
 pool = (src / "pdftex-pool.c").read_text().replace('#include "pdftexd.h"', "")
 (out / "pdftex-pool.c").write_text(dl + '\n#include "desktop-map.h"\n' + pool)
 shutil.copyfile(Path(__file__).with_name("desktop-map.h"), out / "desktop-map.h")
+shutil.copyfile(Path(__file__).with_name("desktop-resident.h"), out / "desktop-resident.h")
