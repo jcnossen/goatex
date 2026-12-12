@@ -22,6 +22,7 @@ Document view is the startup default. The page area shows “Loading...” until
 | Git, working copies and remote operations | [src/project.cpp](src/project.cpp), [src/remote.cpp](src/remote.cpp) |
 | Comments, anchor mapping and the thread pane | [src/comments.cpp](src/comments.cpp), [src/comment_panel.cpp](src/comment_panel.cpp), [web reference](../app/comments.js) |
 | Application colors and custom controls | [src/theme.h](src/theme.h), [src/widgets.h](src/widgets.h) |
+| Agent connection: local MCP server, stdio bridge, its tools | [src/mcp.cpp](src/mcp.cpp), [src/mcp_frame.inc](src/mcp_frame.inc) |
 
 The desktop builds against the parent repository’s engine sources. The build README covers compiling the UI and staging the engine, TeX tree, fonts, BibTeX, starters, PDFium and platform libraries beside the executable. Windows ships with MinGit. Linux targets Ubuntu 24.04 with GTK 3 and uses system Git. [Build and staging instructions](README.md)
 
@@ -40,6 +41,28 @@ python tools/review/headless.py dist/windows-x64 --out build/review/windows
 python tools/review/windows-comments.py dist/windows-x64 --web .. --out build/review/comments
 python tools/review/windows-project.py dist/windows-x64 /path/to/paper --pages 13 --out build/review/paper
 ```
+
+## Agents (MCP)
+
+12 December 2026. Agents such as Claude Code and Claude desktop can work with the running app. The user can say "rewrite what I selected" and watch the change appear on the page.
+
+- **Server.** [src/mcp.cpp](src/mcp.cpp) runs MCP Streamable HTTP on a worker thread, with plain Winsock or POSIX sockets. It answers JSON, not SSE. It listens on `127.0.0.1` only, on port 47821, falling back to the next nine ports and then any free one. On Windows the port is bound with `SO_EXCLUSIVEADDRUSE`.
+- **Key file.** The app writes the port and a per-install key (32 random bytes from `BCryptGenRandom` or `/dev/urandom`) to `%APPDATA%\GOATeX\mcp.json`, or on Linux to `$XDG_CONFIG_HOME/goatex/mcp.json`. On Linux the file is 0600 and its folder 0700. `GOATEX_MCP_CONFIG` overrides the location.
+- **Request checks.** Every request needs `Authorization: Bearer <key>`, compared in constant time. A `Host` other than 127.0.0.1, localhost or [::1] gets 421. An `Origin` that is present but not local, including `null`, gets 403. The server sends no CORS headers, so web pages and DNS rebinding cannot reach it.
+- **Stdio bridge.** `goatex-desktop --mcp` forwards newline-delimited JSON-RPC to the running app. It exits in `App::Initialize`, before any window or GTK display, and rereads the key file for each message, so it follows a changed port. If the app isn't running, it answers with a JSON-RPC error that says so.
+- **Tools.** They run on the UI thread through `CallAfter`. They live in [src/mcp_frame.inc](src/mcp_frame.inc), which is included in `Frame`'s class body, so `main.cpp` only has hooks: the includes, the include line, the Agent ribbon button, `startAgent()` in the constructor, `agentServer.stop()` on close, and `App::Initialize`.
+  - New for the live app: `get_selection`, `replace_selection`, `insert_at_caret`, `select` and `build_status`.
+  - From the web connector, with the same names and behaviour: `list_files`, `read_file`, `edit_file`, `write_file`, `search`, `page_image`, `list_comments`, `add_comment`, `resolve_comment`, `git_status`, `commit`, `push` and `pull`. They have no `project` argument, because the open project is used.
+  - `get_selection` returns the file, the view (Document or Split), whether the selection was made on the page or in the source (`made_on`), the caret, the range and text, the paragraph and the page.
+- **Live state.** Reads see the editor buffer, including unsaved typing. Edits go through `SetTargetRange`/`ReplaceTarget` inside one `BeginUndoAction`/`EndUndoAction`, after `endGesture()`, so each edit is one Ctrl+Z step. The usual save timer then saves and typesets it.
+  - An edit to another file first opens that file, as a comment jump does.
+  - `base_version` is the SHA-1 of the UTF-8 text, as in the web connector. `replace_selection` also takes `selected_text`, so it refuses when the user changed the selection meanwhile.
+- **Waiting.** `build_status` and `page_image` with `wait` poll on the worker thread until nothing is being edited or typeset, for at most 2 minutes. A run that is due but not yet started counts as typesetting.
+- **Setup and default.** Agent on the ribbon opens "Connect an agent". It shows the `claude mcp add` commands for HTTP and for the bridge, and the `claude_desktop_config.json` entry, each with a Copy button. It also has the on/off switch (setting `agent`) and New key. The connection is on by default. Only loopback is reachable, and a caller also needs the key from a user-only file. A local program that can read that file could already edit the project's files directly. Binding to loopback raises no Windows firewall prompt.
+- **Verification.** Run [tools/review/windows-mcp.py](tools/review/windows-mcp.py). It passed 8/8, three times in a row, on Windows build `f234f9c6`, which was cross-built with `tools/build-windows-ui.sh` against the Dec 4 Windows engine and the staged runtime.
+  - On Linux the CMake build links. An ad-hoc run under Xvfb covered the server, the 0600 file, an edit, refusals and the bridge.
+  - Claude Code was run twice with `claude -p --mcp-config ... --strict-mcp-config`, which leaves the user's Claude config alone. Over HTTP it rewrote a selected sentence and checked the build. Through the bridge it added a sentence to `notes.tex`, selected it in the app and checked the page image.
+- **Open.** The server has no SSE stream and no server-initiated notifications. Two app instances overwrite each other's key-file entry: the bridge follows the newest. Pull reloads the project, like the Pull button.
 
 ## Rendering performance
 

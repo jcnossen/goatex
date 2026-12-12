@@ -10,6 +10,7 @@
 #include "widgets.h"
 #include "theme.h"
 #include "comment_panel.h"
+#include "mcp.h"
 #include <wx/config.h>
 #include <wx/fileconf.h>
 #include <wx/filedlg.h>
@@ -25,6 +26,9 @@
 #include <set>
 #include <cmath>
 #include <regex>
+#include <chrono>
+#include <tuple>
+#include <wx/mstream.h>
 
 using namespace ui;
 static wxString utf(const std::string& s){return wxString::FromUTF8(s);}
@@ -218,7 +222,8 @@ class Frame:public wxFrame {
         gitButton=new Button(ribbon,"Git",40,[this]{
             gitShown=commentsShown||!gitShown;commentsShown=false;settings.Write("git",gitShown);layout();
         });
-        for(auto b:{commentsButton,marksButton,pdf,gitButton,themes})row->Add(b,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);row->AddSpacer(8);
+        for(auto b:{commentsButton,marksButton,pdf,gitButton,themes})row->Add(b,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);
+        row->Add(agentButton(ribbon),0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);row->AddSpacer(8);
         main->Add(ribbon,0,wxEXPAND);rule(root,main);
     }
     void gitPane(){
@@ -1933,6 +1938,7 @@ void closePicker(){
         size_t n=0;while(n+1<sheets.size()&&sheets[n+1].y-21<=y)++n;
         n=std::clamp(int(n)+direction,0,int(sheets.size()-1));canvas->Scroll(-1,int(sheets[n].y)-20);
     }
+#include "mcp_frame.inc"
 public:
     Frame(const fs::path& initial,bool split):wxFrame(nullptr,wxID_ANY,"GOATeX",wxDefaultPosition,{1440,900}){
         splitMode=split;gitShown=settings.ReadBool("git",true);showMarks=settings.ReadBool("changes",true);
@@ -2053,9 +2059,11 @@ public:
         Bind(wxEVT_MENU,[this](wxCommandEvent& e){navigate(e.GetId()==NextPage?1:-1);},NextPage,PrevPage);
         Bind(wxEVT_CLOSE_WINDOW,[this](wxCloseEvent& e){
             if(!flush()&&e.CanVeto()&&wxMessageBox("Discard the conflicting edit?","GOATeX",wxYES_NO|wxNO_DEFAULT,this)!=wxYES){e.Veto();return;}
+            agentServer.stop();
             if((engine||exporter)&&e.CanVeto()){closing=true;if(pid)wxProcess::Kill(pid,wxSIGKILL);if(exportPid)wxProcess::Kill(exportPid,wxSIGKILL);e.Veto();return;}e.Skip();
         });
         watch.Start(3000);layout();
+        startAgent();
         CallAfter([this,initial]{
             // Paint before indexing the project and querying its Git history.
             canvas->Refresh(false);canvas->Update();
@@ -2088,6 +2096,11 @@ public:
 };
 class App:public wxApp {
 public:
+    // `goatex-desktop --mcp`: the stdio bridge to the running app, before any window exists.
+    bool Initialize(int& argc,wxChar** argv)override{
+        if(argc>1&&wxString(argv[1])=="--mcp")std::exit(mcp::runBridge());
+        return wxApp::Initialize(argc,argv);
+    }
     bool OnInit()override{
         wxInitAllImageHandlers();
         bool split=argc>1&&wxString(argv[1])=="--split";
