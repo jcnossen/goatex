@@ -60,7 +60,7 @@ const LT = {
   // the worker for the open document (S.repo, S.doc)
   // (file: started for the document being opened, before the server's view of it is attached:
   // its messages wait until then, see attached)
-  start(file, fresh) {
+  start(file, fresh, gen) {
     const repo = S.repo, doc = file || S.doc;
     // (a PDF asked of the worker this one replaces: this one answers it if it is of the same
     // document; else it fails)
@@ -94,7 +94,7 @@ const LT = {
     this.paths = {0: cur?.path};
     const open = {type: 'open', repo, main: doc, cur, defer: new URLSearchParams(location.search).get('defer'),
                   wtrace: new URLSearchParams(location.search).get('wtrace') === '1',
-                  verify: new URLSearchParams(location.search).get('verify') === '1', fresh: !!fresh};
+                  verify: new URLSearchParams(location.search).get('verify') === '1', fresh: !!fresh, gen: gen || null};
     // (a project kept in the browser: its files from there, with the worker's first message)
     const w = this.w;
     if (LP.is(repo)) LP.workerFiles(repo, doc).then((local) => { if (this.w === w) w.postMessage(Object.assign(open, {local})); })
@@ -110,8 +110,20 @@ const LT = {
       if (this.w !== w || !this.fetchedN || this.restarts >= 4 || !LP.is(S.repo)) return;
       this.restarts++;
       $('#pstat').textContent = 'typesetting again with the packages and fonts it needs…';
-      LP.flushTree().then(() => { if (this.w === w) this.start(undefined, true); });
+      LP.flushTree().then(() => { if (this.w === w) this.restart(); });
     }, 2000);
+  },
+  // TeX from scratch again for the open document, a ready worker's .aux, .bbl ... carried over
+  // (texworker.js GEN): the new one's first run then shows the pages as they are, not ?? for every
+  // reference until its reruns
+  restart(file) {
+    const w = this.w;
+    if (!w || !this.ready) { this.start(file, true); return; }
+    new Promise((res) => {
+      const t = setTimeout(() => res(null), 1500);
+      this.genWait = (g) => { clearTimeout(t); res(g); };
+      w.postMessage({type: 'gen'});
+    }).then((gen) => { if (this.genWait) this.genWait = null; if (this.w === w) this.start(file, true, gen); });
   },
   // the document's pages are attached: what the worker said meanwhile, now
   attached() {
@@ -306,6 +318,7 @@ const LT = {
       PV.fb?.updateAux?.(m.text);
       return;
     }
+    if (m.type === 'gen') { const f = this.genWait; this.genWait = null; if (f) f(m); return; }
     if (m.type === 'aux') { const q = this.auxQ || []; this.auxQ = []; for (const f of q) f(m.text || ''); return; }
     if (m.type === 'fetched' || m.type === 'missed' || m.type === 'stale') {   // (a project kept here: remembered for next time)
       // (pre: a file of the preamble's, fetched before TeX ran: texworker.js prefetchDeps)

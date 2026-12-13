@@ -334,7 +334,7 @@ const References = (() => {
           } else if (cite) changes.unshift({from:offset,insert:cmd});
           changes.sort((a,b)=>a.from-b.from);
           if (changes.length) view.dispatch({changes,userEvent:'input'});
-          if (LT.w && S.doc) LT.start(S.doc,true);
+          if (LT.w && S.doc) LT.restart(S.doc);
         }
         d.close(); $('#estat').textContent='Added reference '+ref.key;
       } catch(e) {message(e.message);}
