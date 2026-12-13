@@ -3395,7 +3395,9 @@ async function contextMenu(e) {
   m.innerHTML = (H ? item('revert', 'Undo this change', true) + `<div class="sub">${showOld(H)}</div><div class="sep"></div>` : '') +
     item('cut', 'Cut', !!r, 'X') + item('copy', 'Copy', !!r, 'C') + item('paste', 'Paste', on, 'V') + '<div class="sep"></div>' +
     item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A') +
-    '<div class="sep"></div>' + insertItems(item, on) + commentItem(item, on) + styleItems(item, on);
+    '<div class="sep"></div>' + insertItems(item, on) + commentItem(item, on) + styleItems(item, on) +
+    // (Document view: the LaTeX of what was pressed, in the LaTeX view: a mouse's double-click, the way there by touch)
+    (mode() === 'doc' && S.view ? '<div class="sep"></div>' + item('latex', 'Show LaTeX', true) : '');
   document.body.appendChild(m);
   const w = m.offsetWidth, h = m.offsetHeight, my = e.menuY != null ? e.menuY : e.clientY;   // (by touch: under the finger's word)
   Object.assign(m.style, {left: Math.max(4, Math.min(e.clientX, innerWidth - w - 4)) + 'px',
@@ -3507,7 +3509,11 @@ async function menuDo(a, e, c, at) {
     }
     catch (err) { note(`The browser did not let the page read the clipboard: press ${MODK}V to paste.`, e); return; }
     pasteText(t);
-  } else if (a === 'word') dblClick(e);
+  } else if (a === 'word') dblClick(e, false);
+  else if (a === 'latex') {   // (the selection's source, else what was pressed: a word, formula, figure)
+    const r = selRange();
+    if (r && PV.caret && PV.caret.file === S.file) select(r[0], r[1]); else dblClick(e, true);
+  }
   else if (a === 'para') {   // the source paragraph at the caret: between blank lines
     const t = docText(), o = PV.caret.offset, re = /\n[ \t]*\n/g;
     let s = 0, x;
@@ -3700,16 +3706,21 @@ async function findFigureSource(op, pageNum) {
   return null;
 }
 
-async function dblClick(e) {
+// the last pointer pressed: a finger's double tap or long press selects, never switches views
+let lastPointer = 'mouse';
+document.addEventListener('pointerdown', (e) => { lastPointer = e.pointerType; }, true);
+const byTouch = (e) => !!(e && e.touch) || lastPointer === 'touch';
+async function dblClick(e, toSource) {
   if (e.target.closest('.fbox')) return;
   e.preventDefault();
   const h = await hit(e); if (!h || h.gap) return;
   // (Document view: a double-click switches to the LaTeX view, the source of what was clicked --
   // a word, citation, formula or figure -- selected; Split view: the caret here, the source beside
-  // it scrolled there)
-  const jump = mode() === 'doc';
+  // it scrolled there. By touch -- a long press, a double tap --: selected on the page, as in Split
+  // view; the menu's Show LaTeX switches: toSource true. Its Select word: false, never)
+  const jump = mode() === 'doc' && (toSource ?? !byTouch(e));
   const figOp = figureAt(h);
-  if (figOp) {
+  if (figOp && (jump || mode() !== 'doc')) {
     const loc = await findFigureSource(figOp, h.p);
     if (loc) { withFile(loc.file, () => select(loc.start, loc.end)); return; }
   }
@@ -4457,6 +4468,8 @@ function revealInEditor() {
 // loaded yet is fetched first), so the switch lands on the page drawn, not on a blank one.
 async function revealFromEditor(e, view) {
   const m = mode();
+  // (by touch, a double tap selects a word in the source: the LaTeX view stays)
+  if (m === 'latex' && byTouch(e)) return;
   if (m === 'doc' || !PV.pages || !$('#pages') || !view || view !== S.view) return;
   const pos = view.posAtCoords({x: e.clientX, y: e.clientY});
   if (pos == null) return;
