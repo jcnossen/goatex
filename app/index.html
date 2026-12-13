@@ -403,8 +403,7 @@ async function start() {
     else navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister())).catch(() => {});
   }
   // (without signing in: projects kept in this browser, localproj.js; signing in adds the server's repositories)
-  $('#who').innerHTML = !me.logged_in ? (me.oauth_configured ? '<a class="btn small" href="/auth/github">Sign in with GitHub</a>' : '') : `<a class="btn small" href="#claude" title="Let Claude (claude.ai, Claude Desktop, Claude Code) work on your projects">Connect to Claude</a>
-     ${me.avatar ? `<img src="${esc(me.avatar)}" alt="">` : ''}
+  $('#who').innerHTML = !me.logged_in ? (me.oauth_configured ? '<a class="btn small" href="/auth/github">Sign in with GitHub</a>' : '') : `${me.avatar ? `<img src="${esc(me.avatar)}" alt="">` : ''}
      ${esc(me.login)} · <a href="/auth/logout" class="muted">sign out</a>`;
   // a diff link, /diff/owner/repo/<commit>[..<commit>][/file]: the repository in the editor, what
   // changed since the first commit marked on its pages (the later version: the one being edited)
