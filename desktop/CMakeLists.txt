@@ -4,7 +4,7 @@ find_package(wxWidgets 3.2 REQUIRED COMPONENTS stc core base)
 include(${wxWidgets_USE_FILE})
 find_package(Freetype REQUIRED)
 add_executable(goatex-desktop WIN32 src/main.cpp src/edit.cpp src/elements.cpp src/page.cpp src/project.cpp
-    src/figures.cpp src/references.cpp src/import.cpp src/remote.cpp src/comments.cpp src/comment_panel.cpp src/mcp.cpp src/launch.cpp src/preamble.cpp src/resident.cpp)
+    src/figures.cpp src/references.cpp src/import.cpp src/remote.cpp src/comments.cpp src/comment_card.cpp src/navigation.cpp src/mcp.cpp src/launch.cpp src/preamble.cpp src/resident.cpp)
 if(WIN32)
   enable_language(RC)
   target_sources(goatex-desktop PRIVATE assets/goatex.rc)

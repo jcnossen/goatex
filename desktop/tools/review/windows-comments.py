@@ -1,7 +1,9 @@
-"""Compare isolated Windows comment workflows with web revision 1b9a3ac.
+"""Compare isolated Windows comment workflows with web revision d7eda60.
 
 The web module runs unmodified under Node with an in-memory file API. All
 native input goes through the real app on a disposable Windows desktop.
+Comments show over the document, as on the web since 0ec738d: a highlight
+and a marker per thread, and a card that opens on hover or on a click.
 """
 import argparse
 import hashlib
@@ -17,11 +19,12 @@ import zlib
 from windows_gui import C, W, Process, Startup, click, dimensions, grab, k, u, until, windows
 
 gui = importlib.import_module("windows-editing")
-REV = "1b9a3acbe567a92c1853b0477e1af7e1943ace86"
+REV = "d7eda602a661303a6ce447dce541976c536cafaa"
 FILE = ".goatex/comments.json"
 QUOTE = "target phrase"
 NOTE = "Tighten this wording before submission."
 REPLY = "Good catch, will revise."
+DELETE_REPLY = "×"   # the reply's delete button
 # Keep the web test's L6 target. A non-BMP character in a TeX comment makes
 # UTF-8 bytes, Unicode scalars and the browser's UTF-16 offsets all different.
 SOURCE = r"""\documentclass{article}
@@ -41,9 +44,11 @@ const args = JSON.parse(require("fs").readFileSync(0, "utf8"));
 let stored = args.initial;
 const from = args.text.indexOf(args.quote), to = from + args.quote.length;
 const env = {
-  document: {getElementById:()=>null, querySelector:()=>null, addEventListener(){}},
-  localStorage: {getItem:()=>"Alice"}, clearTimeout, setTimeout, URLSearchParams,
-  S: {repo:"local:review", file:"main.tex", view:{state:{
+  document: {getElementById:()=>null, querySelector:()=>null, querySelectorAll:()=>[], addEventListener(){},
+             documentElement:{addEventListener(){}}},
+  localStorage: {getItem:(k)=>k==="gtxCmtHide"?null:"Alice", setItem(){}, removeItem(){}},
+  clearTimeout, setTimeout, URLSearchParams, requestAnimationFrame:()=>0,
+  S: {repo:"local:review", file:"main.tex", view:{requestMeasure(){}, state:{
     doc:args.text, selection:{main:{from,to,head:to}}
   }}},
   api: async (_,body) => {
@@ -90,19 +95,67 @@ def press(ed, name):
     click(until(lambda: button(ed, name)))
 
 
+def card(ed):
+    return next((h for h, _, t in windows(parent=ed.frame) if t == "Comment card" and u.IsWindowVisible(h)), None)
+
+
+def in_card(ed, name):
+    c = card(ed)
+    return next((h for h, _, t in windows(parent=c) if t.replace("&", "") == name and u.IsWindowVisible(h)), None) if c else None
+
+
+def press_in_card(ed, name):
+    click(until(lambda: in_card(ed, name)))
+
+
 def sidebar(ed, count):
+    """The Comments button with its count of open threads, comments shown."""
     badge = "Comments" if count == 0 else f"Comments ({count})"
     until(lambda: button(ed, badge))
-    if not button(ed, "+ Comment"):
-        press(ed, badge)
-    until(lambda: button(ed, f"Open ({count})"))
 
 
-def visible_edits(ed):
-    fx, _, fw, _ = dimensions(ed.frame)
-    return sorted([h for h, cls, _ in labels(ed) if cls == "edit"
-                   and dimensions(h)[0] >= fx + fw - 320 and dimensions(h)[2] > 75],
+def card_edits(ed):
+    c = until(lambda: card(ed))
+    return sorted([h for h, cls, _ in windows(parent=c) if cls.lower() == "edit" and u.IsWindowVisible(h)],
                   key=lambda h: dimensions(h)[1])
+
+
+def canvas_pixels(ed, name):
+    path = gui.output / f"{gui.case}-{name}.png"
+    grab(ed.frame, path)
+    png = path.read_bytes()
+    pos = png.index(b"IDAT")
+    data = zlib.decompress(png[pos+4:pos+4+int.from_bytes(png[pos-4:pos], "big")])
+    fx, fy, width, _ = dimensions(ed.frame)
+    x, y, w, h = dimensions(ed.canvas)
+    def pixel(px, py):
+        start = (py + y - fy) * (3 * width + 1) + 1 + (px + x - fx) * 3
+        return tuple(data[start:start + 3])
+    return w, h, pixel
+
+
+def find_pin(ed):
+    """The thread's marker beside its line: the speech bubble drawn in it."""
+    w, h, pixel = canvas_pixels(ed, "pin")
+    open_card = card(ed)
+    cx, cy, cw, ch = dimensions(open_card) if open_card else (0, 0, 0, 0)
+    x0, y0, _, _ = dimensions(ed.canvas)
+    def inside(px, py):
+        return cx <= px + x0 < cx + cw and cy <= py + y0 < cy + ch
+    bubble = [(px, py) for py in range(20, h - 10) for px in range(20, w - 10)
+              if (lambda p: abs(p[0] - 138) < 14 and abs(p[1] - 92) < 14 and p[2] < 20)(pixel(px, py))
+              and not inside(px, py)]
+    assert bubble, "No comment marker on the page"
+    xs, ys = zip(*bubble)
+    return (min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2
+
+
+def open_thread(ed):
+    """A click on the marker: its card stays open."""
+    if not in_card(ed, "Reply"):
+        x, y = find_pin(ed)
+        click(ed.canvas, x, y)
+    until(lambda: in_card(ed, "Reply"))
 
 
 def check_anchor(root, source, status="open", quote=QUOTE):
@@ -182,10 +235,17 @@ def create(ed, mode):
     if mode == "document":
         gui.key(ed.tid, ord("M"), gui.CONTROL | gui.ALT)
     else:
-        sidebar(ed, 0)
-        press(ed, "+ Comment")
-    until(lambda: button(ed, "Cancel"))
-    author, composer = visible_edits(ed)
+        # The page menu's Add comment, while comments are shown.
+        glyphs = ed.glyphs()
+        _, x, y = glyphs["".join(g[0] for g in glyphs).index("targetphrase") + 2]
+        before = {h for h, cls, _ in windows(desk=gui.desktop) if cls == "#32768"}
+        pos = y << 16 | x
+        assert u.PostMessageW(ed.canvas, 0x204, 2, pos) and u.PostMessageW(ed.canvas, 0x205, 0, pos)
+        menu = until(lambda: next((h for h, cls, _ in windows(desk=gui.desktop)
+                                   if cls == "#32768" and u.IsWindowVisible(h) and h not in before), None))
+        assert u.PostMessageW(menu, 0x102, ord("a"), 1)
+    until(lambda: in_card(ed, "Cancel"))
+    author, composer = card_edits(ed)
     assert gui.focus(ed.tid) == composer
     click(author)
     gui.key(ed.tid, 36)
@@ -197,19 +257,25 @@ def create(ed, mode):
     if mode == "document":
         gui.key(ed.tid, 13, gui.CONTROL)
     else:
-        press(ed, "Comment")
+        press_in_card(ed, "Comment")
     root_id = thread(ed, reply=False)
     sidebar(ed, 1)
-    until(lambda: button(ed, "Reply"))
-    reply = visible_edits(ed)[-1]
+    # Posted: folded to its marker.
+    until(lambda: not card(ed))
+    open_thread(ed)
+    reply = card_edits(ed)[-1]
     click(reply)
     gui.type_text(ed.tid, REPLY)
     assert gui.caption(reply) == REPLY, gui.caption(reply)
     if mode == "document":
         gui.key(ed.tid, 13)
     else:
-        press(ed, "Reply")
+        press_in_card(ed, "Reply")
     thread(ed, root_id=root_id)
+    until(lambda: in_card(ed, DELETE_REPLY))
+    # A posted reply leaves the field empty for the next one.
+    until(lambda: (edits := card_edits(ed)) and gui.caption(edits[-1]) == "")
+    grab(ed.frame, gui.output / f"{gui.case}-thread.png")
     return root_id
 
 
@@ -232,7 +298,8 @@ def reanchor(ed, root_id):
         gui.key(ed.tid, 13)
     changed = SOURCE.replace("Introductory", "\n\n\nIntroductory")
     thread(ed, changed, root_id=root_id)
-    until(lambda: button(ed, "main.tex:L9"))
+    open_thread(ed)
+    until(lambda: in_card(ed, "main.tex:L9"))
     grab(ed.frame, gui.output / f"{gui.case}-shifted.png")
     # Scintilla can group adjacent newline insertions as one undo action.
     for _ in range(3):
@@ -241,68 +308,79 @@ def reanchor(ed, root_id):
         if (ed.folder / "main.tex").read_bytes() == SOURCE.encode():
             break
     thread(ed, root_id=root_id)
-    until(lambda: button(ed, "main.tex:L6"))
+    open_thread(ed)
+    until(lambda: in_card(ed, "main.tex:L6"))
 
 
-def snapshot(ed, action, click_pin=False):
-    path = gui.output / f"{gui.case}-{action}.png"
-    grab(ed.frame, path)
-    png = path.read_bytes()
-    pos = png.index(b"IDAT")
-    data = zlib.decompress(png[pos+4:pos+4+int.from_bytes(png[pos-4:pos], "big")])
-    fx, fy, width, _ = dimensions(ed.frame)
-    x, y, w, h = dimensions(ed.canvas)
-    highlight, pin = 0, []
-    for row in range(y - fy + 30, y - fy + h - 10):
-        start = row * (3 * width + 1) + 1 + (x - fx + 25) * 3
-        line = data[start:start + 3 * (w - 50)]
-        for offset, (r, b) in enumerate(zip(line[::3], line[2::3])):
-            if r > b + 20:
-                if offset + 25 > w - 55:
-                    pin.append((offset + 25, row - y + fy))
-                else:
-                    highlight += 1
-    if click_pin:
-        assert pin, "No page pin with the comments panel closed"
-        px, py = zip(*pin)
-        click(ed.canvas, sum(px) // len(px), sum(py) // len(py))
-    return {"highlight": highlight, "pin": len(pin)}
+def snapshot(ed, action):
+    w, h, pixel = canvas_pixels(ed, action)
+    highlight = marker = 0
+    for py in range(20, h - 10):
+        for px in range(20, w - 10):
+            r, g, b = pixel(px, py)
+            if abs(r - 138) < 14 and abs(g - 92) < 14 and b < 20:
+                marker += 1
+            elif r > b + 20 and g > b + 10:
+                highlight += 1
+    return {"highlight": highlight, "marker": marker}
+
+
+def hover(ed):
+    """The mouse over the commented text: the card at once; it folds a moment after the mouse leaves."""
+    glyphs = ed.glyphs()
+    _, x, y = glyphs["".join(g[0] for g in glyphs).index("targetphrase") + 3]
+    assert u.PostMessageW(ed.canvas, 0x200, 0, y << 16 | x)
+    until(lambda: in_card(ed, "Reply"))
+    grab(ed.frame, gui.output / f"{gui.case}-hover.png")
+    # The pointer is not really there: Windows reports it left, and the card folds.
+    until(lambda: not card(ed))
 
 
 def resolve(ed, root_id):
     ed.click_text("Introductory")
-    until(lambda: button(ed, "main.tex:L6"))
+    until(lambda: not card(ed))
+    hover(ed)
+    open_thread(ed)
+    until(lambda: in_card(ed, "main.tex:L6"))
     highlighted = snapshot(ed, "open")
-    press(ed, "Resolve")
+    pin = find_pin(ed)
+    press_in_card(ed, "Resolve")
     thread(ed, status="resolved", root_id=root_id)
     sidebar(ed, 0)
-    assert not button(ed, "main.tex:L6")
+    until(lambda: not card(ed))
     clear = snapshot(ed, "resolved")
-    for region in ("highlight", "pin"):
-        assert highlighted[region] > clear[region] + 10, f"Open {highlighted}, resolved {clear}"
-    press(ed, "Resolved (1)")
-    until(lambda: button(ed, "main.tex:L6"))
-    press(ed, "Reopen")
+    assert highlighted["highlight"] > clear["highlight"] + 10, f"Open {highlighted}, resolved {clear}"
+    assert highlighted["marker"] > 20 and clear["marker"] < 5, f"Open {highlighted}, resolved {clear}"
+    # The resolved thread keeps a faint marker in the same place: a click opens it, to reopen.
+    click(ed.canvas, *pin)
+    press_in_card(ed, "Reopen")
     thread(ed, root_id=root_id)
-    press(ed, "Open (1)")
-    until(lambda: button(ed, "main.tex:L6"))
+    sidebar(ed, 1)
+    until(lambda: in_card(ed, "Resolve"))
+    # The Comments button hides them all, and shows them again.
     press(ed, "Comments (1)")
-    until(lambda: not button(ed, "+ Comment"))
-    snapshot(ed, "margin", click_pin=True)
-    until(lambda: button(ed, "main.tex:L6"))
+    until(lambda: not card(ed))
+    hidden = snapshot(ed, "hidden")
+    assert hidden["marker"] < 5 and hidden["highlight"] + 10 < highlighted["highlight"], hidden
+    press(ed, "Comments (1)")
+    open_thread(ed)
+    until(lambda: in_card(ed, "main.tex:L6"))
     return {"open_pixels": highlighted, "resolved_pixels": clear}
 
 
 def check_jump(ed):
-    press(ed, "main.tex:L6")
-    # Ask the composer to quote the current selection. A caret alone would
-    # expand to a single word, so require both words in the new draft.
-    press(ed, "+ Comment")
-    until(lambda: button(ed, "Cancel"))
-    field = gui.focus(ed.tid)
-    quotes = [h for h, _, t in labels(ed) if QUOTE in t and dimensions(h)[1] < dimensions(field)[1]]
-    assert quotes, f"Jump did not select {QUOTE!r}"
-    press(ed, "Cancel")
+    # The card's location selects the commented text (in the source, in Split): a key replaces
+    # exactly the quote, and undo brings it back.
+    open_thread(ed)
+    press_in_card(ed, "main.tex:L6")
+    stc = until(lambda: button(ed, "stcwindow"))
+    until(lambda: gui.focus(ed.tid) == stc)
+    grab(ed.frame, gui.output / f"{gui.case}-jump.png")
+    path = ed.folder / "main.tex"
+    gui.type_text(ed.tid, "Q")
+    until(lambda: path.read_bytes() == SOURCE.replace(QUOTE, "Q").encode())
+    gui.key(ed.tid, ord("Z"), gui.CONTROL)
+    until(lambda: path.read_bytes() == SOURCE.encode())
 
 
 def restart(ed, root_id):
@@ -324,9 +402,12 @@ def restart(ed, root_id):
         ed.frame, ed.tid = frame, proc.tid
         until(lambda: button(ed, "2 pages"))
         press(ed, "Split")
+        time.sleep(.35)
+        ed.canvas = gui.Editor(frame, proc.tid, ed.folder, ed.state).canvas
         sidebar(ed, 1)
         thread(ed, root_id=root_id)
-        until(lambda: button(ed, "Delete reply"))
+        open_thread(ed)
+        until(lambda: in_card(ed, DELETE_REPLY))
         check_jump(ed)
         grab(frame, gui.output / f"{gui.case}-reloaded.png")
     except Exception:
@@ -350,7 +431,9 @@ def workflow(web, mode, fixture):
                 sidebar(ed, 1)
                 root_id = json.loads(fixture)["comments"][0]["id"]
                 thread(ed, root_id=root_id)
-                until(lambda: button(ed, "Delete reply"))
+                hover(ed)
+                open_thread(ed)
+                until(lambda: in_card(ed, DELETE_REPLY))
                 check_jump(ed)
             else:
                 root_id = create(ed, mode)
@@ -376,7 +459,7 @@ def main():
     parser.add_argument("bin", type=Path)
     web_repo = next((root for root in Path(__file__).resolve().parents
                      if (root / "app/comments.js").is_file()), Path("C:/dev/goatex"))
-    parser.add_argument("--web", type=Path, default=web_repo, help="Web repository containing revision 1b9a3ac")
+    parser.add_argument("--web", type=Path, default=web_repo, help="Web repository containing revision d7eda60")
     parser.add_argument("--out", type=Path, default=Path("build/review/comments"))
     modes = ["import", "document", "split", "replacement"]
     parser.add_argument("--case", choices=modes, action="append")

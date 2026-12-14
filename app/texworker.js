@@ -98,7 +98,7 @@ let fastDefer = false;
 self.onmessage = async (e) => {
   const m = e.data;
   try {
-    if (m.type === 'open') { if (m.defer === 'micro') { DEFER = (f) => Promise.resolve().then(f); fastDefer = true; } WTRACE = !!m.wtrace; VERIFY = !!m.verify; mainName = m.main || ''; curFile = m.cur || null; LOCAL = m.local || null; FRESH = !!m.fresh; opening = true; try { await open(m.repo); } finally { opening = false; } }
+    if (m.type === 'open') { if (m.defer === 'micro') { DEFER = (f) => Promise.resolve().then(f); fastDefer = true; } WTRACE = !!m.wtrace; VERIFY = !!m.verify; mainName = m.main || ''; curFile = m.cur || null; LOCAL = m.local || null; FRESH = !!m.fresh; GEN = m.gen || null; opening = true; try { await open(m.repo); } finally { opening = false; } }
     else if (m.type === 'projectFiles') {
       for (const [rel, bytes] of m.inputs) files[norm(docDir + '/' + rel)] = bytes;
     }
@@ -109,6 +109,10 @@ self.onmessage = async (e) => {
     // the pages and fetch the fonts the PDF needs)
     else if (m.type === 'files') whenIdle(() => post({type: 'files', repo: repoName, main: mainName, docDir, man, local: !!LOCAL, files: Object.entries(files), missing: [...missing],
                                          found: [...found.values()].filter((p) => !p.startsWith(docDir + '/')).map((p) => { try { return [p, M.FS.readFile(p)]; } catch (e) { return null; } }).filter(Boolean)}));
+    // (TeX started again for this document -- localtex.js restart --: what the last run wrote for the
+    // next to read, which the new worker's first run reads in its place)
+    else if (m.type === 'gen') whenIdle(() => post({type: 'gen', bib: lastBib, files: generatedNames().filter((f) => GEN_IN.test(f))
+      .map((f) => { const p = docDir + '/' + f; try { return [p, M.FS.readFile(p)]; } catch (e) { return null; } }).filter(Boolean)}));
     else if (m.type === 'log') { let text = ''; try { text = M.FS.readFile(docDir + '/' + job + '.log', {encoding: 'utf8'}); } catch (err) { /* none yet */ } post({type: 'log', text}); }   // (TeX's .log of the last run)
     else if (m.type === 'aux') whenIdle(() => {   // (the .aux files of the last run, once it is done: the labels' numbers, the citations' -- the page view's reference box)
       post({type:'aux', text:publishedAux});
@@ -148,6 +152,10 @@ let repoName = null, mainName = '', curFile = null;
 // base manifest)}. The server has nothing of it: the manifest is the base one (?local=1), the
 // document's files come with the open message, and a missed file can only be one of the TeX tree.
 let LOCAL = null, FRESH = false;
+// (a worker started again for the same document: the .aux, .bbl, .toc ... the one before wrote. Its
+// first run reads the labels' and citations' numbers the pages show: without them that run shows ??
+// and [?], and its reruns put the numbers back -- the lines move to and fro three times)
+let GEN = null;
 const q = (o) => new URLSearchParams(Object.assign(LOCAL ? {local: 1} : {repo: repoName, main: mainName}, o));
 // the TeX tree's files: one pack (cached by the digest of the files' hashes: immutable), else one by
 // one; the files the manifest has 'apart' (the font map: the same for every document) on their own,
@@ -413,6 +421,11 @@ async function open(repo) {
       outputDirs.add(rel.slice(0, rel.lastIndexOf('/') + 1));
     }
   }
+  for (const [p, d] of GEN && GEN.files || []) {
+    if (!GEN_IN.test(p) || !p.startsWith(docDir + '/') || files[p]) continue;
+    files[p] = d; doc.push([p, d]);
+  }
+  if (GEN) lastBib = GEN.bib ?? null;
   // the file open in the editor: as it is there (newer than the server's copy when not saved yet)
   if (curFile && curFile.path) {
     const p = norm(docDir + '/' + curFile.path), d = te.encode(curFile.text);
@@ -1480,7 +1493,8 @@ function bibNeeded(first) {
   lastBib = key;
   const none = !fileText(job + '.bbl') && bibNone !== key;
   if (none) bibNone = key;
-  return (first ? false : changed) || none;
+  // (carried over, lastBib: the citations' state the .bbl is of; BibTeX again if they changed since)
+  return (first && !GEN ? false : changed) || none;
 }
 let BibMod = null;
 async function bibtex() {

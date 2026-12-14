@@ -61,7 +61,7 @@ const char* const instructions =
 // Tool definitions, in the web connector's shape where the tools overlap.
 const char* const toolJson = R"JSON([
 {"name":"get_selection","title":"Current selection",
- "description":"What the user has selected or where the caret is in GOATeX now: the open file, the view (Document or Split), whether the selection was made on the typeset page or in the LaTeX source, the caret's line and column, the selected LaTeX with its range, the paragraph around it, the page it is on, and the file's version (for base_version). Call this when the user says 'this', 'here', 'the selection' or 'what I selected'.",
+ "description":"What the user has selected or where the caret is in GOATeX now: the open file, the view (LaTeX, Document or Split), whether the selection was made on the typeset page or in the LaTeX source, the caret's line and column, the selected LaTeX with its range, the paragraph around it, the page it is on, and the file's version (for base_version). Call this when the user says 'this', 'here', 'the selection' or 'what I selected'.",
  "inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},
  "annotations":{"readOnlyHint":true,"idempotentHint":true}},
 {"name":"replace_selection","title":"Replace selection",
