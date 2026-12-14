@@ -549,8 +549,8 @@ LP.nameOf = function (raw) {
 // (LP_TEMPLATES: templates.js)
 
 // ---------- start page ----------
-// (the newest GitHub release's installer: README "Install on Windows")
-LP.WIN_INSTALLER = 'https://github.com/jcnossen/goatex/releases/latest/download/GOATeX-Setup-x64.exe';
+// (the newest GitHub release's page, with the Windows installer: README "Install on Windows")
+LP.DESKTOP_PAGE = 'https://github.com/jcnossen/goatex/releases/latest';
 function lpKB(n) { return n < 1024 ? n + ' B' : n < 1 << 20 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
 LP.homeHtml = function () {
   const tl = typeof me !== 'undefined' && me && me.tex_local;
@@ -558,8 +558,8 @@ LP.homeHtml = function () {
     <div style="display:flex;gap:12px;flex-wrap:wrap">
       <button class="btn primary" id="lpnew" type="button" style="padding:12px 20px;font-size:15px">New paper</button>
       ${typeof me !== 'undefined' && me && me.standalone ? '' : '<a class="btn" href="#import" style="padding:12px 20px;font-size:15px">Import repository</a>'}
-      ${typeof me !== 'undefined' && me && me.standalone ? '' : `<a class="btn" id="lpwin" href="${LP.WIN_INSTALLER}" style="padding:12px 20px;font-size:15px"
-         title="GOATeX-Setup-x64.exe: the desktop app for 64-bit Windows, with TeX, the template packages and Git">Install Windows desktop version</a>`}
+      ${typeof me !== 'undefined' && me && me.standalone ? '' : `<a class="btn" id="lpwin" href="${LP.DESKTOP_PAGE}" target="_blank" rel="noopener" style="padding:12px 20px;font-size:15px"
+         title="The GOATeX desktop app for Windows, with TeX, the template packages and Git">Desktop version</a>`}
     </div>
     <div id="lpdrop" style="margin-top:18px;border:2px dashed var(--line);border-radius:12px;padding:26px;text-align:center">
       <div style="font-weight:500">Drop files, a folder or a .zip here</div>
