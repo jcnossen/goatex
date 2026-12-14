@@ -11,6 +11,28 @@ This is the open-source GOATeX: the editor and its TeX engine, for your own comp
 are kept in your browser. The hosted version, with accounts, GitHub and GitLab repositories and
 the Claude connector, is at [goatex.app](https://goatex.app).
 
+## Install on Windows
+
+**[Download GOATeX for Windows](https://github.com/jcnossen/goatex/releases/latest/download/GOATeX-Setup-x64.exe)**
+(`GOATeX-Setup-x64.exe`, for 64-bit Windows, 65 MB)
+
+1. Run `GOATeX-Setup-x64.exe`. It installs GOATeX for your account only, so it needs no
+   administrator rights. It goes into `%LOCALAPPDATA%\Programs\GOATeX`.
+2. The installer isn't signed, so Windows may show "Windows protected your PC". Choose
+   **More info**, then **Run anyway**.
+3. Leave **Open .tex files with GOATeX** ticked if you want to open papers by double-clicking them.
+   The first time you double-click a `.tex` file, Windows asks which app to use: choose GOATeX and
+   **Always**.
+4. Start GOATeX from the Start menu. It opens with an example paper. Use **New paper** to start from
+   a template, **Open folder** for a paper on your computer, or **Open repository** to clone one
+   from Git.
+
+The app includes the TeX engine, the LaTeX packages and fonts of its templates, and Git, so you don't
+need to install TeX Live. Choose **Agent** on the ribbon to let Claude Code or Claude desktop read and
+edit the open paper. To uninstall, go to **Settings > Apps > Installed apps > GOATeX**; your
+settings are kept. More about the desktop app, and how to build it, is in
+[desktop/README.md](desktop/README.md).
+
 ## How fast
 
 pdflatex typesets the whole document on every compile. GOATeX keeps TeX's state at checkpoints
