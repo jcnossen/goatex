@@ -6,6 +6,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <functional>
+#include <string>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -37,15 +39,30 @@ struct Page {
     std::map<size_t, wxAffineMatrix2D> imageTransforms;
     static Page load(const fs::path& state, const std::string& manifestLine);
 };
+// The page with a paragraph's lines from the resident engine's message (desktop-para.h) in place
+// of the lines it shows of it, those lines kept where they are (as many, the same first character
+// where it was); none otherwise. root: the folder TeX's file names are from; live: a page item's
+// source offset in the text TeX typeset the message from (-1: gone). The lines' characters carry
+// no source: their page from TeX follows at once.
+std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, const fs::path& root,
+                                    const std::function<int(const Span&)>& live, std::string* why = nullptr);
 class Painter {
     struct Impl;
     std::unique_ptr<Impl> impl;
 public:
     Painter();
     ~Painter();
+    // slot: the sheet's place in the document. A page new to it is drawn as the one it showed
+    // before with what changed drawn again (a keystroke's page: its paragraph's lines).
     void drawSheet(wxGraphicsContext& gc, const Page& page, const fs::path& project,
-                   const std::string& hash, double scale, double density);
-    void draw(wxGraphicsContext& gc, const Page& page, const fs::path& project);
+                   const std::string& hash, double scale, double density, size_t slot = size_t(-1));
+    // The sheet's raster at factor device pixels per page pixel (made as drawSheet makes it), or
+    // null if too large: to blit with a plain DC (GDI's BitBlt: GDI+ takes ~6 ms a sheet)
+    const wxBitmap* sheet(const Page& page, const fs::path& project, const std::string& hash,
+                          double factor, size_t slot = size_t(-1));
+    // only: the indices of the items to draw (all if null)
+    void draw(wxGraphicsContext& gc, const Page& page, const fs::path& project,
+              const std::vector<size_t>* only = nullptr);
     double advance(const Page& page,const Item& item);
     std::optional<PageHit> hit(const Page& page, double x, double y);
 };

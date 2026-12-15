@@ -82,9 +82,9 @@ struct NaturalLess {
         return a<b;
     }
 };
-enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment,
+enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, DiskTimer, CaretTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment,
     ResidentExit, ResidentLine,
-    CmdClone, CmdExport, CmdClose, CmdUpdates, CmdWebsite, CmdDocView, CmdSplitView, CmdShowComments, CmdShowGit, CmdShowChanges,
+    CmdClone, CmdExport, CmdClose, CmdUpdates, CmdWebsite, CmdLatexView, CmdDocView, CmdSplitView, CmdShowComments, CmdShowGit, CmdShowChanges,
     CmdThemeSystem, CmdThemeLight, CmdThemeDark, IdleTimer, CmdRecent=wxID_HIGHEST+500 };
 #ifndef GOATEX_VERSION
 #define GOATEX_VERSION "dev"
@@ -131,6 +131,17 @@ class Frame:public wxFrame {
     wxTimer flashTimer{this};
     std::string baseline,baseRev,endRev,rangeAnchor;
     std::map<fs::path,std::string> queuedSources;
+    // The edit the next preview pass answers first (the resident engine sends its paragraph's lines
+    // as soon as TeX broke them, and keeps a checkpoint at the paragraph's start): its file, the
+    // first byte changed, the paragraph's start (paraHint). file empty: none.
+    struct ParaEdit{fs::path file;size_t at=0,hint=0;long id=0;} paraEdit;
+    bool flushQueued=false;
+    // The resident engine's last preview pass, to start the next one as it (startPass)
+    struct LastResident{fs::path entry;std::vector<wxString> args;wxExecuteEnv env;bool fastPass;};
+    std::optional<LastResident> lastResident;
+    // The preamble format a pass uses, for the preamble text it was found for (finding it stats
+    // and reads several files: ~8 ms of every keystroke's pass). ok false: find it again.
+    struct {fs::path entry;std::string text;fs::path format;bool ok=false;} formatMemo;
     std::map<fs::path,Marks> marks;
     std::map<std::pair<std::string,fs::path>,std::string> blobs;
     std::optional<Span> caret;
@@ -150,13 +161,14 @@ private:
     fs::path runEntry;
     // Keep clicks on the last visible frame valid while TeX works on newer text.
     struct SourceChange {fs::path file;int position,delta;};
+    std::pair<fs::path,std::string> mirrorEntry; // the entry's text as this app last wrote it to the mirror
     std::vector<SourceChange> pendingChanges;
     size_t runChangeCount=0;
     std::unique_ptr<wxConfigBase> preferences = wxGetenv("GOATEX_REVIEW")
         ? std::unique_ptr<wxConfigBase>(new wxFileConfig("GOATeX review","",label(fs::temp_directory_path()/"review.ini")))
         : std::unique_ptr<wxConfigBase>(new wxConfig("GOATeX Desktop"));
     wxConfigBase& settings=*preferences;
-    wxTimer saveTimer{this,SaveTimer},gitTimer{this,GitTimer},watch{this,WatchTimer};
+    wxTimer saveTimer{this,SaveTimer},diskTimer{this,DiskTimer},caretTimer{this,CaretTimer},gitTimer{this,GitTimer},watch{this,WatchTimer};
     wxStopWatch typingBurst;
     wxTimer undoTimer{this},hintTimer{this};
     enum class Gesture {None,Typing,Deleting,Formula};
@@ -916,32 +928,75 @@ private:
         drawFiles();layout();compare();if(activate&&(!doc||view!=View::Document))source->SetFocus();
         if(doc)compile();
     }
-    bool flush(){
-        saveTimer.Stop();if(!project)return true;
+    // where the paragraph around byte x starts (after the blank line before it), and the checkpoint
+    // for it: before the blank lines in front of it (texworker.js paraStart, paraHint)
+    static size_t paraStart(const std::string& b,size_t x){
+        for(size_t i=std::min(x,b.size());i-->1;){
+            if(b[i]!='\n')continue;
+            size_t j=i;
+            while(j>0&&(b[j-1]==' '||b[j-1]=='\t'||b[j-1]=='\r'))--j;
+            if(j>0&&b[j-1]=='\n')return i+1;
+        }
+        return 0;
+    }
+    static size_t paraHint(const std::string& b,size_t k){
+        for(;;){
+            if(k==0)return 0;
+            size_t a=k-1;while(a>0&&b[a-1]!='\n')--a;
+            bool blank=true;
+            for(size_t q=a;q<k;++q)if(b[q]!=' '&&b[q]!='\t'&&b[q]!='\r'&&b[q]!='\n'){blank=false;break;}
+            if(!blank)return k;
+            k=a;
+        }
+    }
+    // A keystroke's text goes to TeX at once; to the file itself a moment later (writing it holds
+    // the UI thread ~6 ms, while TeX's page comes): disk.due until then. Every other flush() writes it.
+    struct {bool due=false;fs::path file;std::string original,content;int retries=0;} disk;
+    bool writeDisk(){
+        if(!disk.due||!project)return true;
+        diskTimer.Stop();
         try{
-            finishCommentErase();
-            if(!dirty){if(comments.dirty())saveComments();return true;}
-            trace("save");auto content=str(source->GetText());project->save(file,baseline,content);
-            queuedSources[file]=content;
-            baseline=std::move(content);saveRetries=0;dirty=false;source->SetSavePoint();report("saved");
-            gitTimer.StartOnce(700);if(!project->entry.empty())compile();
-            if(comments.dirty()){saveComments();commentCard->refresh();}
+            project->save(disk.file,disk.original,disk.content);trace("saved");
+            disk.due=false;disk.retries=0;
             return true;
         }catch(const SaveAccessError& e){
-            if(saveRetries<4){
-                saveTimer.StartOnce(100<<saveRetries++);
-                report("Waiting to save "+label(file));
-            }else report(utf(e.what()));
+            if(disk.retries<4){diskTimer.StartOnce(100<<disk.retries++);report("Waiting to save "+label(disk.file));}
+            else report(utf(e.what()));
             return false;
         }catch(const std::exception& e){report(utf(e.what()));return false;}
     }
+    bool flush(bool later=false){
+        saveTimer.Stop();if(!project)return true;
+        try{
+            finishCommentErase();
+            if(!dirty){if(comments.dirty())saveComments();return writeDisk();}
+            trace("save");auto content=str(source->GetText());
+            // TeX first (it reads the mirror), then the file itself
+            queuedSources[file]=content;
+            if(!project->entry.empty()){
+                size_t at=0;const size_t n=std::min(baseline.size(),content.size());
+                while(at<n&&baseline[at]==content[at])++at;
+                paraEdit={file,at,paraHint(content,paraStart(content,at)),revision};
+                compile();
+            }
+            if(disk.due&&disk.file!=file&&!writeDisk())return false;
+            if(!disk.due){disk.original=baseline;disk.file=file;disk.retries=0;}
+            disk.content=content;disk.due=true;
+            if(later)diskTimer.StartOnce(150);
+            else if(!writeDisk())return false;
+            baseline=std::move(content);saveRetries=0;dirty=false;source->SetSavePoint();report("saved");
+            gitTimer.StartOnce(700);
+            if(comments.dirty()){saveComments();commentCard->refresh();}
+            return true;
+        }catch(const std::exception& e){report(utf(e.what()));return false;}
+    }
     void external(){
-        if(!project||file.empty()||dirty||engine||exporter||!IsActive())return;
+        if(!project||file.empty()||dirty||disk.due||engine||exporter||!IsActive())return;
         if(comments.refresh()){updateComments();commentCard->refresh();}
         if(!fs::is_regular_file(project->folder/file))return;
         auto actual=bytes(project->folder/file);if(actual==baseline)return;
         hideElement();stopsReady=false;auto pos=source->GetCurrentPos();loading=true;source->SetText(utf(actual));source->GotoPos(std::min(pos,source->GetTextLength()));loading=false;
-        figures.clear();put(project->mirror/file,actual);baseline=actual;++revision;valid=false;report("updated from disk");compile();gitTimer.StartOnce(350);
+        figures.clear();put(project->mirror/file,actual);if(file==project->entry)mirrorEntry={file,actual};baseline=actual;++revision;valid=false;report("updated from disk");compile();gitTimer.StartOnce(350);
         if(comments.reanchor(file,actual)){updateComments();commentCard->refresh();}
     }
     void clonePaper(){
@@ -1038,6 +1093,7 @@ private:
         file->Append(wxID_EXIT,"E&xit");
         bar->Append(file,"&File");
         viewMenu=new wxMenu;
+        viewMenu->AppendRadioItem(CmdLatexView,"&LaTeX source");
         viewMenu->AppendRadioItem(CmdDocView,"&Document");
         viewMenu->AppendRadioItem(CmdSplitView,"&Split: source and pages");
         viewMenu->AppendSeparator();
@@ -1060,8 +1116,9 @@ private:
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{exportPdf();});},CmdExport);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{if(flush())showStart(true);});},CmdClose);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){Close();},wxID_EXIT);
-        Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(false);},CmdDocView);
-        Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(true);},CmdSplitView);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(View::Latex);},CmdLatexView);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(View::Document);},CmdDocView);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(View::Split);},CmdSplitView);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){if(project)showComments(!commentsShown);updateMenus();},CmdShowComments);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){showMarks=!showMarks;settings.Write("changes",showMarks);marksButton->on(showMarks);canvas->Refresh();updateMenus();},CmdShowChanges);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){gitShown=commentsShown||!gitShown;commentsShown=false;settings.Write("git",gitShown);layout();},CmdShowGit);
@@ -1081,8 +1138,8 @@ private:
         auto bar=GetMenuBar();if(!bar||!viewMenu)return;
         bool pv=!starting&&showingDoc(),open=!starting&&project,hasGit=open&&project->history.repository;
         bar->Enable(CmdSave,open);bar->Enable(CmdExport,pv&&!exporter);bar->Enable(CmdClose,open);
-        bar->Enable(CmdDocView,pv);bar->Enable(CmdSplitView,pv);
-        bar->Check(splitMode?CmdSplitView:CmdDocView,true);
+        bar->Enable(CmdLatexView,open);bar->Enable(CmdDocView,pv);bar->Enable(CmdSplitView,pv);
+        bar->Check(view==View::Split?CmdSplitView:view==View::Latex?CmdLatexView:CmdDocView,true);
         bar->Enable(CmdShowComments,open);bar->Check(CmdShowComments,commentsShown);
         bar->Enable(CmdShowChanges,hasGit&&pv);bar->Check(CmdShowChanges,showMarks);
         bar->Enable(CmdShowGit,hasGit);bar->Check(CmdShowGit,gitShown&&!commentsShown);
@@ -1129,12 +1186,12 @@ private:
         if(!flush()||engine)return;
         if(dir.empty()){wxDirDialog dialog(this,"Open a project folder");if(dialog.ShowModal()!=wxID_OK)return;dir=pathOf(dialog.GetPath());}
         trace("open");auto next=std::make_unique<Project>(dir);trace("project read");
-        stopPreamble();stopResident();
+        stopPreamble();stopResident();mirrorEntry={};
         opening=false;
         previewPass={};exportPass={};
         pendingChanges.clear();
         figures.clear();
-        project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();queuedSources.clear();caret.reset();painter=std::make_unique<Painter>();
+        project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();queuedSources.clear();formatMemo.ok=false;caret.reset();painter=std::make_unique<Painter>();
         baseRev=endRev=rangeAnchor="";dirty=false;valid=false;pageFocus=false;++revision;message->reset();note("");report("");
         commentCard->fold();
         loadFolders();trace("folders");
@@ -1229,7 +1286,7 @@ private:
         preambleText=pre.text;preambleStamp=pre.stamp;
     }
     void preambleBuilt(wxProcessEvent& e){
-        delete preambler;preambler=nullptr;preamblePid=0;
+        delete preambler;preambler=nullptr;preamblePid=0;formatMemo.ok=false;
         if(closing){if(!engine&&!exporter)Destroy();return;}
         std::error_code ec;
         if(!project||preambleProject!=project->state||project->entry!=preambleEntry){fs::remove_all(preambleDir,ec);return;}
@@ -1258,6 +1315,20 @@ private:
     }
     void startPass(bool output){
         auto& pass=output?exportPass:previewPass;
+        // (the resident engine's next run for the same document and preamble: as its last one; the
+        // executable, environment and format looked up again cost ~4 ms of each keystroke)
+        const bool preview=!output&&!pass.runningBibtex&&!preambler;
+        if(preview&&residentUsable()&&resident&&resident->running&&formatMemo.ok&&lastResident&&lastResident->entry==pass.entry){
+            // (the entry's text as last written to the mirror: reading it back costs ~3 ms)
+            const auto text=mirrorEntry.first==pass.entry?mirrorEntry.second:bytes(project->mirror/pass.entry);
+            const auto start=preamble::documentStart(text);
+            if(start&&text.compare(0,*start,formatMemo.text)==0&&formatMemo.entry==pass.entry){
+                auto env=lastResident->env;
+                fastPass=lastResident->fastPass;
+                if(startResident(lastResident->args,env,project->state))return;
+            }
+        }
+        lastResident.reset();
         auto exe=executable(pass.runningBibtex?"goatex-bibtex":output?"goatex-pdf":"goatex-engine");
         if(!fs::is_regular_file(exe))throw std::runtime_error("Missing native executable: "+exe.u8string());
         auto state=output?project->temp/"export":project->state;fs::create_directories(state);
@@ -1267,7 +1338,11 @@ private:
         env.cwd=label(pass.runningBibtex?state:root);
         fastPass=false;fs::path format;
         if(!output&&!pass.runningBibtex&&!preambler){
-            format=preambleFormat(preambleOf(pass.entry));fastPass=!format.empty();
+            const auto text=bytes(project->mirror/pass.entry);const auto start=preamble::documentStart(text);
+            const auto head=start?text.substr(0,*start):std::string{};
+            if(formatMemo.ok&&start&&formatMemo.entry==pass.entry&&formatMemo.text==head)format=formatMemo.format;
+            else{format=preambleFormat(preambleOf(pass.entry));formatMemo={pass.entry,head,format,start.has_value()};}
+            fastPass=!format.empty();
             static std::set<fs::path> touched;
             if(fastPass&&touched.insert(format).second)preamble::touch(format);
         }
@@ -1284,7 +1359,10 @@ private:
         }else{
             args.insert(args.end(),{"-progname=pdflatex",fastPass?"-fmt="+label(pass.entry.stem()):wxString("-fmt=pdflatex"),"-no-shell-escape","-interaction=batchmode","-halt-on-error","-no-parse-first-line","-output-directory="+label(state),label(pass.entry.filename())});
         }
-        if(!output&&!pass.runningBibtex&&residentUsable()&&startResident(args,env,state))return;
+        if(!output&&!pass.runningBibtex&&residentUsable()&&startResident(args,env,state)){
+            if(preview)lastResident=LastResident{pass.entry,args,env,fastPass};
+            return;
+        }
         std::vector<const wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.wc_str());argv.push_back(nullptr);
         if(!output&&!pass.runningBibtex){
             stopResident();   // (it holds the manifest open)
@@ -1346,6 +1424,7 @@ private:
         if(!project||project->entry.empty()||engine)return;
         for(const auto& [path,content]:queuedSources){
             put(project->mirror/path,content);
+            if(path==project->entry)mirrorEntry={path,content};
             if(path!=file&&comments.hasFile(path))comments.sync(path,content);
         }
         queuedSources.clear();
@@ -1434,7 +1513,8 @@ private:
             pageChanges[published]=runChangeCount;
         }
         stopsReady=false;
-        if(!final)arrangePages();
+        // (on screen now: the rest of the pass -- its other pages, its end -- comes after)
+        if(!final){arrangePages();if(loaded&&residentPass)canvas->Update();}
         // (the formula's card or editor follows the formula as the new page shows it)
         if(activeElement&&elementInk()){
             if(elementHint->IsShown())elementHint->Move(elementBoxAt(elementHint->GetSize(),elementHint->GetPosition()));
@@ -1464,7 +1544,7 @@ private:
         if(code==-1){if(!dirty)compile();return;}
         if(fastPass&&code!=0&&fastPassBroke()){
             // Never again for this preamble: typeset it in full.
-            auto pre=preambleOf(runEntry);if(pre.usable)preamble::reject(pre.dir,pre.text,pre.stamp);
+            auto pre=preambleOf(runEntry);if(pre.usable)preamble::reject(pre.dir,pre.text,pre.stamp);formatMemo.ok=false;
             if(current)startPass(false);else if(!dirty)compile();
             return;
         }
@@ -1554,6 +1634,7 @@ private:
         dc.DrawLabel(what+wxString::FromUTF8("\u2026"),wxRect(sheet.x,sheet.y+h/12,w,2*row+20),wxALIGN_CENTER);
     }
     void paint(wxPaintEvent&){
+        caretTimer.Stop();
         pins.clear();commentBoxes.clear();
         wxAutoBufferedPaintDC dc(canvas);dc.SetBackground(wxBrush(desk));dc.Clear();
         if(pages.empty()){
@@ -1563,16 +1644,40 @@ private:
         }
         canvas->PrepareDC(dc);
         wxStopWatch painting;
-        std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));if(!gc||!painter)return;
+        if(!painter)return;
         if(pageFocus && valid)prepareStops();
         int top=canvas->GetViewStart().y,bottom=top+canvas->GetClientSize().y;
-        for(size_t n=0;n<sheets.size();++n){
-            auto& box=sheets[n];if(box.y+box.h<top||box.y>bottom)continue;
+        auto shown=[&](const Sheet& box){return !(box.y+box.h<top||box.y>bottom);};
+        // The shadows (rings round each sheet, as the three stacked page-sized fills they were:
+        // those blended a page of pixels each, ~3 ms a sheet with GDI+), then the sheets
+        if(std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::Create(dc)}){
             gc->SetPen(*wxTRANSPARENT_PEN);
-            for(int d=3;d>=1;--d){gc->SetBrush(wxBrush(wxColour(0,0,0,7)));gc->DrawRectangle(box.x-d,box.y-d+1,box.w+2*d,box.h+2*d);}
-            gc->SetBrush(*wxWHITE_BRUSH);gc->DrawRectangle(box.x,box.y,box.w,box.h);
+            for(const auto& box:sheets){
+                if(!shown(box))continue;
+                for(int d=3;d>=1;--d){
+                    gc->SetBrush(wxBrush(wxColour(0,0,0,7*(4-d))));
+                    const double x0=box.x-d,y0=box.y-d+1,x1=box.x+box.w+d,y1=box.y+box.h+d+1;
+                    const double ix0=box.x-d+1,iy0=box.y-d+2,ix1=box.x+box.w+d-1,iy1=box.y+box.h+d;
+                    gc->DrawRectangle(x0,y0,x1-x0,iy0-y0);gc->DrawRectangle(x0,iy1,x1-x0,y1-iy1);
+                    gc->DrawRectangle(x0,iy0,ix0-x0,iy1-iy0);gc->DrawRectangle(ix1,iy0,x1-ix1,iy1-iy0);
+                }
+            }
+        }
+        // (a sheet's raster blitted by the DC where it is at device pixels -- GDI's BitBlt; GDI+ takes
+        // ~6 ms a sheet --, else drawn by the graphics context)
+        const double density=canvas->GetContentScaleFactor();
+        std::vector<char> blitted(sheets.size(),0);
+        if(density==1)for(size_t n=0;n<sheets.size();++n){
+            const auto& box=sheets[n];
+            if(!shown(box)||box.x!=std::round(box.x)||box.y!=std::round(box.y))continue;
+            if(auto* image=painter->sheet(pages[n],project->mirror,pageKeys[n],box.scale,n)){dc.DrawBitmap(*image,int(box.x),int(box.y));blitted[n]=1;}
+        }
+        std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));if(!gc)return;
+        for(size_t n=0;n<sheets.size();++n){
+            auto& box=sheets[n];if(!shown(box))continue;
+            if(!blitted[n]){gc->SetPen(*wxTRANSPARENT_PEN);gc->SetBrush(*wxWHITE_BRUSH);gc->DrawRectangle(box.x,box.y,box.w,box.h);}
             gc->PushState();gc->Translate(box.x,box.y);
-            painter->drawSheet(*gc,pages[n],project->mirror,pageKeys[n],box.scale,canvas->GetContentScaleFactor());
+            if(!blitted[n])painter->drawSheet(*gc,pages[n],project->mirror,pageKeys[n],box.scale,density,n);
             gc->Scale(box.scale,box.scale);
             drawComments(*gc,n,box);
             drawMarks(*gc,pages[n],box.scale);
@@ -2313,7 +2418,10 @@ void closePicker(){
             source->SetTargetStart(edit->a);source->SetTargetEnd(edit->b);
             source->ReplaceTarget(utf(edit->insert));
         }
-        source->GotoPos(edit->caret);anchor=edit->caret;canvas->Refresh(false);
+        source->GotoPos(edit->caret);anchor=edit->caret;
+        // (an edit: its page comes from the resident engine in a few ms, see caretTimer)
+        if((edit->a!=edit->b||!edit->insert.empty())&&residentUsable())caretTimer.StartOnce(60);
+        else canvas->Refresh(false);
     }
     void replaceElement(){
         if(!activeElement||!editingElement)return;
@@ -2905,7 +3013,8 @@ void closePicker(){
         else if(key==WXK_END){if(ext)source->LineEndExtend();else source->LineEnd();}
         else if(key==WXK_ESCAPE){source->GotoPos(source->GetCurrentPos());anchor=source->GetCurrentPos();}
         else if(key==WXK_TAB)return;
-        else {e.Skip();return;}canvas->Refresh(false);
+        else {e.Skip();return;}
+        if(!caretTimer.IsRunning())canvas->Refresh(false);
     }
     // Copy, cut or paste on the page, with the selection's LaTeX markup. False: a figure was pasted.
     bool pageClipboard(int key){
@@ -3075,8 +3184,13 @@ public:
             ++revision;saveRetries=0;dirty=true;valid=false;report("editing...");trace("edit");
             // A short pause produces a frame promptly. Continuous typing also
             // produces frames, without starting a native process for every key.
-            saveTimer.StartOnce(std::clamp(90-int(typingBurst.Time()),1,24));
-            if(pageFocus)canvas->Refresh(false);});
+            // With the resident engine at once (a newer key stops its pass: no process per key)
+            // (posted: ahead of the page's repaint for the caret, a timer would come after it)
+            if(residentUsable()){if(!flushQueued){flushQueued=true;CallAfter([this]{flushQueued=false;safely([&]{flush(true);});});}}
+            else saveTimer.StartOnce(std::clamp(90-int(typingBurst.Time()),1,24));
+            // (the caret on the page: with the resident engine its new page is due in a few ms, and
+            // painting the old one first only holds it up; drawn then, or after 60 ms)
+            if(pageFocus){if(residentUsable())caretTimer.StartOnce(60);else canvas->Refresh(false);}});
         source->Bind(wxEVT_SET_FOCUS,[this](wxFocusEvent& e){endGesture();hideElement();undoList.reset();generated=false;pageFocus=false;canvas->Refresh(false);e.Skip();});
         ime->Bind(wxEVT_TEXT,[this](wxCommandEvent&){
             if(picking){safely([&]{fillPicker();});return;}
@@ -3193,6 +3307,8 @@ public:
             catch(const std::exception&){pageTimer.Stop();} // retry at process exit
         },pageTimer.GetId());
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{flush();});},SaveTimer);
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{writeDisk();});},DiskTimer);
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){canvas->Refresh(false);},CaretTimer);
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{
             if(!project||!project->history.repository)return;
             if(!project->history.loaded)refreshGit();   // (if the first pass has not ended yet)

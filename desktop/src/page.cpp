@@ -4,6 +4,7 @@
 #include <wx/brush.h>
 #include <wx/dcmemory.h>
 #include <list>
+#include <unordered_map>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <charconv>
 #include <limits>
+#include <climits>
 #include <string_view>
 
 static std::string afterSpace(std::istream& s) {
@@ -192,6 +194,164 @@ Page Page::load(const fs::path& state, const std::string& manifest) {
     return p;
 }
 
+// ---- The edited paragraph's lines, before its page (desktop/tools/desktop-para.h) ----
+// The message: "F" font lines as a page's, then per line "l <dv> <width> <ht> <dp>" and its
+// characters "t <font> <code> <h> <dv> [<offset>[:<extra>]]" (after "s <fid> <name>": that file's
+// absolute byte offsets) and rules "r <h> <bottom> <w> <ht>", in scaled points from the line box's
+// left edge and its baseline; "g" (glue), "x" (material not followed: no splice).
+namespace {
+struct ParaChar { int font, code; long h, dv; int file; int offset; };
+struct ParaRule { long h, bottom, w, ht; };
+struct ParaLine { long dv, width, ht, dp; std::vector<ParaChar> chars; std::vector<ParaRule> rules; };
+}
+
+std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, const fs::path& root,
+                                    const std::function<int(const Span&)>& live, std::string* why) {
+    auto no = [&](const char* reason) -> std::optional<Page> { if (why) *why = reason; return std::nullopt; };
+    std::map<int, Font> fonts;
+    std::map<int, fs::path> files;
+    std::vector<ParaLine> lines;
+    int file = 0;
+    std::string_view rest(para);
+    while (!rest.empty()) {
+        auto line = rest.substr(0, rest.find('\n'));
+        rest.remove_prefix(line.size() + (line.size() < rest.size()));
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty()) continue;
+        const char op = line[0];
+        GdlRow row{line.data() + 1, line.data() + line.size()};
+        try {
+            if (op == 'x') return no("material not followed");
+            if (op == 'l') {
+                ParaLine l{};
+                l.dv = row.number<long>(); l.width = row.number<long>(); l.ht = row.number<long>(); l.dp = row.number<long>();
+                lines.push_back(std::move(l));
+            } else if (op == 's') {
+                file = row.number<int>();
+                row.more();
+                files[file] = (root / fs::u8path(row.pos, row.end)).lexically_normal();
+            } else if (op == 't') {
+                if (lines.empty()) return no("a character before a line");
+                ParaChar c{};
+                c.font = row.number<int>(); c.code = row.number<int>(); c.h = row.number<long>(); c.dv = row.number<long>();
+                c.file = -1; c.offset = -1;
+                if (row.more()) { c.file = file; c.offset = row.number<int>(); }
+                lines.back().chars.push_back(c);
+            } else if (op == 'r') {
+                if (lines.empty()) return no("a rule before a line");
+                ParaRule r{};
+                r.h = row.number<long>(); r.bottom = row.number<long>(); r.w = row.number<long>(); r.ht = row.number<long>();
+                lines.back().rules.push_back(r);
+            } else if (op == 'F') {
+                std::istringstream in(std::string(row.pos, row.end));
+                int id, size, slant = 0, extend = 0;
+                std::string tfm, ps, path, enc;
+                in >> id >> size >> tfm >> ps;
+                if (in.peek() == '\t') { in.get(); std::getline(in, path, '\t'); std::getline(in, enc, '\t'); }
+                else in >> path >> enc;
+                in >> slant >> extend;
+                // (no file: TeX finds a font's file when a page with it ships -- the page shown has it then,
+                // by the same number --; or a virtual font, whose characters' own glyphs the message lacks)
+                if (path.empty() || path == "-") {
+                    auto o = shown.fonts.find(id);
+                    if (o == shown.fonts.end() || o->second.file.empty() || o->second.file == "-" ||
+                        std::abs(o->second.size - size * pixel) > 1e-9) return no("a font the page does not show");
+                    continue;
+                }
+                fonts[id] = {fs::u8path(path), fs::u8path(enc), size * pixel, slant / 1000., extend ? extend / 1000. : 1.};
+            }
+        } catch (const std::exception&) { return no("unreadable message"); }
+    }
+    if (lines.empty() || lines.front().chars.empty()) return no("no lines");
+    for (const auto& [id, f] : fonts) {
+        auto o = shown.fonts.find(id);
+        if (o != shown.fonts.end() && (o->second.file != f.file || o->second.size != f.size)) return no("another font of the same number");
+    }
+    // The paragraph's text: its first and last characters' offsets (TeX's text)
+    const ParaChar* first = nullptr; const ParaChar* last = nullptr;
+    for (const auto& l : lines) for (const auto& c : l.chars) if (c.offset >= 0) { if (!first) first = &c; last = &c; }
+    if (!first || !files.count(first->file)) return no("no source positions");
+    const fs::path& path = files.at(first->file);
+    // The page's lines of it: its first character (unchanged by the edit) and its last
+    const Item* oldFirst = nullptr; const Item* oldLast = nullptr; const Item* oldStart = nullptr;
+    int lastAt = -1, startAt = INT_MAX;
+    double top = 1e30, bottom = -1e30;
+    for (const auto& i : shown.items) {
+        if ((i.kind != 'c' && i.kind != 'C' && i.kind != 't') || i.source.file.native() != path.native()) continue;
+        const int at = live(i.source);
+        if (at < first->offset || at > last->offset) continue;
+        if (at == first->offset && !oldFirst) oldFirst = &i;
+        if (at < startAt) { startAt = at; oldStart = &i; }
+        if (at > lastAt) { lastAt = at; oldLast = &i; }
+        top = std::min(top, i.y); bottom = std::max(bottom, i.y);
+    }
+    if (!oldLast) return no("not on this page");
+    const auto& L0 = lines.front();
+    double left, base;
+    if (oldFirst && oldFirst->code == first->code) {
+        // (its first character where it was: the lines' left edge and first baseline from it)
+        left = oldFirst->x - first->h * pixel; base = oldFirst->y - first->dv * pixel;
+    } else {
+        // (an edit at its start: the left edge where the lines after the first begin, on the page and
+        // in TeX's lines; the first baseline where the page's first character of it is)
+        if (lines.size() < 2 || !oldStart) return no("its first character changed");
+        long minH = LONG_MAX;
+        for (size_t k = 1; k < lines.size(); ++k) if (!lines[k].chars.empty()) minH = std::min(minH, lines[k].chars.front().h);
+        double minX = 1e30;
+        for (const auto& i : shown.items) {
+            if ((i.kind != 'c' && i.kind != 'C') || i.source.file.native() != path.native() || i.y < oldStart->y + 3) continue;
+            const int at = live(i.source);
+            if (at >= first->offset && at <= last->offset) minX = std::min(minX, i.x);
+        }
+        if (minH == LONG_MAX || minX > 1e29) return no("its first character changed");
+        left = minX - minH * pixel; base = oldStart->y - first->dv * pixel;
+    }
+    // As many lines (the last baseline where it was): what follows stays where it is
+    const double newLast = base + lines.back().dv * pixel;
+    const double oldLastBase = oldLast->y - last->dv * pixel;
+    if (std::abs(newLast - oldLastBase) > .5) return no("its last line moves");
+    // The lines' boxes: from the first line's top to the last line's bottom, the line's width
+    const double y0 = std::min(base - L0.ht * pixel, top) - 1, y1 = std::max(newLast + lines.back().dp * pixel, bottom) + 1;
+    const double x0 = left - 3, x1 = left + L0.width * pixel + 3;
+    Page page;
+    page.width = shown.width; page.height = shown.height;
+    page.fonts = shown.fonts;
+    for (const auto& [id, f] : fonts) page.fonts.emplace(id, f);
+    page.items.reserve(shown.items.size() + 64);
+    for (size_t n = 0; n < shown.items.size(); ++n) {
+        const auto& i = shown.items[n];
+        const bool inside = i.y >= y0 && i.y <= y1 && i.x >= x0 && i.x <= x1 && i.kind != 'I';
+        if (!inside) {
+            auto t = shown.imageTransforms.find(n);
+            if (t != shown.imageTransforms.end()) page.imageTransforms.emplace(page.items.size(), t->second);
+            page.items.push_back(i);
+            continue;
+        }
+        // (coloured text there -- a link, \textcolor --: the message has no colours)
+        if (i.red || i.green || i.blue) return no("coloured text");
+    }
+    // (in scaled points, as the page's are -- whole numbers, then pixels --: TeX's page to come has the
+    // same positions, nothing of it to draw again)
+    const long long leftSp = std::llround(left / pixel), baseSp = std::llround(base / pixel);
+    for (const auto& l : lines) {
+        for (const auto& c : l.chars) {
+            if (!page.fonts.count(c.font)) return no("a font without its description");
+            Item item;
+            item.kind = 'c'; item.font = c.font; item.code = c.code;
+            item.x = double(leftSp + c.h) * pixel; item.y = double(baseSp + l.dv + c.dv) * pixel;
+            page.items.push_back(std::move(item));
+        }
+        for (const auto& r : l.rules) {
+            Item item;
+            item.kind = 'R';
+            item.x = double(leftSp + r.h) * pixel; item.y = double(baseSp + l.dv + r.bottom) * pixel;
+            item.w = double(r.w) * pixel; item.h = double(r.ht) * pixel;
+            page.items.push_back(std::move(item));
+        }
+    }
+    return page;
+}
+
 struct Outline {
     wxGraphicsPath path;
     double scale, slant, extend;
@@ -224,11 +384,30 @@ struct Face {
     ~Face() { if (ft) FT_Done_Face(ft); }
 };
 struct Painter::Impl {
+    // A sheet's ink, item by item, to see what a new page of the same sheet changed: where it is
+    // and what it draws (not its source). x0..y1: where it inks, in page pixels.
+    struct Ink {
+        char kind; int font, code; double x, y, w, h; unsigned rgb;
+        double x0, y0, x1, y1;
+        bool operator==(const Ink& o) const {
+            return kind==o.kind && font==o.font && code==o.code && x==o.x && y==o.y && w==o.w && h==o.h && rgb==o.rgb;
+        }
+    };
+    struct InkHash {
+        size_t operator()(const Ink& k) const {
+            size_t h=std::hash<double>()(k.x)*31+std::hash<double>()(k.y);
+            return ((h*31+size_t(k.code))*31+size_t(k.font))*31+size_t(k.kind)+k.rgb;
+        }
+    };
     struct Raster {
         std::string hash;
         double scale;
         size_t pixels;
         wxGraphicsBitmap bitmap;
+        wxBitmap image;              // (the same pixels, to draw a new page of the slot from)
+        size_t slot;
+        std::vector<Ink> inks;
+        std::map<int, Font> fonts;
     };
     std::list<Raster> sheets;
     size_t cachedPixels=0;
@@ -236,6 +415,9 @@ struct Painter::Impl {
     std::map<std::pair<fs::path,fs::path>, Face> faces;
     using Key = std::tuple<fs::path,fs::path,double,double,double,int>;
     std::map<Key, wxGraphicsPath> paths;
+    std::map<Key, wxRect2DDouble> boxes;   // (each path's bounds)
+    const wxGraphicsPath* glyphPath(const Page& page, const Item& i);
+    std::vector<Ink> inks(const Page& page);
     std::map<Key,double> advances;
     std::map<std::pair<fs::path,int>,wxBitmap> images;
     std::unique_ptr<PdfFigures> pdf;
@@ -279,14 +461,64 @@ struct Painter::Impl {
     }
 };
 
+// The glyph path of character item i (nullptr if its font has none)
+const wxGraphicsPath* Painter::Impl::glyphPath(const Page& page,const Item& i) {
+    const auto& f = page.fonts.at(i.font);
+    Key key{f.file,f.encoding,f.size,f.slant,f.extend,i.code};
+    auto it = paths.find(key);
+    if (it == paths.end()) {
+        auto ft = glyph(f,i.code);
+        if (!ft || !ft->units_per_EM) return nullptr;
+        Outline o{wxGraphicsRenderer::GetDefaultRenderer()->CreatePath(), f.size/ft->units_per_EM,f.slant,f.extend};
+        FT_Outline_Funcs funcs{moveTo,lineTo,conicTo,cubicTo,0,0};
+        FT_Outline_Decompose(&ft->glyph->outline,&funcs,&o);
+        if (o.started) o.path.CloseSubpath();
+        it=paths.emplace(std::move(key),o.path).first;
+        boxes.emplace(it->first,it->second.GetBox());
+    }
+    return &it->second;
+}
+
+std::vector<Painter::Impl::Ink> Painter::Impl::inks(const Page& page) {
+    std::vector<Ink> out;
+    out.reserve(page.items.size());
+    std::map<std::pair<int,int>,const wxRect2DDouble*> local;   // (font IDs are the page's: resolved once each)
+    for (const auto& i : page.items) {
+        Ink k{i.kind,i.font,i.code,i.x,i.y,i.w,i.h,(unsigned(i.red)<<16)|(unsigned(i.green)<<8)|i.blue,i.x,i.y,i.x,i.y};
+        if (i.kind=='R' || i.kind=='I') { k.y0=i.y-i.h; k.x1=i.x+i.w; }
+        else if (i.kind=='c' || i.kind=='C') {
+            k.w=k.h=0;
+            auto [at,fresh]=local.try_emplace({i.font,i.code},nullptr);
+            if (fresh && glyphPath(page,i)) {
+                const auto& f = page.fonts.at(i.font);
+                at->second=&boxes.at(Key{f.file,f.encoding,f.size,f.slant,f.extend,i.code});
+            }
+            if (at->second) {
+                const auto& b = *at->second;
+                k.x0=i.x+b.m_x; k.y0=i.y+b.m_y; k.x1=k.x0+b.m_width; k.y1=k.y0+b.m_height;
+            } else { const auto& f = page.fonts.at(i.font); k.y0=i.y-f.size*.7; k.x1=i.x+1; }   // (draw's placeholder)
+        }
+        out.push_back(k);
+    }
+    return out;
+}
+
 Painter::Painter() : impl(std::make_unique<Impl>()) {}
 Painter::~Painter() = default;
 
 // Cache static ink at device resolution. The canvas draws selections, the
 // caret and revision marks separately, using the current source positions.
 void Painter::drawSheet(wxGraphicsContext& gc,const Page& page,const fs::path& project,
-                        const std::string& hash,double scale,double density) {
+                        const std::string& hash,double scale,double density,size_t slot) {
     const double factor=scale*density;
+    const wxBitmap* image=sheet(page,project,hash,factor,slot);
+    if(!image){gc.PushState();gc.Scale(scale,scale);draw(gc,page,project);gc.PopState();return;}
+    auto& made=impl->sheets.front();
+    if(made.bitmap.IsNull())made.bitmap=gc.CreateBitmap(*image);
+    gc.DrawBitmap(made.bitmap,0,0,image->GetWidth()/density,image->GetHeight()/density);
+}
+
+const wxBitmap* Painter::sheet(const Page& page,const fs::path& project,const std::string& hash,double factor,size_t slot) {
     const int w=int(std::ceil(page.width*factor)),h=int(std::ceil(page.height*factor));
     auto& sheets=impl->sheets;
     auto found=std::find_if(sheets.begin(),sheets.end(),[&](const Impl::Raster& row){
@@ -295,46 +527,129 @@ void Painter::drawSheet(wxGraphicsContext& gc,const Page& page,const fs::path& p
     if(found!=sheets.end()){
         sheets.splice(sheets.begin(),sheets,found);
     }else{
-        constexpr size_t budget=16*1024*1024; // about 64 MiB at 32 bits per pixel
+        constexpr size_t budget=24*1024*1024; // about 96 MiB at 32 bits per pixel
         const size_t pixels=size_t(w)*h;
-        wxGraphicsBitmap bitmap;
+        Impl::Raster made{hash,factor,pixels,{},{},slot,{},page.fonts};
         if(w>0 && h>0 && pixels<=budget && w<=8192 && h<=8192){
-            while(!sheets.empty() && impl->cachedPixels+pixels>budget){
-                impl->cachedPixels-=sheets.back().pixels;
-                sheets.pop_back();
-            }
-            wxBitmap image(w,h);
-            if(image.IsOk()){
-                wxMemoryDC mem(image);
-                mem.SetBackground(*wxWHITE_BRUSH);
-                mem.Clear();
-                std::unique_ptr<wxGraphicsContext> tile(wxGraphicsContext::Create(mem));
-                if(tile){
-                    tile->Scale(factor,factor);
-                    draw(*tile,page,project);
-                    tile.reset();
-                    mem.SelectObject(wxNullBitmap);
-                    bitmap=gc.CreateBitmap(image);
+            made.inks=impl->inks(page);
+            // The sheet as it was (the last raster of this slot at this scale and size), if most of it holds
+            auto before=slot==size_t(-1)?sheets.end():std::find_if(sheets.begin(),sheets.end(),[&](const Impl::Raster& row){
+                return row.slot==slot && row.scale==factor && row.image.IsOk() && row.image.GetWidth()==w && row.image.GetHeight()==h;
+            });
+            std::vector<wxRect2DDouble> dirty;
+            bool whole=before==sheets.end();
+            if(!whole){
+                // (a font of both pages that is another font now: all of it again)
+                for(const auto& [id,f]:page.fonts){
+                    auto o=before->fonts.find(id);
+                    if(o!=before->fonts.end()&&(o->second.file!=f.file||o->second.encoding!=f.encoding||o->second.size!=f.size||
+                                                 o->second.slant!=f.slant||o->second.extend!=f.extend)){whole=true;break;}
                 }
             }
+            if(!whole){
+                std::unordered_map<Impl::Ink,int,Impl::InkHash> old;
+                old.reserve(before->inks.size());
+                for(const auto& k:before->inks)if(k.kind!='t')++old[k];
+                double area=0;
+                const double pad=1.5/factor;
+                auto mark=[&](const Impl::Ink& k){
+                    if(k.kind=='I')whole=true;
+                    dirty.push_back({k.x0-pad,k.y0-pad,k.x1-k.x0+2*pad,k.y1-k.y0+2*pad});
+                    area+=dirty.back().m_width*dirty.back().m_height;
+                };
+                for(const auto& k:made.inks){
+                    if(k.kind=='t')continue;
+                    auto it=old.find(k);
+                    if(it!=old.end()&&it->second>0)--it->second;else mark(k);
+                }
+                for(const auto& k:before->inks){
+                    if(k.kind=='t')continue;
+                    auto it=old.find(k);
+                    if(it!=old.end()&&it->second>0){--it->second;mark(k);}
+                }
+                if(area>page.width*page.height*.5)whole=true;
+            }
+            wxBitmap image;
+            if(!whole){
+                // the changed boxes as bands: those whose rows overlap as one (a paragraph's lines: one
+                // band), each cleared and drawn again
+                std::sort(dirty.begin(),dirty.end(),[](const wxRect2DDouble& a,const wxRect2DDouble& b){return a.m_y<b.m_y;});
+                std::vector<wxRect2DDouble> bands;
+                for(const auto& r:dirty){
+                    if(!bands.empty()&&r.m_y<=bands.back().GetBottom()+1){
+                        wxRect2DDouble u;wxRect2DDouble::Union(bands.back(),r,&u);bands.back()=u;continue;
+                    }
+                    bands.push_back(r);
+                }
+                // (in place: the raster it was is this page's now -- its only reference, or the DC would
+                // copy it --; a page of the slot before goes from the cache)
+                image=before->image;before->image=wxBitmap();
+                impl->cachedPixels-=before->pixels;sheets.erase(before);
+                if(image.IsOk()&&!bands.empty()){
+                    wxMemoryDC mem(image);
+                    std::unique_ptr<wxGraphicsContext> tile(wxGraphicsContext::Create(mem));
+                    if(tile){
+                        tile->Scale(factor,factor);
+                        std::vector<size_t> only;
+                        for(const auto& b:bands){
+                            only.clear();
+                            for(size_t n=0;n<made.inks.size();++n){
+                                const auto& k=made.inks[n];
+                                if(k.kind!='t'&&k.x1>=b.m_x&&k.x0<=b.GetRight()&&k.y1>=b.m_y&&k.y0<=b.GetBottom())only.push_back(n);
+                                // (a virtual character's own glyphs follow its t record: drawn with it)
+                            }
+                            tile->PushState();
+                            tile->Clip(b.m_x,b.m_y,b.m_width,b.m_height);
+                            tile->SetPen(*wxTRANSPARENT_PEN);tile->SetBrush(*wxWHITE_BRUSH);
+                            tile->DrawRectangle(b.m_x,b.m_y,b.m_width,b.m_height);
+                            draw(*tile,page,project,&only);
+                            tile->PopState();
+                        }
+                        tile.reset();
+                    }else image=wxBitmap();
+                    mem.SelectObject(wxNullBitmap);
+                }
+            }
+            if(!image.IsOk()){
+                image=wxBitmap(w,h);
+                if(image.IsOk()){
+                    wxMemoryDC mem(image);
+                    mem.SetBackground(*wxWHITE_BRUSH);
+                    mem.Clear();
+                    std::unique_ptr<wxGraphicsContext> tile(wxGraphicsContext::Create(mem));
+                    if(tile){
+                        tile->Scale(factor,factor);
+                        draw(*tile,page,project);
+                        tile.reset();
+                    }
+                    mem.SelectObject(wxNullBitmap);
+                }
+            }
+            if(image.IsOk()){
+                while(!sheets.empty() && impl->cachedPixels+pixels>budget){
+                    impl->cachedPixels-=sheets.back().pixels;
+                    sheets.pop_back();
+                }
+                made.image=image;
+            }
         }
-        if(bitmap.IsNull()){
-            gc.PushState();gc.Scale(scale,scale);draw(gc,page,project);gc.PopState();
-            return;
-        }
-        sheets.push_front({hash,factor,pixels,bitmap});
+        if(!made.image.IsOk())return nullptr;
+        // (a slot's older rasters stay only as other pages' cache: the newest is its base)
+        sheets.push_front(std::move(made));
         impl->cachedPixels+=pixels;
     }
-    gc.DrawBitmap(sheets.front().bitmap,0,0,w/density,h/density);
+    return &sheets.front().image;
 }
 
-void Painter::draw(wxGraphicsContext& gc,const Page& page,const fs::path& project) {
+void Painter::draw(wxGraphicsContext& gc,const Page& page,const fs::path& project,const std::vector<size_t>* only) {
     gc.SetBrush(*wxBLACK_BRUSH); gc.SetPen(*wxTRANSPARENT_PEN);
+    unsigned current=0;
     // Font IDs are local to the display list. Resolve the full font paths
     // once per distinct glyph, even on a cold rasterization.
-    std::map<std::pair<int,int>,wxGraphicsPath> glyphs;
-    unsigned current=0;
-    for (size_t index = 0; index < page.items.size(); ++index) {
+    std::map<std::pair<int,int>,const wxGraphicsPath*> glyphs;
+    const size_t count=only?only->size():page.items.size();
+    for (size_t k = 0; k < count; ++k) {
+        const size_t index=only?(*only)[k]:k;
         const auto& i = page.items[index];
         unsigned fill=(unsigned(i.red)<<16)|(unsigned(i.green)<<8)|i.blue;
         if(fill!=current){
@@ -366,26 +681,15 @@ void Painter::draw(wxGraphicsContext& gc,const Page& page,const fs::path& projec
             continue;
         }
         if (i.kind == 't') continue; // the following C records draw the virtual character
-        auto& path=glyphs[{i.font,i.code}];
-        if(path.IsNull()){
+        auto [at,fresh]=glyphs.try_emplace({i.font,i.code},nullptr);
+        if(fresh)at->second=impl->glyphPath(page,i);
+        const auto* path=at->second;
+        if(!path){
             const auto& f = page.fonts.at(i.font);
-            Impl::Key key{f.file,f.encoding,f.size,f.slant,f.extend,i.code};
-            auto it = impl->paths.find(key);
-            if (it == impl->paths.end()) {
-                auto ft = impl->glyph(f,i.code);
-                if (!ft || !ft->units_per_EM) {
-                    gc.DrawRectangle(i.x,i.y-f.size*.7,1,f.size*.7);
-                    continue;
-                }
-                Outline o{gc.CreatePath(), f.size/ft->units_per_EM,f.slant,f.extend};
-                FT_Outline_Funcs funcs{moveTo,lineTo,conicTo,cubicTo,0,0};
-                FT_Outline_Decompose(&ft->glyph->outline,&funcs,&o);
-                if (o.started) o.path.CloseSubpath();
-                it=impl->paths.emplace(std::move(key),o.path).first;
-            }
-            path=it->second;
+            gc.DrawRectangle(i.x,i.y-f.size*.7,1,f.size*.7);
+            continue;
         }
-        gc.PushState(); gc.Translate(i.x,i.y); gc.FillPath(path,wxWINDING_RULE); gc.PopState();
+        gc.PushState(); gc.Translate(i.x,i.y); gc.FillPath(*path,wxWINDING_RULE); gc.PopState();
     }
 }
 

@@ -18,10 +18,11 @@
  *                                   \lineskip, 1 \baselineskip), its top and natural width
  *   x                               (last) material not followed here (leaders of a box, an image)
  * the same records as the web's (gtxwasm.c para_send), for the same splicing (app/texlayout.js
- * texParaPage; the desktop's: desktop/src/splice.cpp). Only outer paragraphs (nest level 0): the
- * web's paragraphs in boxes, displays and single boxes are not followed here (yet).
+ * texParaPage; the desktop's: spliceParagraph in desktop/src/page.cpp). Only outer paragraphs (nest
+ * level 0): the web's paragraphs in boxes, displays and single boxes are not followed here (yet).
  * Armed by GTX_PARA="<id> <offset> <path>" (the preview run's environment), or gtx_para_arm() (the
- * resident engine, per run). The positions are computed as pdf_hlist_out computes them (glue set the
+ * resident engine, per run: its run command). The resident engine writes the message to its stdout
+ * instead, as one line "@gtx para <id> <ms> <message>" (the message's line ends as \x1f, no p line). The positions are computed as pdf_hlist_out computes them (glue set the
  * same way): TeX's own.
  */
 #include <limits.h>
@@ -371,6 +372,27 @@ static int dpara_has_edit(FILE *f) {
 
 /* the message, to <GTX_SERVE dir>/para */
 static void dpara_write(void) {
+#ifdef _WIN32
+  /* The resident engine's host reads its stdout: the message there, at once and on one line ("@gtx para
+   * <id> <ms> <message>", its line ends as \x1f; a file costs the host ~3 ms to open on Windows) */
+  extern double gtx_resident_ms(void);
+  const double ms = gtx_resident_ms();
+  if (ms >= 0) {
+    printf("\n@gtx para %ld %.1f ", dpara_id, ms);
+    for (int i = 0; i < dnpfont; i++) {
+      char line[1200];
+      int fl = gtx_dl_font_line(dpfont[i], line, sizeof line);
+      if (fl >= (int)sizeof line) fl = (int)sizeof line - 1;
+      for (int k = 0; k < fl; k++) if (line[k] == '\n' || line[k] == '\r') line[k] = '\x1f';
+      if (fl > 0) fwrite(line, 1, (size_t)fl, stdout);
+    }
+    for (int k = 0; k < dpn; k++) if (dpb[k] == '\n') dpb[k] = '\x1f';
+    fwrite(dpb, 1, (size_t)dpn, stdout);
+    putchar('\n');
+    fflush(stdout);
+    return;
+  }
+#endif
   const char *dir = getenv("GTX_SERVE");
   if (!dir) return;
   char tmp[4096], fin[4096];
@@ -388,10 +410,6 @@ static void dpara_write(void) {
   fclose(o);
 #ifdef _WIN32
   MoveFileExA(tmp, fin, MOVEFILE_REPLACE_EXISTING);
-  /* (the resident engine's host reads its stdout: told at once) */
-  extern double gtx_resident_ms(void);
-  const double ms = gtx_resident_ms();
-  if (ms >= 0) { printf("\n@gtx para %ld %.1f\n", dpara_id, ms); fflush(stdout); }
 #else
   rename(tmp, fin);
 #endif
