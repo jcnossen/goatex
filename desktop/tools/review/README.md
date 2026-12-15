@@ -16,7 +16,7 @@ python3 tools/review/headless.py dist/linux-x86_64 --out build/review/linux
 
 On Linux install Xvfb, xauth, xdotool and GTK 3. Extract the tarball into a native Linux filesystem. The runner creates a private X server for each GUI suite. The Linux tests exercise OS-level input and clipboard paste. The template check uses the supplied native preview, BibTeX and PDF binaries on both platforms.
 
-Both commands write a binary hash and suite results to `summary.json` alongside individual logs. Append `--suite editing` to run one suite. On Windows use `--suite critic` for the independent authoring matrix. To repeat a single sequence, run `python tools/review/critic-workflows.py dist/windows-x64 --case encoded-braced`. The web comparison target and the GUI tests check different layers. Run both after changing how a click or keystroke becomes an edit.
+Both commands write a binary hash and suite results to `summary.json` alongside individual logs. Append `--suite editing` to run one suite. On Windows use `--suite critic` for the independent authoring matrix, `--suite views` for the LaTeX/Document/Split views, folder tree, double-click jumps, page menu and figure capture, and `--suite comments` for the comment card against the web `comments.js`. To repeat a single sequence, run `python tools/review/critic-workflows.py dist/windows-x64 --case encoded-braced`. The web comparison target and the GUI tests check different layers. Run both after changing how a click or keystroke becomes an edit.
 
 ### Journal templates and remote repositories
 

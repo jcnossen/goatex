@@ -27,6 +27,9 @@ RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\GOATeX"
 InstallDirRegKey HKCU "Software\GOATeX" "InstallDir"
 SetCompressor /SOLID lzma
+; (the starters' preamble formats, preamble/*, are about 19 MB each and nearly the same:
+; a window this large compresses each after the first to under a megabyte)
+SetCompressorDictSize 64
 BrandingText "GOATeX ${VERSION}"
 
 !include "MUI2.nsh"
@@ -49,6 +52,8 @@ BrandingText "GOATeX ${VERSION}"
 Section "GOATeX" SecApp
   SectionIn RO
   SetOutPath "$INSTDIR"
+  ; (the shipped preamble formats are for this engine: an older install's would stay, unused)
+  RMDir /r "$INSTDIR\preamble"
   File /r "${DIST}/*"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "Software\GOATeX" "InstallDir" "$INSTDIR"

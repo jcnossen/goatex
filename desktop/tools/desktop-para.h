@@ -41,7 +41,9 @@ extern int gtx_dl_font_line(int f, char *out, int cap);
 extern uint64_t gtx_sp_pos_of(halfword p), gtx_sp_lig_pos_of(halfword p);
 extern strnumber gtx_sp_file(int fid);
 
-static char *dpara_path;
+/* (the path in a static buffer: the resident engine's checkpoints bring back the static data and its
+ * own heap, not the C runtime's -- strdup's) */
+static char dpara_pathbuf[4096], *dpara_path;
 static long dpara_off = -1, dpara_id;
 static int dpara_env_read;
 static halfword dpara_pre = -268435455L;
@@ -68,10 +70,10 @@ static int dpara_nlen = -1;
 
 /* the edit to answer: id, byte offset in the input named path (as TeX names it; a "./" is ignored) */
 void gtx_para_arm(long id, long off, const char *path) {
-  free(dpara_path);
-  dpara_path = path ? strdup(path) : NULL;
-  dpara_off = path ? off : -1;
+  dpara_path = path && strlen(path) < sizeof dpara_pathbuf ? strcpy(dpara_pathbuf, path) : NULL;
+  dpara_off = dpara_path ? off : -1;
   dpara_id = id;
+  dpara_env_read = 1;   /* (armed: GTX_PARA, read once, no longer applies) */
   dpara_graf_e = -1; dpara_eol = -2; dpara_late = 0; dpara_nlen = -1;
 }
 static void dpara_env(void) {
@@ -244,11 +246,10 @@ static void dpara_hlist(halfword box, scaled h, scaled dv) {
 }
 
 /* The edited input among the files TeX has open (its input stack), as TeX names it */
-static int dpara_same(strnumber s) {
-  if (!dpara_path || s <= 0 || s >= strptr) return 0;
+static int dpara_same(strnumber s, const char *hp) {
+  if (!hp || s <= 0 || s >= strptr) return 0;
   int j0 = strstart[s], j1 = strstart[s + 1];
   if (j1 - j0 > 2 && strpool[j0] == '.' && strpool[j0 + 1] == '/') j0 += 2;
-  const char *hp = dpara_path;
   if (hp[0] == '.' && hp[1] == '/') hp += 2;
   size_t n = strlen(hp);
   if ((size_t)(j1 - j0) == n && memcmp(strpool + j0, hp, n) == 0) return 1;
@@ -259,13 +260,14 @@ static int dpara_same(strnumber s) {
   }
   return 0;
 }
-static FILE *dpara_file(void) {
-  if (!dpara_path) return NULL;
+FILE *gtx_input_named(const char *path) {
+  if (!path) return NULL;
   for (int i = inopen; i >= 1; i--)
-    if (inputfile[i] && (dpara_same(fullsourcefilenamestack[i]) || dpara_same(sourcefilenamestack[i])))
+    if (inputfile[i] && (dpara_same(fullsourcefilenamestack[i], path) || dpara_same(sourcefilenamestack[i], path)))
       return inputfile[i];
   return NULL;
 }
+static FILE *dpara_file(void) { return gtx_input_named(dpara_path); }
 
 void gtx_graf_begin(void) {
   dpara_env();
@@ -386,6 +388,10 @@ static void dpara_write(void) {
   fclose(o);
 #ifdef _WIN32
   MoveFileExA(tmp, fin, MOVEFILE_REPLACE_EXISTING);
+  /* (the resident engine's host reads its stdout: told at once) */
+  extern double gtx_resident_ms(void);
+  const double ms = gtx_resident_ms();
+  if (ms >= 0) { printf("\n@gtx para %ld %.1f\n", dpara_id, ms); fflush(stdout); }
 #else
   rename(tmp, fin);
 #endif

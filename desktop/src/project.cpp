@@ -85,6 +85,7 @@ bool History::readChanges(const fs::path& dir) {
 }
 void History::read(const fs::path& dir) {
     *this={};
+    loaded=true;
     prefix=trim(git(dir,{"rev-parse","--show-prefix"}).output);
     if(!readChanges(dir))return;
     repository=true;
@@ -105,13 +106,24 @@ Project::Project(const fs::path& dir):folder(fs::canonical(dir)) {
     try {
         fs::permissions(temp,fs::perms::owner_all,fs::perm_options::replace);
         mirror=temp/"project"; state=temp/"state"; fs::create_directory(mirror); fs::create_directory(state);
-        history.read(folder);
+        // In a repository (a .git in the folder or above it): its files as Git lists them.
+        // The rest of its history waits (History::loaded).
+        for(auto p=folder;;p=p.parent_path()) {
+            std::error_code ec;
+            if(fs::exists(p/".git",ec)) {
+                auto rel=folder.lexically_relative(p).generic_u8string();
+                history.repository=true; history.prefix=rel=="."||rel.empty()?"":rel+"/";
+                break;
+            }
+            if(p==p.root_path()||p.parent_path()==p) break;
+        }
         std::vector<fs::path> paths;
         if(history.repository) {
             auto list=git(folder,{"ls-files","--cached","--others","--exclude-standard","-z","--","."});
-            if(list.code) throw std::runtime_error(list.error);
-            for(auto& name:split(list.output,'\0')) paths.push_back(fs::u8path(name));
-        } else {
+            if(list.code) history.repository=false;   // (not one Git can read: as a folder)
+            else for(auto& name:split(list.output,'\0')) paths.push_back(fs::u8path(name));
+        }
+        if(!history.repository) {
             for(fs::recursive_directory_iterator it(folder),end;it!=end;++it) {
                 if(it->is_symlink()||it->path()==temp||it->path().filename()==".git") {it.disable_recursion_pending();continue;}
                 if(it->is_regular_file()) paths.push_back(it->path().lexically_relative(folder));

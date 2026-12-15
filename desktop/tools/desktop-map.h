@@ -2,6 +2,17 @@
    writer owns the page contents and source bases. Publish one manifest per run. */
 static int desktop_pages;
 static FILE *desktop_manifest;
+#include "desktop-resident.h"
+int desktop_pages_count(void) { return desktop_pages; }
+/* (the resident engine went back to a checkpoint: before its first page, the manifest it kept is
+ * cut back to nothing; after, the FILE is back at its end then) */
+void desktop_manifest_restored(void) {
+  if (desktop_manifest) return;
+  char path[4096];
+  snprintf(path, sizeof path, "%s/pages", getenv("GTX_SERVE"));
+  FILE *f = fopen(path, "wb");
+  if (f) fclose(f);
+}
 
 void gtx_before_shipout(halfword box) {
   (void)box;
@@ -20,6 +31,7 @@ void gtx_after_shipout(void) {
   gtx_dl_end_page(++desktop_pages);
   fprintf(desktop_manifest, "%s %s\n", gtx_dl_hash(desktop_pages), gtx_dl_srcbase(desktop_pages));
   fflush(desktop_manifest);
+  gtx_resident_shipped();
 }
 
 void gtx_os_begin(void) {}

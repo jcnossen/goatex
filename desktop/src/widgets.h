@@ -73,6 +73,12 @@ class Button:public wxControl {
             if(icon==1) {
                 gc->DrawRoundedRectangle(x+4,y,17,25,1.5);
                 for(int n=0;n<4;++n)gc->StrokeLine(x+7,y+6+4*n,x+(n==3?14:18),y+6+4*n);
+            } else if(icon==4){
+                // LaTeX source: a sheet with </> on it.
+                gc->DrawRoundedRectangle(x+2,y,21,25,1.5);
+                wxPoint2DDouble open[]={{x+9,y+8},{x+6,y+12.5},{x+9,y+17}},close[]={{x+16,y+8},{x+19,y+12.5},{x+16,y+17}};
+                gc->StrokeLines(3,open);gc->StrokeLines(3,close);
+                gc->StrokeLine(x+14,y+7,x+11,y+18);
             } else if(icon==3){
                 wxPoint2DDouble folder[]={{x-1,y+5},{x+8,y+5},{x+11,y+9},{x+24,y+9},{x+24,y+24},{x-1,y+24},{x-1,y+5}};
                 gc->StrokeLines(7,folder);
@@ -102,15 +108,35 @@ public:
     }
     void on(bool b){toggle=b;Refresh();}
 };
-struct Row {wxString title,sub;bool heading=false,bold=false,disabled=false,dot=false;};
+struct Row {
+    wxString title,sub;bool heading=false,bold=false,disabled=false,dot=false;
+    // A folder in the files tree: its depth, whether it is open, and whether it holds the open file.
+    int depth=0;bool folder=false,open=false,current=false;
+};
 class List:public wxVListBox {
     bool gitList;
     std::function<void(int,bool)> pick;
     void OnDrawItem(wxDC& dc,const wxRect& r,size_t n) const override {
         const auto& row=rows[n];
-        auto x=r.x+(gitList?4:8),y=r.y+(row.heading?9:4);
-        dc.SetTextForeground(row.heading||row.disabled||gitList?muted:ink);
-        dc.SetFont(font(row.heading?12:13,row.heading||(!gitList&&row.bold),!gitList&&!row.heading));
+        auto x=r.x+(gitList?4:8)+row.depth*14,y=r.y+(row.heading?9:4);
+        dc.SetTextForeground(row.heading||row.disabled||gitList?muted:row.folder&&row.current&&!row.open?accent:ink);
+        dc.SetFont(font(row.heading?12:13,row.heading||(!gitList&&(row.bold||(row.folder&&row.current&&!row.open))),!gitList&&!row.heading));
+        if(row.folder){
+            // A disclosure triangle: pointing right when closed, down when open.
+            dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush(muted));
+            int cx=x+4,cy=y+9;
+            wxPoint closed[]={{cx-2,cy-4},{cx+3,cy},{cx-2,cy+4}},opened[]={{cx-4,cy-2},{cx+4,cy-2},{cx,cy+3}};
+            dc.DrawPolygon(3,row.open?opened:closed);
+            x+=14;
+            if(!row.sub.empty()){
+                dc.SetFont(font(11));dc.SetTextForeground(muted);
+                auto w=dc.GetTextExtent(row.sub).x;dc.DrawText(row.sub,r.GetRight()-w-8,y+2);
+                dc.SetFont(font(13,row.current&&!row.open,true));
+                dc.SetTextForeground(row.current&&!row.open?accent:ink);
+                dc.DrawText(wxControl::Ellipsize(row.title,dc,wxELLIPSIZE_END,std::max(5,r.GetRight()-x-w-14)),x,y);
+                return;
+            }
+        }
         if(row.dot){dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush(accent));dc.DrawCircle(x+4,y+9,3);x+=12;}
         dc.DrawText(wxControl::Ellipsize(row.title,dc,wxELLIPSIZE_END,std::max(5,r.GetRight()-x-4)),x,y);
         if(gitList) {

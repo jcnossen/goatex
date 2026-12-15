@@ -26,7 +26,7 @@ def main():
     report = {"binary": str(binary), "sha256": digest(), "suites": {}}
     if windows:
         scripts = {"editing": "windows-editing", "critic": "critic-workflows",
-                   "themes": "windows-themes",
+                   "themes": "windows-themes", "views": "windows-views", "comments": "windows-comments",
                    "starters": "windows-starters", "remote": "windows-remote",
                    "references": "windows-references", "import": "windows-import", "paper": "windows-paper"}
         suites = {name: [sys.executable, root / (script + ".py"), app, "--out", out / name]

@@ -2658,22 +2658,40 @@ async function drawCaret(scroll) {
   const item = emptyItem(text, want);
   // (empty paragraphs -- Enter's, not typed in yet --, the caret in one or at the text after them: a
   // line for each opened on the page, the text after them moved down, as a word processor shows them)
-  const gp = !item && !selRange() ? paraGap(text, want) : null;
+  const gp = !item && !selRange() ? caretGap(text, want) : null;
   const gg = gp && gp.i > 0 ? gapGeom(gp, near || 1) : null;
   if (!(PV.dragging && PV.gap && selRange())) setGap(gg);   // (a drag from there: the page stays as it is until it ends -- mouseUp)
   if (gg && gp.i <= gp.n) {
-    const a = gg.a, v = a.v + (gp.i - 1) * gg.skip, wa = pageWords(pageNow(PV.hashes[gg.p]))[a.k];
+    // (the first empty line just below the text before it, when that is a paragraph's text in a's
+    // column: not down at a past a heading's space, a display's -- where TeX sets what is typed
+    // there; after a heading, a display, an environment's start: where a is, as TeX sets it)
+    const a = gg.a, b = gg.b, wa = pageWords(pageNow(PV.hashes[gg.p]))[a.k];
+    const bl = text.slice(text.lastIndexOf('\n', gp.s - 1) + 1, gp.s).trim();
+    const plain = !!bl && !BLOCK_LINE.test(bl) && !/(?:\\end\{[^}]*\}|\\\])$/.test(bl);
+    const base = b && plain && b.v < a.v && b.x >= gg.x0 && b.x <= gg.x1 ? Math.min(a.v, b.v + gg.skip) : a.v;
+    const v = base + (gp.i - 1) * gg.skip;
     showVirtual({p: gg.p, x: gg.x, y0: v - (a.v - a.y0), y1: v + (a.y1 - a.v), v, f: wa.f, h: PV.hashes[gg.p], nx: null, m: wa.m, virt: true}, scroll);
     return;
   }
   // (on a line of the source with nothing on it -- a new paragraph Enter made, not typed in yet --:
   // a line of its own on the page, below what comes before it)
-  if (!item && blankLine(text, want)) { const vp = virtualAt(want, near || 1); if (vp) { showVirtual(vp, scroll); return; } }
+  // (several empty paragraphs with no line opened for them -- at the document's end --: a line down for each)
+  if (!item && blankLine(text, want)) { const vp = virtualAt(want, near || 1, false, 0, blankDepth(text, want)); if (vp) { showVirtual(vp, scroll); return; } }
+  // (after Enter's line break at a title's end: on the line it opens, a line below for each)
+  const brk = item ? 0 : breakLines(text, want);
+  if (brk) { const vp = virtualAt(want, near || 1, false, brk); if (vp) { showVirtual(vp, scroll); return; } }
   // (spaces typed at a line's end -- before a line end, markup, the paragraph's end --: the page has
   // no glyph for them, TeX drops them there; the caret goes on by a space for each, as a word
   // processor shows it: drawn at the text before them, moved on)
   let at = want, sp = 0;
-  if (!item && !/^[^\s\\{}$%]/.test(text.slice(want, want + 1))) {
+  // (at a paragraph's start, before an emphasis -- Enter just before \texttt{.. --: drawn at its first
+  // letter, not at the end of the paragraph before it)
+  {
+    const ls = text.lastIndexOf('\n', want - 1) + 1, m = /^(?:\\([A-Za-z]+)\{|\{)+/.exec(text.slice(want, want + 80));
+    if (!item && m && (!m[1] || WRAP_CMD.test(m[1])) && !text.slice(ls, want).trim() && ls >= 2 && /\n[ \t]*\n$/.test(text.slice(Math.max(0, ls - 40), ls)) && !inMath(text, want))
+      at = want + m[0].length;
+  }
+  if (at === want && !item && !/^[^\s\\{}$%]/.test(text.slice(want, want + 1))) {
     let a = want;
     while (a > 0 && (text[a - 1] === ' ' || text[a - 1] === '\t' || (text[a - 1] === '~' && !escaped(text, a - 1)))) a--;
     // (not where TeX sets them otherwise or not at all: a line's indent, after a command's name, in a
@@ -2759,7 +2777,10 @@ function blankLine(text, o) {
 // last stop before o, at the left edge of the lines around it -- {p, x, y0, y1, v, ...} as PV.cd, or null
 // (item: o in an item with nothing in it -- at the left edge of the item text before it, a line below
 // it for each empty item before o too)
-function virtualAt(o, near, item) {
+// (brk: lines a title's line breaks open below it -- breakLines --: that many down, centred when the
+// line before is)
+// (down: the caret's line is that many below the last stop -- the empty paragraphs before it)
+function virtualAt(o, near, item, brk, down) {
   let best = null;
   for (const p of [near, near - 1, near + 1]) {
     if (!p || p < 1 || p > PV.pages) continue;
@@ -2790,17 +2811,29 @@ function virtualAt(o, near, item) {
     const ls = text.lastIndexOf('\n', o - 1);
     if (b.o > ls && /\\item\[/.test(text.slice(ls, o)))
       return {p, x: b.x + spaceWidth(pg, b.k, b), y0: b.y0, y1: b.y1, v: b.v, f: wb.f, h: PV.hashes[p], nx: null, m: wb.m, virt: true};
+    // (its own bullet on the page -- the stop before it on its line --: on that line, where the
+    // items' text starts, not a line below it)
+    if (b.o > ls && /^[ \t]*\\item(?![A-Za-z@])/.test(text.slice(ls + 1, o))) {
+      const xa = a && ws[a.k] && /\\item(?![A-Za-z@])/.test(text.slice(o, a.o)) && !/\\(?:begin|end)\{/.test(text.slice(o, a.o)) ? textStart(a.k) : null;
+      return {p, x: xa !== null ? xa : wb.x1 + spaceWidth(pg, b.k, b), y0: b.y0, y1: b.y1, v: b.v, f: wb.f, h: PV.hashes[p], nx: null, m: wb.m, virt: true};
+    }
     if (/\\begin\{/.test(text.slice(b.o, o))) {
       // (the list starts here: the next item's text if it is in this list, else indented from the text before)
       const xa = a && ws[a.k] && a.v > b.v && !/\\(?:begin|end)\{/.test(text.slice(o, a.o)) ? textStart(a.k) : null, xb = textStart(b.k);
       x = xa !== null ? xa : (xb !== null ? xb : x) + 2.5 * h;
     } else { const xb = textStart(b.k); x = xb !== null ? xb : b.x; }
+  } else if (brk) {
+    let j = b.k; while (j + 1 < ws.length && ws[j + 1].line === wb.line) j++;
+    const x0 = lineStart(b.k), x1 = ws[j].x1, mid = (x0 + x1) / 2;
+    x = Math.abs(mid - pg.w / 2) < 0.02 * pg.w ? mid : x0;
   } else if (a && ws[a.k] && a.v > b.v && a.v - b.v < 8 * h) x = Math.min(x, lineStart(a.k));
   // (the line after: the page's own distance between lines)
   const skip = lineSkip(pg, h);
   // (other empty items between: a line each)
   let n = 0;
   if (item) n = emptyItemsIn(text, b.o, text.lastIndexOf('\n', o - 1) + 1).length;
+  else if (brk) n = brk - 1;
+  else if (down > 1) n = down - 1;
   const v = b.v + skip * (1 + n);
   return {p, x, y0: v - (b.v - b.y0), y1: v + (b.y1 - b.v), v, f: wb.f, h: PV.hashes[p], nx: null, m: wb.m, virt: true};
 }
@@ -3395,7 +3428,9 @@ async function contextMenu(e) {
   m.innerHTML = (H ? item('revert', 'Undo this change', true) + `<div class="sub">${showOld(H)}</div><div class="sep"></div>` : '') +
     item('cut', 'Cut', !!r, 'X') + item('copy', 'Copy', !!r, 'C') + item('paste', 'Paste', on, 'V') + '<div class="sep"></div>' +
     item('word', 'Select word', on && !!at) + item('para', 'Select paragraph', on) + item('all', 'Select all', on, 'A') +
-    '<div class="sep"></div>' + insertItems(item, on) + commentItem(item, on) + styleItems(item, on);
+    '<div class="sep"></div>' + insertItems(item, on) + commentItem(item, on) + styleItems(item, on) +
+    // (Document view: the LaTeX of what was pressed, in the LaTeX view: a mouse's double-click, the way there by touch)
+    (mode() === 'doc' && S.view ? '<div class="sep"></div>' + item('latex', 'Show LaTeX', true) : '');
   document.body.appendChild(m);
   const w = m.offsetWidth, h = m.offsetHeight, my = e.menuY != null ? e.menuY : e.clientY;   // (by touch: under the finger's word)
   Object.assign(m.style, {left: Math.max(4, Math.min(e.clientX, innerWidth - w - 4)) + 'px',
@@ -3507,7 +3542,11 @@ async function menuDo(a, e, c, at) {
     }
     catch (err) { note(`The browser did not let the page read the clipboard: press ${MODK}V to paste.`, e); return; }
     pasteText(t);
-  } else if (a === 'word') dblClick(e);
+  } else if (a === 'word') dblClick(e, false);
+  else if (a === 'latex') {   // (the selection's source, else what was pressed: a word, formula, figure)
+    const r = selRange();
+    if (r && PV.caret && PV.caret.file === S.file) select(r[0], r[1]); else dblClick(e, true);
+  }
   else if (a === 'para') {   // the source paragraph at the caret: between blank lines
     const t = docText(), o = PV.caret.offset, re = /\n[ \t]*\n/g;
     let s = 0, x;
@@ -3700,16 +3739,21 @@ async function findFigureSource(op, pageNum) {
   return null;
 }
 
-async function dblClick(e) {
+// the last pointer pressed: a finger's double tap or long press selects, never switches views
+let lastPointer = 'mouse';
+document.addEventListener('pointerdown', (e) => { lastPointer = e.pointerType; }, true);
+const byTouch = (e) => !!(e && e.touch) || lastPointer === 'touch';
+async function dblClick(e, toSource) {
   if (e.target.closest('.fbox')) return;
   e.preventDefault();
   const h = await hit(e); if (!h || h.gap) return;
   // (Document view: a double-click switches to the LaTeX view, the source of what was clicked --
   // a word, citation, formula or figure -- selected; Split view: the caret here, the source beside
-  // it scrolled there)
-  const jump = mode() === 'doc';
+  // it scrolled there. By touch -- a long press, a double tap --: selected on the page, as in Split
+  // view; the menu's Show LaTeX switches: toSource true. Its Select word: false, never)
+  const jump = mode() === 'doc' && (toSource ?? !byTouch(e));
   const figOp = figureAt(h);
-  if (figOp) {
+  if (figOp && (jump || mode() !== 'doc')) {
     const loc = await findFigureSource(figOp, h.p);
     if (loc) { withFile(loc.file, () => select(loc.start, loc.end)); return; }
   }
@@ -4457,6 +4501,8 @@ function revealInEditor() {
 // loaded yet is fetched first), so the switch lands on the page drawn, not on a blank one.
 async function revealFromEditor(e, view) {
   const m = mode();
+  // (by touch, a double tap selects a word in the source: the LaTeX view stays)
+  if (m === 'latex' && byTouch(e)) return;
   if (m === 'doc' || !PV.pages || !$('#pages') || !view || view !== S.view) return;
   const pos = view.posAtCoords({x: e.clientX, y: e.clientY});
   if (pos == null) return;
@@ -5879,6 +5925,83 @@ function paraGap(text, o) {
   else { let k = 0; for (const j of nls) if (j < o) k++; i = Math.max(1, Math.min(n, Math.ceil(k / 2))); }
   return {s, e, nls, n, i};
 }
+// line breaks \\ at the end of a group's text -- a title's, an author's: Enter's there, not typed
+// after yet --, or paragraph breaks, the caret after them: the lines they open (TeX shows nothing
+// of them), or 0
+// (after them only what shows nothing there: spaces, a comment, \thanks{..}, then the group's end)
+function breakLines(text, o) {
+  let a = o; while (a > 0 && /[ \t]/.test(text[a - 1])) a--;
+  let n = 0;
+  while (a >= 2 && text.slice(a - 2, a) === '\\\\' && !escaped(text, a - 2)) { n++; a -= 2; while (a > 0 && /[ \t]/.test(text[a - 1])) a--; }
+  // (or paragraph breaks -- a footnote's, a \thanks' last paragraph, not typed in yet --: a line for each)
+  if (!n) { let b = o; while (b > 0 && /[ \t\n]/.test(text[b - 1])) b--; n = (text.slice(b, o).match(/\n/g) || []).length >> 1; }
+  if (!n || inMath(text, o)) return 0;
+  let e = o;
+  for (let guard = 0; guard < 20; guard++) {
+    const m = /^(?:[ \t\n]+|%[^\n]*\n?)/.exec(text.slice(e, e + 400));
+    if (m && m[0]) { e += m[0].length; continue; }
+    const c = /^\\(?:thanks|label)\{/.exec(text.slice(e, e + 10));
+    if (c) { const z = closeOf(text, e + c[0].length - 1); if (z < 0) return 0; e = z + 1; continue; }
+    break;
+  }
+  // (or another line break: the caret on the empty line between -- an address's lines, \\ \\)
+  return text[e] === '}' || (text.startsWith('\\\\', e) && !escaped(text, e)) ? n : 0;
+}
+// a caret on a line of its own that is a paragraph's start when typed in (Enter's new paragraph,
+// not typed in yet: a blank line after it, or markup -- \end{abstract} --; or after a display, a
+// heading): one line opened on the page, as paraGap's -- {s, e, nls, n: 1, i: 1} --, or null
+// (the caret's line joins the text before or after it: no line of its own)
+function lineGap(text, o) {
+  if (!blankLine(text, o)) return null;
+  let s = o, e = o;
+  while (s > 0 && /[ \t\n]/.test(text[s - 1])) s--;
+  while (e < text.length && /[ \t\n]/.test(text[e])) e++;
+  const nls = [];
+  for (let j = text.indexOf('\n', s); j >= 0 && j < e; j = text.indexOf('\n', j + 1)) nls.push(j);
+  if (nls.length !== 3) return null;
+  const bd = text.indexOf('\\begin{document}');
+  if (bd < 0 || s < bd + 16 || /^\\end\{document\}/.test(text.slice(e, e + 14))) return null;
+  if (escaped(text, s) || inMath(text, o) || VERB_ENV.test(envAt(text, o))) return null;
+  const prevLine = text.slice(text.lastIndexOf('\n', s - 1) + 1, s), le = text.indexOf('\n', e), next = text.slice(e, le < 0 ? text.length : le);
+  if (/(^|[^\\])%/.test(prevLine)) return null;
+  const k = nls.filter((j) => j < o).length;   // (1: the line after the text before; 2: the one before the text after)
+  const blockBefore = /(?:\\end\{[^}]*\}|\\\])\s*$/.test(prevLine) || BLOCK_LINE.test(prevLine.trim());
+  const blockAfter = /^\\(?:begin|end)\{/.test(next) || BLOCK_LINE.test(next.trim()) || /^\\(?:part|chapter|(?:sub)*section|(?:sub)?paragraph)\*?[[{]/.test(next);
+  if (k === 1 ? !blockBefore : k === 2 ? !blockAfter : true) return null;
+  return {s, e, nls, n: 1, i: 1};
+}
+// a displayed formula starting at e (\begin{equation}, \[)
+const displayAt = (text, e) => { const m = /^\\(?:begin\{([^}]*)\}|\[)/.exec(text.slice(e, e + 40)); return !!m && (!m[1] || (MATH_ENVS.test(m[1]) && m[1] !== 'math')); };
+// the caret before a display, a blank line before it (Enter there: a paragraph before it, not typed
+// in yet): a line of its own, opened above the display -- as lineGap's --, or null
+function dispGap(text, o) {
+  const ls = text.lastIndexOf('\n', o - 1) + 1;
+  if (text.slice(ls, o).trim() || !displayAt(text, o)) return null;
+  let s = o; while (s > 0 && /[ \t\n]/.test(text[s - 1])) s--;
+  const nls = [];
+  for (let j = text.indexOf('\n', s); j >= 0 && j < o; j = text.indexOf('\n', j + 1)) nls.push(j);
+  if (nls.length !== 2) return null;
+  const bd = text.indexOf('\\begin{document}');
+  if (bd < 0 || s < bd + 16 || escaped(text, s) || inMath(text, s)) return null;
+  return {s, e: o, nls, n: 1, i: 1};
+}
+// the line a caret on a blank line is on, counted from the text before (1: the one below it), as
+// paraGap counts its empty paragraphs -- also where paraGap opens none (the document's end)
+function blankDepth(text, o) {
+  let s = o, e = o;
+  while (s > 0 && /[ \t\n]/.test(text[s - 1])) s--;
+  while (e < text.length && /[ \t\n]/.test(text[e])) e++;
+  let all = 0, k = 0;
+  for (let j = text.indexOf('\n', s); j >= 0 && j < e; j = text.indexOf('\n', j + 1)) { all++; if (j < o) k++; }
+  return Math.max(1, Math.min(Math.max(1, (all - 2) >> 1), Math.ceil(k / 2)));
+}
+// the empty paragraphs the caret is at (paraGap), or the line of its own it is on (lineGap, dispGap)
+// (before a display: the caret's own a line more -- what is typed there is a paragraph before it)
+function caretGap(text, o) {
+  const gp = paraGap(text, o) || lineGap(text, o) || dispGap(text, o);
+  if (gp && gp.i === gp.n + 1 && displayAt(text, gp.e)) return Object.assign({}, gp, {n: gp.n + 1, i: gp.n + 1});
+  return gp;
+}
 // the offset of empty paragraph j (1..n) of a run: its blank line's start (a blank line before and after it)
 function slotOff(gp, j) { return gp.nls[2 * j - 1] + 1; }
 // the page's distance between lines: the median of those near h (a line's height)
@@ -5901,11 +6024,24 @@ function gapGeom(gp, near) {
     const L = pageStops(pg);
     let lo = 0, hi = L.length;
     while (lo < hi) { const m = (lo + hi) >> 1; if (L[m].o < gp.e) lo = m + 1; else hi = m; }
-    if (lo < L.length && (!best || L[lo].o < best.a.o)) best = {p, pg, a: L[lo], b: lo > 0 && L[lo - 1].o <= gp.s ? L[lo - 1] : null};
+    if (lo < L.length && (!best || L[lo].o < best.a.o)) best = {p, pg, a: L[lo], b: lo > 0 && L[lo - 1].o <= gp.s ? L[lo - 1] : null, first: lo === 0};
   }
   if (!best) return null;
+  // (the text after it the first on its page, the text before on the page before: what is typed
+  // there goes at that page's end -- no line opened on the next)
+  // (the caret with that text -- Enter at its start --: the lines opened above it, on its page)
+  if (best.first && best.p > 1 && gp.i <= gp.n) {
+    const pp = pageNow(PV.hashes[best.p - 1]), L2 = pp ? pageStops(pp) : [];
+    if (L2.length && L2[L2.length - 1].o <= gp.s) return null;
+  }
   const {p, pg, a, b} = best, text = docText();
-  if (a.o - gp.e > 150 || /\n[ \t]*\n/.test(text.slice(gp.e, a.o))) return null;
+  // (not past a blank line to other text -- but past an environment's end and the next one's start:
+  // the abstract's end, the keywords' text --; nor past a heading's command, a line of a command
+  // alone -- \bibliography{refs} --: they show nothing before a)
+  const mid = text.slice(gp.e, a.o);
+  const bare = mid.replace(/\\(?:begin|end)\{[^}\n]*\}/g, '').replace(/^[ \t]*\\[A-Za-z@]+\*?(?:\[[^\]\n]*\]|\{[^{}\n]*\})*[ \t]*$/gm, '')
+    .replace(/\\(?:part|chapter|(?:sub)*section|(?:sub)?paragraph)\*?(?:\[[^\]\n]*\])?\{$/, '');
+  if (a.o - gp.e > 150 || (/\n[ \t]*\n/.test(mid) && /\S/.test(bare))) return null;
   const ws = pageWords(pg), wa = ws[a.k]; if (!wa) return null;
   const h = (a.y1 - a.y0) || (wa.y1 - wa.y0);
   // (a line's piece a word is in: the words on its baseline with no wide space between -- the line of
@@ -5959,7 +6095,7 @@ function gapGeom(gp, near) {
       if (op.v >= y && op.v - op.ht < y) y = op.v - op.ht - SP_PER_BP / 4;
     }
   } while (y < edge);
-  return {p, y, dy, x0, x1, bottom, skip, x, a, gp};
+  return {p, y, dy, x0, x1, bottom, skip, x, a, b, gp};
 }
 // the open page: PV.gap's lines shown -- over the page's canvas, a copy of it with what is below y in
 // the column moved down (the page itself stays as TeX set it)
@@ -5973,7 +6109,7 @@ function setGap(gg) {
 }
 function paintGap() {
   // (the text changed since it was found -- an edit, the page drawn before the caret is --: gone until drawCaret finds it again)
-  if (PV.gap) { const g2 = PV.caret ? paraGap(docText(), PV.caret.offset) : null; if (!g2 || g2.s !== PV.gap.gp.s || g2.n !== PV.gap.gp.n) PV.gap = null; }
+  if (PV.gap) { const g2 = PV.caret ? caretGap(docText(), PV.caret.offset) : null; if (!g2 || g2.s !== PV.gap.gp.s || g2.n !== PV.gap.gp.n) PV.gap = null; }
   const G = PV.gap, el = G ? pgEl(G.p) : null;
   for (const c of document.querySelectorAll('.pg .gapcv')) if (c.parentNode !== el) c.remove();
   if (!G || !el) { PV.gapKey = null; return; }
@@ -6599,9 +6735,10 @@ function pageEnter(text, o, shift) {
       const m = /^\\begin\{([^}]*)\}/.exec(text.slice(c.cs));
       if (m && c.cs + m[0].length <= g.q && TITLE_ENV.test(m[1])) kind = m[1] === 'letter' ? 'line' : 'title';
     } else if (c && LINE_CMD.test(c.name)) kind = 'line';
-    else if (c && NOTE_CMD.test(c.name)) { note = true; break; }   // (a footnote: paragraphs in it, as in the text)
+    else if (c && NOTE_CMD.test(c.name)) { if (c.name === 'thanks') return null; note = true; break; }   // (a footnote: paragraphs in it, as in the text; not a \thanks: a class sets its text as one)
     if (!kind) return null;   // (a caption, a box, a table's cell: no new paragraph in it)
-    if (kind === 'line' || shift) return text.slice(g.q + 1, o).trim() ? {a: o, b: o, ins: '\\\\ ', caret: o + 3} : null;
+    // (not after a line break with nothing typed after it: TeX sets a second one there as nothing)
+    if (kind === 'line' || shift) return text.slice(g.q + 1, o).trim() && !/\\\\\s*$/.test(text.slice(g.q + 1, o)) ? {a: o, b: o, ins: '\\\\ ', caret: o + 3} : null;
     const before = text.slice(g.q + 1, o).trim(), after = text.slice(o, g.z).trim();
     if (!after) {   // (at its end: a paragraph after it, and after its further arguments -- \begin{frame}{T}{S})
       let E = g.z + 1;
@@ -6634,6 +6771,9 @@ function pageEnter(text, o, shift) {
     open = o2 + open;
   }
   if (TABLE_ENV.test(env) && !note) return null;   // (a table's cell: nothing -- Shift+Enter neither, it would end the row)
+  // (at a line's end before its line break -- lines kept apart with \\ --: a line break more, an empty line between)
+  if (!shift && /^[ \t]*\\\\(?![A-Za-z@])/.test(text.slice(o, o + 40)) && text.slice(text.lastIndexOf('\n', o - 1) + 1, o).trim())
+    return {a: o, b: o, ins: '\\\\ ', caret: o + 3};
   let a = o, b = o; while (a > 0 && /[ \t]/.test(text[a - 1])) a--; while (b < text.length && /[ \t]/.test(text[b])) b++;
   if (shift) {   // (a line break: not where no line has begun -- a paragraph's start, an item's, after a heading)
     const pre = text.slice(Math.max(0, o - 600), o).trimEnd();
@@ -6643,6 +6783,13 @@ function pageEnter(text, o, shift) {
   // in a list: a new item (not in a footnote of an item: a paragraph there)
   const L = LIST_ENV.test(env) && !note ? listAt(text, o) : null;
   if (L) {
+    // (at an item's bullet -- before its \item --: an empty item on a line of its own before it, the
+    // caret with the item's text, as at that text's start)
+    const lsI = text.lastIndexOf('\n', o - 1) + 1, mi = /^\\item(?![A-Za-z@])(?:\[[^\]\n]*\])?[ \t]*/.exec(text.slice(o));
+    if (mi && !text.slice(lsI, o).trim() && !wraps.length) {
+      const ins = text.slice(lsI, o) + '\\item\n';
+      return {a: lsI, b: lsI, ins, caret: o + ins.length + mi[0].length};
+    }
     let j = -1; for (let i = 0; i < L.items.length; i++) if (L.items[i] < o) j = i;
     if (j < 0) return null;
     const it = L.items[j], cs = it + /^\\item(?:\[[^\]]*\])?[ \t]*/.exec(text.slice(it))[0].length;
@@ -6676,7 +6823,9 @@ function pageEnter(text, o, shift) {
     while (s > 0 && /[ \t\n]/.test(text[s - 1])) s--;
     while (e < text.length && /[ \t\n]/.test(text[e])) e++;
     const nl = (text.slice(s, at).match(/\n/g) || []).length + (text.slice(bb, e).match(/\n/g) || []).length;
-    const add = Math.max(4, nl % 2 ? nl + 1 : nl + 2) - nl, ins = '\n'.repeat(add);
+    // (a caret already on a line of its own -- lineGap's, three line ends --: one more line, an empty
+    // paragraph and the caret's -- six --, not four: they show as one line, as before the Enter)
+    const add = (nl === 3 && blankLine(text, o) ? 6 : Math.max(4, nl % 2 ? nl + 1 : nl + 2)) - nl, ins = '\n'.repeat(add);
     return {a: at, b: bb, ins, caret: pre0.trim() ? o + add : at + add};
   }
   if (text[a - 1] === '\n' && text[a - 2] !== '\n' && a - 1 > envS) a--;

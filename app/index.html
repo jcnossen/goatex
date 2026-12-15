@@ -38,6 +38,11 @@
   header .sp { flex:1; }
   header img { width:26px; height:26px; border-radius:50%; vertical-align:middle; }
   main { flex:1; min-height:0; display:flex; flex-direction:column; }
+  /* (the start page and the other card pages scroll; the editor's own panes scroll inside it) */
+  main:has(> .page) { overflow-y:auto; }
+  main > .page { flex:none; }
+  #lpwin { margin-left:auto; }
+  @media (max-width:640px) { #lpwin { margin-left:0; } }
   .page { max-width:780px; margin:36px auto; padding:0 20px; width:100%; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:26px; }
   .btn { display:inline-flex; align-items:center; gap:6px; padding:7px 14px; border-radius:8px; border:1px solid var(--line);
@@ -403,8 +408,7 @@ async function start() {
     else navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister())).catch(() => {});
   }
   // (without signing in: projects kept in this browser, localproj.js; signing in adds the server's repositories)
-  $('#who').innerHTML = !me.logged_in ? (me.oauth_configured ? '<a class="btn small" href="/auth/github">Sign in with GitHub</a>' : '') : `<a class="btn small" href="#claude" title="Let Claude (claude.ai, Claude Desktop, Claude Code) work on your projects">Connect to Claude</a>
-     ${me.avatar ? `<img src="${esc(me.avatar)}" alt="">` : ''}
+  $('#who').innerHTML = !me.logged_in ? (me.oauth_configured ? '<a class="btn small" href="/auth/github">Sign in with GitHub</a>' : '') : `${me.avatar ? `<img src="${esc(me.avatar)}" alt="">` : ''}
      ${esc(me.login)} · <a href="/auth/logout" class="muted">sign out</a>`;
   // a diff link, /diff/owner/repo/<commit>[..<commit>][/file]: the repository in the editor, what
   // changed since the first commit marked on its pages (the later version: the one being edited)

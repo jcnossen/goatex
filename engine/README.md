@@ -13,6 +13,9 @@ normal builds (`build/build-wasm.sh` and `build/build-prof.sh`).
       `gtx_after_shipout`, `gtx_os_begin`/`end`, `gtx_dl_*`, `gtx_dl_par`).
     - `-DGTX_WASM`: implies `-DGTX_SERVE`, plus checkpoint/resume hooks (`gtx_big_switch`,
       `gtx_resuming`, `gtx_para_done`).
+    - `-DGTX_RESIDENT`: the same main-loop hook (`gtx_big_switch`, `gtx_resuming`) for the Windows
+      desktop's resident engine, which keeps checkpoints of its own memory
+      (`desktop/tools/desktop-resident.h`; `prepare-engine.py` sets it for Windows).
     - `-DGTX_DISCARD_PDF`: skips dead PDF content-stream formatting, `dividescaled` glyph spacing,
       zlib compression (`writezip`), and `fseek` stream-length patching when `.pdf` is `/dev/null`
       and pages are rendered exclusively from `gtxdl.c` display lists (as in `pdftex-gtx.wasm`).

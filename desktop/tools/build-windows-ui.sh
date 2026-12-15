@@ -11,7 +11,7 @@ x86_64-w64-mingw32-windres -I assets -i assets/goatex.rc -O coff -o "$resource"
 cxx=x86_64-w64-mingw32-g++
 "$cxx" -std=c++17 -O2 -DUNICODE -D_UNICODE -DWXUSINGDLL -D__WXMSW__ \
     -I"$sdk/include" -I"$lib/mswu" -I"$ft_src/include" src/main.cpp src/edit.cpp src/elements.cpp src/page.cpp src/project.cpp \
-    src/figures.cpp src/references.cpp src/import.cpp src/remote.cpp src/comments.cpp src/comment_panel.cpp src/mcp.cpp src/launch.cpp src/preamble.cpp src/start_page.cpp \
+    src/figures.cpp src/references.cpp src/import.cpp src/remote.cpp src/comments.cpp src/comment_card.cpp src/navigation.cpp src/mcp.cpp src/launch.cpp src/preamble.cpp src/resident.cpp src/start_page.cpp \
     "$resource" "$ft_lib" -L"$lib" -lwxmsw32u_stc -lwxmsw32u_core -lwxbase32u -lws2_32 -lbcrypt -mwindows -s -o "$out/goatex-desktop.exe"
 cp "$lib"/wxmsw32u_{core,stc}_gcc1320_x64.dll "$lib/wxbase32u_gcc1320_x64.dll" "$out/"
 cp assets/goat.png "$out/"

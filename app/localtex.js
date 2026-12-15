@@ -60,7 +60,7 @@ const LT = {
   // the worker for the open document (S.repo, S.doc)
   // (file: started for the document being opened, before the server's view of it is attached:
   // its messages wait until then, see attached)
-  start(file, fresh) {
+  start(file, fresh, gen) {
     const repo = S.repo, doc = file || S.doc;
     // (a PDF asked of the worker this one replaces: this one answers it if it is of the same
     // document; else it fails)
@@ -94,7 +94,7 @@ const LT = {
     this.paths = {0: cur?.path};
     const open = {type: 'open', repo, main: doc, cur, defer: new URLSearchParams(location.search).get('defer'),
                   wtrace: new URLSearchParams(location.search).get('wtrace') === '1',
-                  verify: new URLSearchParams(location.search).get('verify') === '1', fresh: !!fresh};
+                  verify: new URLSearchParams(location.search).get('verify') === '1', fresh: !!fresh, gen: gen || null};
     // (a project kept in the browser: its files from there, with the worker's first message)
     const w = this.w;
     if (LP.is(repo)) LP.workerFiles(repo, doc).then((local) => { if (this.w === w) w.postMessage(Object.assign(open, {local})); })
@@ -107,11 +107,121 @@ const LT = {
     clearTimeout(this.refetchT);
     const w = this.w;
     this.refetchT = setTimeout(() => {
-      if (this.w !== w || !this.fetchedN || this.restarts >= 4 || !LP.is(S.repo)) return;
+      if (this.w !== w || this.sh || !this.fetchedN || this.restarts >= 4 || !LP.is(S.repo)) return;
       this.restarts++;
       $('#pstat').textContent = 'typesetting again with the packages and fonts it needs…';
-      LP.flushTree().then(() => { if (this.w === w) this.start(undefined, true); });
+      LP.flushTree().then(() => { if (this.w === w) this.restart(); });
     }, 2000);
+  },
+  // TeX from scratch again for the open document, a ready worker's .aux, .bbl ... carried over
+  // (texworker.js GEN): the new one's first run then shows the pages as they are, not ?? for every
+  // reference until its reruns. It starts beside the one running (shadow), which goes on typesetting
+  // the edits until the new one has caught up: typing never waits for the new one's first run.
+  restart(file) {
+    const w = this.w;
+    this.dropShadow();
+    if (!w || !this.ready) { this.start(file, true); return; }
+    new Promise((res) => {
+      const t = setTimeout(() => res(null), 1500);
+      this.genWait = (g) => { clearTimeout(t); res(g); };
+      w.postMessage({type: 'gen'});
+    }).then((gen) => {
+      if (this.genWait) this.genWait = null;
+      if (this.w !== w) return;
+      if ((file || S.doc) === this.docFor && this.ready) this.shadow(gen); else this.start(file, true, gen);
+    });
+  },
+  // the new worker: its messages kept until it takes over (shadowCheck). Its first run is left to
+  // finish as it started (an edit meanwhile would cut it short: no checkpoints, no .aux of its own);
+  // then the newest text, and from there on every edit to both (edit), to it as whole texts.
+  shadow(gen) {
+    const repo = S.repo, doc = this.docFor, q = new URLSearchParams(location.search);
+    const w = new Worker('/static/texworker.js', {type: 'module'});
+    const cur = S.view && S.file ? {path: this.rel(S.file), text: S.view.state.doc.toString()} : null;
+    const curText = cur && cur.text;
+    if (cur) cur.text = ltTex(cur.text);
+    const sh = this.sh = {w, gen, repo, doc, msgs: [], ready: null, cold: false, top: 0, first: 0, sent: 0, seq: this.seq,
+                          text: cur ? curText : undefined, tex: cur && cur.text !== curText ? cur.text : undefined,
+                          path: cur?.path, at: S.editSeq || 0, ver: cur ? {[cur.path]: ltVer(cur.text)} : {}};
+    w.onmessage = (e) => {
+      if (this.sh !== sh) return;
+      const m = e.data;
+      if (m.type === 'error' && !sh.ready) { console.warn('texworker (restarted):', m.error); this.shadowFail(); return; }
+      sh.msgs.push(m);
+      if (m.type === 'ready') sh.ready = m;
+      if ((m.type === 'cold' || m.type === 'done') && !sh.cold) { sh.cold = true; this.shadowNewest(sh); }
+      if ((m.type === 'page' || m.type === 'done') && m.run) sh.top = Math.max(sh.top, m.run);
+      this.shadowCheck();
+    };
+    w.onerror = (e) => { if (this.sh === sh) { console.warn('texworker (restarted)', e.message || e); this.shadowFail(); } };
+    // (not caught up in 20 s -- a long document's first run --: it takes over as it is)
+    sh.timer = setTimeout(() => {
+      if (this.sh !== sh) return;
+      if (!sh.ready) { this.shadowFail(); return; }
+      if (!sh.cold) { sh.cold = true; this.shadowNewest(sh); }
+      this.swap(sh, Infinity);
+    }, 20000);
+    const open = {type: 'open', repo, main: doc, cur, defer: q.get('defer'), wtrace: q.get('wtrace') === '1',
+                  verify: q.get('verify') === '1', fresh: true, gen: gen || null};
+    if (LP.is(repo)) LP.workerFiles(repo, doc).then((local) => { if (this.sh === sh) w.postMessage(Object.assign(open, {local})); })
+      .catch(() => { if (this.sh === sh) this.shadowFail(); });
+    else w.postMessage(open);
+    GTX.mark('local-start', {shadow: true});
+  },
+  // (the newest text, if edited since it started: one edit of it)
+  shadowNewest(sh) {
+    const run = this.seq, path = this.paths[run], tex = path !== undefined && this.texSent[path];
+    if (run > sh.seq && typeof tex === 'string') {
+      sh.w.postMessage({type: 'edit', path, text: tex, run}); sh.ver[path] = ltVer(tex); sh.first = sh.sent = run;
+    }
+  },
+  // it takes over once its first run is done and it has typeset at least the newest edit shown (its
+  // first run: the text of edit sh.seq)
+  shadowCheck() {
+    const sh = this.sh;
+    if (!sh || !sh.ready || !sh.cold) return;
+    const shown = this.lastPageRun || 0;
+    if (Math.max(sh.top, sh.seq) < shown) return;
+    this.swap(sh, sh.top);
+  },
+  // (its messages again, those of runs older than top left out: they would show older text; top 0:
+  // its first run's too)
+  swap(sh, top) {
+    clearTimeout(sh.timer); this.sh = null;
+    if (this.w) this.w.terminate();
+    const repo = sh.repo, doc = sh.doc, w = this.w = sh.w;
+    w.onmessage = (e) => {
+      if (S.repo !== repo) return;
+      if (S.doc !== doc || !$('#pages')) { this.held.push(e.data); return; }
+      this.onMsg(e.data);
+    };
+    w.onerror = (e) => { console.warn('texworker', e.message || e); this.fail(e.message || 'worker error'); };
+    this.ready = true; this.info = sh.ready;
+    this.workerVer = sh.ver;
+    this.texts[0] = sh.text; this.textAt[0] = sh.at; this.texRun[0] = sh.tex; this.paths[0] = sh.path;
+    this.fetchedN = 0; this.coldDone = true;
+    this.lastPageRun = Math.max(this.lastPageRun || 0, sh.seq);   // (its first run has that text)
+    GTX.mark('local-swap', {top: top === Infinity ? -1 : top, sent: sh.sent});
+    for (const m of sh.msgs) {
+      if (m.type === 'ready' || m.type === 'status') continue;
+      if ((m.type === 'page' || m.type === 'done' || m.type === 'cold' || m.type === 'para') && (m.run || 0) < top) continue;
+      this.onMsg(m);
+    }
+    if (this.auxQ && this.auxQ.length) w.postMessage({type: 'aux'});
+    if (this.filesWait) w.postMessage({type: 'files'});
+    if ($('#pstat').textContent.startsWith('typesetting again')) $('#pstat').textContent = this.diagnostic || 'TeX in the browser · ready';
+    this.refetch();
+  },
+  // (it could not start: started again the way it was before, in place of the running one)
+  shadowFail() {
+    const sh = this.sh;
+    this.dropShadow();
+    if (sh && this.w && S.repo === sh.repo && this.docFor === sh.doc) this.start(undefined, true, sh.gen);
+  },
+  dropShadow() {
+    const sh = this.sh;
+    if (!sh) return;
+    this.sh = null; clearTimeout(sh.timer); sh.w.terminate();
   },
   // the document's pages are attached: what the worker said meanwhile, now
   attached() {
@@ -119,6 +229,7 @@ const LT = {
     for (const m of h) this.onMsg(m);
   },
   stop(keepPdf) {
+    this.dropShadow();
     if (this.w) this.w.terminate();
     this.w = null; this.ready = false;
     // (a PDF it was to answer: none now -- the document closed, or TeX stopped on a loop)
@@ -126,6 +237,7 @@ const LT = {
   },
   // (it starts again when the server is back, or in a while: e.g. its files could not be loaded)
   fail(why) {
+    this.dropShadow();
     this.ready = false; if (this.w) this.w.terminate(); this.w = null;
     $('#pstat').textContent = 'TeX in the browser could not start (retrying)';
     $('#pstat').title = String(why || '');
@@ -217,6 +329,9 @@ const LT = {
       this.workerVer[path] = ltVer(tex);
       this.w.postMessage({type: 'edit', path, text: tex, run, sent});
     }
+    // (TeX starting again beside this one: the whole text to it too)
+    const sh = this.sh;
+    if (sh && sh.cold) { sh.w.postMessage({type: 'edit', path, text: tex, run, sent}); sh.ver[path] = ltVer(tex); sh.first = sh.first || run; sh.sent = run; }
     // watchdog: the oldest edit without a page, 10 s on (not reset by later edits: a TeX stuck in
     // a loop takes none of them)
     if (!this.dogT) { this.dogRun = run; this.dogT = setTimeout(() => this.dogCheck(), 10000); }
@@ -306,6 +421,7 @@ const LT = {
       PV.fb?.updateAux?.(m.text);
       return;
     }
+    if (m.type === 'gen') { const f = this.genWait; this.genWait = null; if (f) f(m); return; }
     if (m.type === 'aux') { const q = this.auxQ || []; this.auxQ = []; for (const f of q) f(m.text || ''); return; }
     if (m.type === 'fetched' || m.type === 'missed' || m.type === 'stale') {   // (a project kept here: remembered for next time)
       // (pre: a file of the preamble's, fetched before TeX ran: texworker.js prefetchDeps)

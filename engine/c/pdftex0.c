@@ -16,6 +16,11 @@ extern void gtx_disp_done(void);
 extern void gtx_hbox_done(halfword);
 extern void gtx_align_done(halfword);
 #endif
+#if defined(GTX_RESIDENT) && !defined(GTX_WASM)
+/* the desktop app's resident engine (desktop/tools/desktop-resident.h): the same main-loop hook */
+extern int gtx_resuming, gtx_bs_count, gtx_hint_armed;
+extern void gtx_big_switch(void);
+#endif
 #ifdef GTX_SERVE
 extern void gtx_before_shipout(halfword);
 extern void gtx_after_shipout(void);
@@ -41825,7 +41830,7 @@ maincontrol ( void )
   maincontrol_regmem 
   integer t  ;
   halfword tmpk1, tmpk2  ;
-#ifdef GTX_WASM
+#if defined(GTX_WASM) || defined(GTX_RESIDENT)
   if ( ! gtx_resuming && eqtb [27165 ].hh .v.RH != -268435455L ) 
   begintokenlist ( eqtb [27165 ].hh .v.RH , 12 ) ;
   gtx_resuming = 0 ;

@@ -161,12 +161,14 @@
             auto it=std::lower_bound(stops.begin(),stops.end(),a,[](const Stop& s,int n){return s.offset<n;});
             if(it!=stops.end()&&(it->offset<=b||a==b)){revealStop(*it);onPage=true;}
         }
-        if(!splitMode&&onPage){
+        if(view==View::Document&&onPage){
             pageFocus=true;caret=Span{file,a,b-a};inputClip->Show();
             if(IsActive())ime->SetFocus();   // (never pull the window in front of the agent's)
-        }else if(!splitMode&&(!showingDoc()||valid))mode(true);
+        }else if(view==View::Document&&(!showingDoc()||valid))mode(View::Split);
         canvas->Refresh(false);
     }
+
+    const char* agentView() const {return view==View::Latex?"LaTeX":view==View::Split?"Split":"Document";}
 
     // --- tools ---------------------------------------------------------------------------------------
     json::Value agentTool(const std::string& name,const json::Object& a){
@@ -198,7 +200,7 @@
         auto [pa,pb]=mcp::paragraphAround(text,a,b);
         json::Object r{
             {"file",agentName(file)},
-            {"view",splitMode?"Split":"Document"},
+            {"view",agentView()},
             {"made_on",pageFocus?"page":"source"},
             {"caret",mcp::placeJson(text,pos)},
             {"selection",json::Object{{"text",agentCap(text.substr(a,b-a),60000)},{"empty",a==b},
@@ -283,7 +285,7 @@
         return mcp::jsonResult(agentShowResult(text,a,b));
     }
     json::Object agentShowResult(const std::string& text,int a,int b){
-        json::Object r{{"file",agentName(file)},{"view",splitMode?"Split":"Document"},
+        json::Object r{{"file",agentName(file)},{"view",agentView()},
                        {"start",mcp::placeJson(text,a)},{"end",mcp::placeJson(text,b)},{"selected",agentCap(text.substr(a,b-a),2000)}};
         if(auto page=agentPageOf(a))r["page"]=int(*page+1);
         return r;
@@ -495,7 +497,7 @@
         return mcp::jsonResult(json::Object{{"comments",out},{"count",int(out.size())}});
     }
     void agentCommentsChanged(){
-        saveComments();if(commentsShown)commentPanel->refresh();updateComments();canvas->Refresh(false);
+        saveComments();if(commentCard){commentCard->refresh();markSource();}updateComments();canvas->Refresh(false);
     }
     json::Value agentAddComment(const json::Object& args){
         auto body=mcp::stringArg(args,"text");
