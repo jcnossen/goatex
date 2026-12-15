@@ -9,7 +9,10 @@ resource=$(mktemp)
 trap 'rm -f -- "$resource"' EXIT
 x86_64-w64-mingw32-windres -I assets -i assets/goatex.rc -O coff -o "$resource"
 cxx=x86_64-w64-mingw32-g++
-"$cxx" -std=c++17 -O2 -DUNICODE -D_UNICODE -DWXUSINGDLL -D__WXMSW__ \
+# (GOATEX_VERSION, e.g. the release's 2026.12.15.2, shows on the start page and in Help > About)
+version=()
+if [[ -n ${GOATEX_VERSION:-} ]]; then version=("-DGOATEX_VERSION=\"$GOATEX_VERSION\""); fi
+"$cxx" -std=c++17 -O2 -DUNICODE -D_UNICODE -DWXUSINGDLL -D__WXMSW__ "${version[@]}" \
     -I"$sdk/include" -I"$lib/mswu" -I"$ft_src/include" src/main.cpp src/edit.cpp src/elements.cpp src/page.cpp src/project.cpp \
     src/figures.cpp src/references.cpp src/import.cpp src/remote.cpp src/comments.cpp src/comment_card.cpp src/navigation.cpp src/mcp.cpp src/launch.cpp src/preamble.cpp src/resident.cpp src/start_page.cpp \
     "$resource" "$ft_lib" -L"$lib" -lwxmsw32u_stc -lwxmsw32u_core -lwxbase32u -lws2_32 -lbcrypt -mwindows -s -o "$out/goatex-desktop.exe"
