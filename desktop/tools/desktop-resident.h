@@ -16,7 +16,7 @@
  *     (fclose only flushes them): going back to a checkpoint seeks each to its position then (an
  *     output is cut back to its size then); the restored state's FILE pointers stay valid.
  * Enabled by GTX_RESIDENT=1 (with GTX_SERVE and GTX_DL). The first run is a normal one; then, instead
- * of exiting, the engine prints "@gtx done <exit code> <rerun>" and reads a command line on stdin:
+ * of exiting, the engine prints "@gtx done <exit code> <rerun> <ms>" and reads a command line on stdin:
  *   run    typeset again after edits: from the latest checkpoint whose inputs are unchanged up to
  *          where TeX had read them (the project's files read so far, compared with their text as
  *          TeX read it; a non-text file, a figure, must be unchanged)
@@ -25,7 +25,8 @@
  *          The host stops a run before it writes the files TeX reads: then "run")
  *   quit
  * It answers "@gtx from <checkpoint> <pages>" (those pages kept: the manifest's first lines), a line
- * "@gtx page <n> <ms>" for each page as it ships, then "@gtx done <code> <rerun>": rerun 1 when a
+ * "@gtx page <n> <ms> <len> <manifest line>" for each page as it ships, followed by its display
+ * list (the <len> bytes of its .gdl file, then a newline), then "@gtx done <code> <rerun> <ms>": rerun 1 when a
  * file TeX writes and read before (.aux, .toc, .out, ...) is not what it read: pages typeset from
  * it can be out of date and LaTeX does not always say so (the host then sends "full"). "@gtx stale"
  * and exit 3 when no checkpoint holds (start a new process). GTX_RESIDENT=2 also prints "@gtx ck",
@@ -300,7 +301,14 @@ int __wrap_fclose(FILE *f) {
 }
 /* TeX's text inputs (\input, \openin): their read position is what an edit is compared with */
 extern boolean __real_open_input(FILE **f_ptr, int filefmt, const_string fopen_mode);
+static int input_waiting(void);
+/* A command waiting ends the run here too (as at the main loop's turn): the end of the document, its
+ * .aux read again and the files closed, has few main loop turns, ~10-30 ms of them */
+static void stop_if_asked(void) {
+  if (srv && srv->in_run && input_waiting()) { srv->code = -1; srv->in_run = 0; __builtin_longjmp(srv->jb, 1); }
+}
 boolean __wrap_open_input(FILE **f_ptr, int filefmt, const_string fopen_mode) {
+  stop_if_asked();
   boolean ok = __real_open_input(f_ptr, filefmt, fopen_mode);
   if (ok && srv && filefmt != kpse_fmt_format) {   /* (a format is opened here too: a binary file) */
     int fi = file_of(*f_ptr);
@@ -598,10 +606,27 @@ void gtx_big_switch(void) {
     if (srv->ck_pages < srv->max_pages && now_ms() - srv->last_ck >= CK_EVERY_MS) checkpoint();
   }
 }
-void gtx_resident_shipped(void) {
+extern const char *gtx_dl_last(size_t *len);
+void gtx_resident_shipped(const char *manifest_line) {
   if (!srv) return;
   double t = now_ms();
-  printf("\n@gtx page %d %.1f\n", desktop_pages_count(), t - srv->run_start); fflush(stdout);
+  /* (its manifest line and display list too, the bytes after the line: the host need not open the
+   * files, ~10 ms each on Windows when new. Written past the C runtime: no \r added) */
+  size_t len = 0;
+  const char *dl = gtx_dl_last(&len);
+  printf("\n@gtx page %d %.1f %zu %s\n", desktop_pages_count(), t - srv->run_start, dl ? len : 0, manifest_line);
+  fflush(stdout);
+  if (dl && len) {
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    for (size_t at = 0; at < len;) {
+      DWORD put = 0;
+      if (!WriteFile(out, dl + at, (DWORD)(len - at > (1u << 20) ? (1u << 20) : len - at), &put, NULL) || !put) break;
+      at += put;
+    }
+    DWORD put = 0;
+    WriteFile(out, "\n", 1, &put, NULL);
+  }
+  stop_if_asked();
   /* (past the memory allowed, no more: an edit after them goes back further) */
   if (t - srv->last_ck >= CK_EVERY_MS && srv->ck_pages < srv->max_pages) { srv->ck_due = 1; gtx_bs_count = 0; }
 }
@@ -654,7 +679,8 @@ void __wrap_mainbody(void) {
   if (__builtin_setjmp(srv->jb) == 0) __real_mainbody();
   for (;;) {
     if (srv->verbose) printf("\n@gtx stats %.1f ms of checkpoints, %d kept\n", srv->ck_ms, srv->nck);
-    printf("\n@gtx done %d %d\n", srv->code, srv->code >= 0 && outputs_changed()); fflush(stdout);
+    { const int changed = srv->code >= 0 && outputs_changed();
+      printf("\n@gtx done %d %d %.1f\n", srv->code, changed, now_ms() - srv->run_start); fflush(stdout); }
     for (;;) {
       if (!read_command() || strcmp(srv->cmd, "quit") == 0) { fflush(NULL); ExitProcess(0); }
       if (strncmp(srv->cmd, "run", 3) == 0 || strncmp(srv->cmd, "full", 4) == 0) break;
@@ -688,5 +714,5 @@ void __wrap_mainbody(void) {
   }
 }
 #else
-void gtx_resident_shipped(void) {}
+void gtx_resident_shipped(const char *manifest_line) { (void)manifest_line; }
 #endif

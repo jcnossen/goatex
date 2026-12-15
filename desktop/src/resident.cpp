@@ -1,4 +1,5 @@
 #include "resident.h"
+#include <sstream>
 #include <wx/stream.h>
 #include <wx/utils.h>
 
@@ -12,7 +13,8 @@ bool residentWanted(){
 }
 
 ResidentEngine* ResidentEngine::start(wxEvtHandler* owner,int exitId,int lineId,const std::vector<wxString>& args,
-                                      wxExecuteEnv& env,const std::string& key){
+                                      wxExecuteEnv& env,const std::string& key,
+                                      std::function<std::string()> atDone){
     env.env["GTX_RESIDENT"]="1";
     std::vector<const wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.wc_str());argv.push_back(nullptr);
     auto engine=new ResidentEngine(key);
@@ -22,7 +24,7 @@ ResidentEngine* ResidentEngine::start(wxEvtHandler* owner,int exitId,int lineId,
     if(engine->id<=0){delete engine->proc;engine->proc=nullptr;delete engine;return nullptr;}
     // (only this thread reads the stream; it ends when the process has gone: end of file)
     wxInputStream* in=engine->proc->GetInputStream();
-    engine->reader=std::thread([engine,in,owner,lineId]{
+    engine->reader=std::thread([engine,in,owner,lineId,atDone]{
         std::string partial;char buffer[4096];
         while(in){
             in->Read(buffer,sizeof buffer);
@@ -34,7 +36,25 @@ ResidentEngine* ResidentEngine::start(wxEvtHandler* owner,int exitId,int lineId,
             while((end=partial.find('\n',start))!=std::string::npos){
                 std::string s=partial.substr(start,end-start);
                 if(!s.empty()&&s.back()=='\r')s.pop_back();
+                if(s.rfind("@gtx page ",0)==0){
+                    // ("page <n> <ms> <len> ...": the <len> bytes after the line, then a newline, are
+                    // the page's display list; the line is given with them after its own newline)
+                    std::istringstream fields(s.substr(10));int n=0;double ms=0;size_t len=0;
+                    if(fields>>n>>ms>>len&&len){
+                        if(partial.size()<end+1+len+1)break;   // (the rest still to come)
+                        found.push_back(s.substr(5)+"\n"+partial.substr(end+1,len));
+                        start=end+1+len+1;
+                        continue;
+                    }
+                }
                 if(s.rfind("@gtx ",0)==0)found.push_back(s.substr(5));
+                if(s.rfind("@gtx done ",0)==0&&atDone){
+                    // (the done line at once; then "files\n" and what atDone gives, read meanwhile)
+                    {std::lock_guard<std::mutex> hold(engine->lock);for(auto& f:found)engine->pending.push_back(std::move(f));}
+                    found.clear();
+                    wxQueueEvent(owner,new wxThreadEvent(wxEVT_THREAD,lineId));
+                    found.push_back("files\n"+atDone());
+                }
                 start=end+1;
             }
             partial.erase(0,start);

@@ -4,8 +4,17 @@
     // rerun (cross-references, a bibliography). `engine` points at its process
     // while it typesets, as at a one-shot pass's.
     std::unique_ptr<ResidentEngine> resident;
+    // The manifest's lines as the engine sent them (its file, the same; ok: all of them seen since it
+    // started), and the display lists it sent with them, by hash: read without opening the files
+    struct {std::vector<std::string> lines;size_t count=0;bool ok=true;std::map<std::string,std::string> lists;} residentManifest;
     bool residentPass=false,residentStop=false,residentRerun=false;
+    bool passResident=false;   // (the last preview pass ran in it: its pages as it sent them, to its end)
     int residentFailures=0;   // (after two crashes: one process per pass again)
+    int residentDeferred=0;   // (times its lines waited for a key in a row)
+    bool residentIdle=false;  // (its lines to read when the app is next idle)
+    // (its last pass's .aux and .log, read as it ended; pass: the count of done lines then)
+    struct {bool ok=false;std::string aux,log;int pass=0;} residentFiles;
+    int residentDone=0,residentRecheck=0;   // (done lines; the one whose rerun check waits for its files)
     bool residentUsable(){return residentWanted()&&residentFailures<2;}
     // A preview pass in the resident engine: the running one if it was started for
     // this document, format and folders, else a new one. False: use a process of its own.
@@ -31,11 +40,17 @@
         }else{
             stopResident();
             std::error_code ec;fs::remove(state/"pages",ec);
-            resident.reset(ResidentEngine::start(this,ResidentExit,ResidentLine,args,env,key));
+            // (at each pass's end its .aux and .log, for needsPass: "<aux>\0<log>")
+            const auto base=state/runEntry.stem();
+            resident.reset(ResidentEngine::start(this,ResidentExit,ResidentLine,args,env,key,[base]{
+                auto read=[](const fs::path& p){std::ifstream in(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+                return read(fs::path(base).concat(".aux"))+'\0'+read(fs::path(base).concat(".log"));
+            }));
+            residentManifest={};
             if(!resident)return false;
             trace(std::string("spawn resident engine")+(fastPass?" (preamble format)":""));
         }
-        engine=resident->process();pid=resident->pid();residentPass=true;
+        engine=resident->process();pid=resident->pid();residentPass=true;passResident=true;
         passWatch.Start();
         return true;
     }
@@ -48,11 +63,36 @@
     // What the engine wrote: pages as they ship, the end of the pass.
     void pollResident(){
         if(!resident)return;
+#ifdef __WXMSW__
+        // A key waiting: it first (its edit makes this run stale, its paragraph is what to show; the
+        // web supersedes a stale run likewise). The lines wait in the engine object meanwhile, till
+        // the app is idle: the input handled (wx runs a CallAfter before the next message, and a
+        // timer's ~15 ms tick is too late).
+        if(MSG m;residentDeferred<4&&PeekMessageW(&m,nullptr,WM_KEYFIRST,WM_KEYLAST,PM_NOREMOVE|PM_NOYIELD)){
+            ++residentDeferred;residentIdle=true;wxWakeUpIdle();return;
+        }
+#endif
+        residentDeferred=0;
         for(const auto& line:resident->lines()){
             std::istringstream in(line);std::string what;in>>what;
             if(what=="page"){
-                trace("resident "+line);
+                // ("page <n> <ms> <len> <manifest line>", then after "\n" its display list)
+                const auto eol=line.find('\n');
+                trace("resident "+line.substr(0,std::min(eol,line.find(' ',line.find(' ',5)+1))));
+                {
+                    int n=0;double ms=0;size_t len=0;in>>n>>ms>>len;
+                    std::string rest;std::getline(in,rest);
+                    if(!rest.empty()&&rest[0]==' ')rest.erase(0,1);
+                    auto& m=residentManifest;
+                    if(n>=1&&!rest.empty()){
+                        if(m.lines.size()<size_t(n))m.lines.resize(n);
+                        m.lines[n-1]=rest;m.count=n;
+                        if(eol!=std::string::npos&&len)m.lists[rest.substr(0,16)]=line.substr(eol+1);
+                    }else m.ok=false;   // (an engine that sends no manifest line)
+                }
                 if(!residentPass||closing||runEntry!=project->entry)continue;
+                // (a run a newer edit has made stale: its pages only at its end, unpainted till then)
+                if(revision!=runRevision)continue;
                 try{publishPages(false);}catch(const std::exception&){}   // (again at the end)
             }else if(what=="para"){
                 // ("para <id> <ms> <message>": its line ends as \x1f; desktop-para.h)
@@ -64,13 +104,38 @@
                     std::replace(text.begin(),text.end(),'\x1f','\n');
                 }
                 if(residentPass&&!closing&&runEntry==project->entry)safely([&]{spliceParagraph(id,text);});
-            }else if(what=="from"||what=="stale")trace("resident "+line);
+            }else if(what=="from"||what=="stale"){
+                trace("resident "+line);
+                if(what=="from"){
+                    // (the pages it keeps: the manifest's first lines, as sent before; the rest go)
+                    int ck=0;size_t kept=0;in>>ck>>kept;auto& m=residentManifest;
+                    if(m.lines.size()<kept)m.ok=false;
+                    m.lines.resize(kept);m.count=kept;
+                    std::set<std::string> live;for(const auto& l:m.lines)live.insert(l.substr(0,16));
+                    for(const auto& l:pageLines)live.insert(l.substr(0,16));
+                    for(auto it=m.lists.begin();it!=m.lists.end();)it=live.count(it->first)?std::next(it):m.lists.erase(it);
+                }
+            }
             else if(what=="done"&&residentPass){
+                trace("resident "+line.substr(0,line.find('\n')));
                 int code=0,rerun=0;in>>code>>rerun;
                 residentRerun=rerun!=0;
+                residentFiles={};residentFiles.pass=++residentDone;
                 engine=nullptr;pid=0;residentPass=false;
                 finishedPass(code);
-                return;
+                if(!resident)return;
+            }else if(what=="files"){
+                // (the .aux and .log of the pass that ended last, "files\n<aux>\0<log>": its rerun
+                // check now if it was left for them)
+                const auto eol=line.find('\n'),zero=line.find('\0',eol);
+                if(eol==std::string::npos||zero==std::string::npos)continue;
+                residentFiles={true,line.substr(eol+1,zero-eol-1),line.substr(zero+1),residentDone};
+                if(residentRecheck==residentDone){
+                    residentRecheck=0;
+                    if(!engine&&!closing&&revision==runRevision&&runEntry==project->entry&&needsPass(false)){
+                        trace("rerun");arrangePages();startPass(false);
+                    }
+                }
             }
         }
     }
@@ -105,6 +170,8 @@
             auto page=::spliceParagraph(pages[n],text,root,live,&why);
             if(!page){if(why!="not on this page")reason=why;continue;}
             pages[n]=std::move(*page);
+            // (its positions are this pass's text's now: the edits since, for clicks and the next splice)
+            pageChanges[n]=runChangeCount;
             // (its own raster, drawn from the last; and not the page TeX ships next, whatever its line)
             pageKeys[n]+="~"+std::to_string(id);
             if(n<pageLines.size())pageLines[n].clear();

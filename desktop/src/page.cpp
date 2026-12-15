@@ -104,6 +104,18 @@ struct GdlSource {
 }
 
 Page Page::load(const fs::path& state, const std::string& manifest) {
+    const auto hash = manifest.substr(0, manifest.find(' '));
+    if (hash.size() != 16 || hash.find_first_not_of("0123456789abcdef") != std::string::npos)
+        throw std::runtime_error("Invalid engine page manifest");
+    std::ifstream input(state / "dl" / (hash + ".gdl"), std::ios::binary|std::ios::ate);
+    std::streamoff size=input.tellg();
+    if (size<=0) throw std::runtime_error("Missing or unreadable engine page");
+    std::string data(static_cast<size_t>(size),'\0');
+    if (!input.seekg(0).read(data.data(),size)) throw std::runtime_error("Incomplete engine page");
+    return parse(manifest, data);
+}
+
+Page Page::parse(const std::string& manifest, std::string_view data) {
     std::istringstream meta(manifest);
     std::string hash, pair;
     meta >> hash;
@@ -114,11 +126,6 @@ Page Page::load(const fs::path& state, const std::string& manifest) {
         auto sep = pair.find(':');
         sources[std::stoi(pair.substr(0, sep))].offset = std::stoi(pair.substr(sep+1));
     }
-    std::ifstream input(state / "dl" / (hash + ".gdl"), std::ios::binary|std::ios::ate);
-    std::streamoff size=input.tellg();
-    if (size<=0) throw std::runtime_error("Missing or unreadable engine page");
-    std::string data(static_cast<size_t>(size),'\0');
-    if (!input.seekg(0).read(data.data(),size)) throw std::runtime_error("Incomplete engine page");
     Page p;
     // Line count is an upper bound, usually within a few percent of the item
     // count. Avoid reallocating and moving thousands of paths as the page grows.
@@ -200,7 +207,7 @@ Page Page::load(const fs::path& state, const std::string& manifest) {
 // absolute byte offsets) and rules "r <h> <bottom> <w> <ht>", in scaled points from the line box's
 // left edge and its baseline; "g" (glue), "x" (material not followed: no splice).
 namespace {
-struct ParaChar { int font, code; long h, dv; int file; int offset; };
+struct ParaChar { int font, code; long h, dv; int file; int offset, extra; };
 struct ParaRule { long h, bottom, w, ht; };
 struct ParaLine { long dv, width, ht, dp; std::vector<ParaChar> chars; std::vector<ParaRule> rules; };
 }
@@ -234,8 +241,11 @@ std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, 
                 if (lines.empty()) return no("a character before a line");
                 ParaChar c{};
                 c.font = row.number<int>(); c.code = row.number<int>(); c.h = row.number<long>(); c.dv = row.number<long>();
-                c.file = -1; c.offset = -1;
-                if (row.more()) { c.file = file; c.offset = row.number<int>(); }
+                c.file = -1; c.offset = -1; c.extra = 0;
+                if (row.more()) {
+                    c.file = file; c.offset = row.number<int>();
+                    if (row.pos != row.end && *row.pos == ':') { ++row.pos; c.extra = row.number<int>(); }
+                }
                 lines.back().chars.push_back(c);
             } else if (op == 'r') {
                 if (lines.empty()) return no("a rule before a line");
@@ -325,6 +335,9 @@ std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, 
             auto t = shown.imageTransforms.find(n);
             if (t != shown.imageTransforms.end()) page.imageTransforms.emplace(page.items.size(), t->second);
             page.items.push_back(i);
+            // (its source where it is in the text TeX typeset, as the lines': the page's positions
+            // all of that text, for the next splice and the clicks)
+            if (!i.source.file.empty()) page.items.back().source.offset = live(i.source);
             continue;
         }
         // (coloured text there -- a link, \textcolor --: the message has no colours)
@@ -339,6 +352,7 @@ std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, 
             Item item;
             item.kind = 'c'; item.font = c.font; item.code = c.code;
             item.x = double(leftSp + c.h) * pixel; item.y = double(baseSp + l.dv + c.dv) * pixel;
+            if (c.offset >= 0 && files.count(c.file)) item.source = {files.at(c.file), c.offset, c.extra + 1};
             page.items.push_back(std::move(item));
         }
         for (const auto& r : l.rules) {

@@ -1314,6 +1314,7 @@ private:
         for(int i=0;i<100&&wxProcess::Exists(preamblePid);++i)wxMilliSleep(20);
     }
     void startPass(bool output){
+        if(!output){residentFiles.ok=false;residentRecheck=0;passResident=false;}
         auto& pass=output?exportPass:previewPass;
         // (the resident engine's next run for the same document and preamble: as its last one; the
         // executable, environment and format looked up again cost ~4 ms of each keystroke)
@@ -1390,7 +1391,9 @@ private:
             return true;
         }
         if(pass.reruns>=3)return false;
-        std::ifstream aux(fs::path(base).concat(".aux"));
+        // (a resident pass's files as they were read when it ended, off the UI thread)
+        const bool sent=!output&&residentFiles.ok;
+        std::istringstream aux(sent?residentFiles.aux:bytes(fs::path(base).concat(".aux")));
         std::string bibliography,line;
         while(std::getline(aux,line)){
             if(line.rfind("\\citation{",0)==0||line.rfind("\\bibdata{",0)==0||line.rfind("\\bibstyle{",0)==0)
@@ -1408,7 +1411,7 @@ private:
                 return true;
             }
         }
-        auto log=bytes(fs::path(base).concat(".log"));
+        auto log=sent?residentFiles.log:bytes(fs::path(base).concat(".log"));
         // (the resident engine also says when a file it read before, a .toc, changed)
         if(log.find("Rerun to get cross-references right")==std::string::npos&&
            log.find("Rerun to get citations correct")==std::string::npos&&
@@ -1475,20 +1478,28 @@ private:
     // desktop-map.h flushes a line only after closing that sheet's immutable
     // display list. Keep later sheets visible until their replacements arrive.
     void publishPages(bool final){
-        std::ifstream manifest(project->state/"pages");
+        // (the resident engine's pages as it sent them, else the manifest and display list files)
+        const bool memory=passResident&&residentManifest.ok;
+        std::ifstream manifest;if(!memory)manifest.open(project->state/"pages");
         std::vector<Page> result;
         std::vector<std::string> keys,texts;
         std::vector<char> kept;
         size_t lines=0;
         std::string s;
-        while(std::getline(manifest,s)){
-            if(!final&&manifest.eof())break; // writer has not flushed the newline
+        auto next=[&]{
+            if(memory){if(lines>=residentManifest.lines.size())return false;s=residentManifest.lines[lines];return true;}
+            if(!std::getline(manifest,s))return false;
+            return final||!manifest.eof(); // writer has not flushed the newline
+        };
+        while(next()){
             if(lines++<published)continue;
             // A line as the shown page's there (the same display list and source bases,
             // as the resident engine's kept pages): that page stays.
             const size_t at=published+result.size();
             const bool same=at<pages.size()&&at<pageLines.size()&&pageLines[at]==s;
-            result.push_back(same?Page{}:Page::load(project->state,s));kept.push_back(same);
+            const auto sent=same||!memory?residentManifest.lists.end():residentManifest.lists.find(s.substr(0,16));
+            result.push_back(same?Page{}:sent!=residentManifest.lists.end()?Page::parse(s,sent->second):Page::load(project->state,s));
+            kept.push_back(same);
             // The rest of the manifest line holds source offsets, not ink.
             keys.push_back(s.substr(0,16));texts.push_back(s);
         }
@@ -1552,7 +1563,10 @@ private:
         if(code!=0){stat->SetLabel("preview failed");std::ifstream log(project->state/(project->entry.stem().u8string()+".log"));
             std::string msg;while(std::getline(log,msg))if(!msg.empty()&&msg[0]=='!'){report(utf(msg));break;}ribbon->Layout();return;}
         publishPages(true);
-        if(current&&needsPass(false)){trace("rerun");arrangePages();startPass(false);return;}
+        // (a resident pass: its files' text comes a moment after its end -- read off this thread --
+        // and the check for a rerun then, unless the engine says it is one)
+        if(current&&passResident&&!residentFiles.ok&&!residentRerun&&!previewPass.runningBibtex)residentRecheck=residentDone;
+        else if(current&&needsPass(false)){trace("rerun");arrangePages();startPass(false);return;}
         if(!published){
             if(!current&&!dirty)compile();
             else if(current)report("Waiting for a complete page");
@@ -3320,6 +3334,10 @@ public:
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{preambleBuilt(e);});},Preamble);
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{residentExited(e);});},ResidentExit);
         Bind(wxEVT_THREAD,[this](wxThreadEvent&){safely([&]{pollResident();});},ResidentLine);
+        Bind(wxEVT_IDLE,[this](wxIdleEvent& e){
+            if(residentIdle){residentIdle=false;safely([&]{pollResident();});}
+            e.Skip();
+        });
         wxAcceleratorEntry keys[]={{wxACCEL_CTRL,'O',CmdOpen},{wxACCEL_CTRL,'S',CmdSave},{wxACCEL_ALT,WXK_RIGHT,NextPage},{wxACCEL_ALT,WXK_LEFT,PrevPage},{wxACCEL_CTRL,'N',CmdNew},{wxACCEL_CTRL|wxACCEL_ALT,'M',CmdComment}};
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{startComment();});},CmdComment);
         SetAcceleratorTable(wxAcceleratorTable(WXSIZEOF(keys),keys));

@@ -29,9 +29,11 @@ void gtx_before_shipout(halfword box) {
 void gtx_after_shipout(void) {
   if (!desktop_manifest) return;
   gtx_dl_end_page(++desktop_pages);
-  fprintf(desktop_manifest, "%s %s\n", gtx_dl_hash(desktop_pages), gtx_dl_srcbase(desktop_pages));
+  char line[8192];
+  snprintf(line, sizeof line, "%s %s", gtx_dl_hash(desktop_pages), gtx_dl_srcbase(desktop_pages));
+  fprintf(desktop_manifest, "%s\n", line);
   fflush(desktop_manifest);
-  gtx_resident_shipped();
+  gtx_resident_shipped(line);
 }
 
 void gtx_os_begin(void) {}

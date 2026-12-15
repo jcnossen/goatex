@@ -600,6 +600,11 @@ static void params(void) {
 }
 
 /* the page has shipped: store it, remember it as page `index` (1-based) of this lineage */
+/* the last page's display list (as its .gdl file), until the next page begins */
+static const char *last_out;
+static size_t last_n;
+const char *gtx_dl_last(size_t *len) { *len = last_out ? last_n : 0; return last_out; }
+
 void gtx_dl_end_page(int index) {
   if (!enabled()) return;
   /* header: page size and fonts, then prepend into body headroom (avoids copying ~100 KB body per page) */
@@ -641,6 +646,7 @@ void gtx_dl_end_page(int index) {
     out = buf;
     out_n = n;
   }
+  last_out = out; last_n = out_n;
   uint64_t h = fnv(out, out_n);
   char hex[17];
   snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);

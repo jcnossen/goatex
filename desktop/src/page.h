@@ -8,6 +8,7 @@
 #include <optional>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -38,12 +39,14 @@ struct Page {
     std::vector<Item> items;
     std::map<size_t, wxAffineMatrix2D> imageTransforms;
     static Page load(const fs::path& state, const std::string& manifestLine);
+    // The page of a manifest line from its display list (a .gdl file's bytes)
+    static Page parse(const std::string& manifestLine, std::string_view data);
 };
 // The page with a paragraph's lines from the resident engine's message (desktop-para.h) in place
 // of the lines it shows of it, those lines kept where they are (as many, the same first character
 // where it was); none otherwise. root: the folder TeX's file names are from; live: a page item's
-// source offset in the text TeX typeset the message from (-1: gone). The lines' characters carry
-// no source: their page from TeX follows at once.
+// source offset in the text TeX typeset the message from (-1: gone). The page's sources are then
+// all offsets in that text: the lines' characters as the message has them, the others through live.
 std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, const fs::path& root,
                                     const std::function<int(const Span&)>& live, std::string* why = nullptr);
 class Painter {

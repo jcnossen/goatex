@@ -6,11 +6,13 @@
 // milliseconds. The app talks to it over stdin and stdout:
 //   run / full / stop / quit       commands
 //   @gtx from <checkpoint> <pages> the pages it kept (the manifest's first lines)
-//   @gtx page <n> <ms>             a page shipped
-//   @gtx done <code> <rerun>       the pass ended (-1: stopped); rerun 1: an
+//   @gtx page <n> <ms> <len> <manifest line>  a page shipped; its display list
+//                                  follows (lines() gives it after the line's "\n")
+//   @gtx done <code> <rerun> <ms>  the pass ended (-1: stopped); rerun 1: an
 //                                  .aux-like file it read changed (send "full")
 //   @gtx stale <file> <at> <read>  no checkpoint holds: it exits, start another
 #include <wx/process.h>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -21,8 +23,12 @@ public:
     // The engine started for `key` (what it typesets: entry, format, folders).
     // Its END_PROCESS event goes to `owner` with `exitId`; a wxEVT_THREAD event
     // with `lineId` whenever it wrote a line. Null if it did not start.
+    // atDone: what to give after each "done" line, as a line "files\n<what it gives>", got on the
+    // reader's thread (the files the pass wrote, read there and not on the UI thread: ~2-15 ms when
+    // new on Windows) after the done line went.
     static ResidentEngine* start(wxEvtHandler* owner, int exitId, int lineId, const std::vector<wxString>& args,
-                                 wxExecuteEnv& env, const std::string& key);
+                                 wxExecuteEnv& env, const std::string& key,
+                                 std::function<std::string()> atDone = {});
     ~ResidentEngine();
     const std::string key;
     wxProcess* process() const { return proc; }
