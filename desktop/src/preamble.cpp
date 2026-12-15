@@ -9,6 +9,8 @@
 #include <fstream>
 #include <sstream>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <set>
 #include <system_error>
 #include <vector>
@@ -133,7 +135,9 @@ std::vector<wxString> dumpArguments(const std::string& entryName, const fs::path
 
 // A file's SHA-1, worked out once for each path, size and time: in this process, and
 // across starts in the cache's "identities" (the engine and base format are 30 MB).
-static std::string identity(const fs::path& p) {
+static std::mutex identities;   // (warm() works them out on a thread of its own)
+static std::string identity(const fs::path& p, const fs::path& file) {
+    std::lock_guard<std::mutex> hold(identities);
     std::error_code ec;
     const auto size = fs::file_size(p, ec);
     if (ec) return "missing";
@@ -142,7 +146,6 @@ static std::string identity(const fs::path& p) {
     key << size << ' ' << time << ' ' << keyOf(p);
     static std::map<std::string, std::string> known;
     static bool loaded = false;
-    const auto file = cacheRoot() / "identities";
     if (!loaded) {
         loaded = true;
         std::ifstream in(file, std::ios::binary);
@@ -163,9 +166,16 @@ std::string stamp(const fs::path& engine, const fs::path& baseFormat, const fs::
     // (in local time), and a format built for the staged app must hold when installed.
     std::ostringstream out;
     out << "goatex-format 3\n";
-    for (const auto& p : {engine, baseFormat}) out << p.filename().u8string() << ' ' << identity(p) << '\n';
+    const auto file = cacheRoot() / "identities";
+    for (const auto& p : {engine, baseFormat}) out << p.filename().u8string() << ' ' << identity(p, file) << '\n';
     out << entry.filename().u8string();
     return out.str();
+}
+
+void warm(const fs::path& engine, const fs::path& baseFormat) {
+    std::thread([engine, baseFormat, file = cacheRoot() / "identities"] {
+        for (const auto& p : {engine, baseFormat}) identity(p, file);
+    }).detach();
 }
 
 std::string slot(const std::string& preamble, const std::string& stamp) { return digest(preamble, stamp); }

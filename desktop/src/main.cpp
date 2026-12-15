@@ -2923,6 +2923,16 @@ public:
             std::exit(preamble::buildShipped(pathOf(wxStandardPaths::Get().GetExecutablePath()).parent_path()));
         }
         traceLine("app init");
+        {
+            auto bin=pathOf(wxStandardPaths::Get().GetExecutablePath()).parent_path();
+            preamble::warm(bin/(std::string("goatex-engine")+
+#ifdef __WXMSW__
+                                ".exe"
+#else
+                                ""
+#endif
+                                ),bin/"runtime"/"pdflatex.fmt");
+        }
         wxInitAllImageHandlers();
         // --split or --latex choose the starting view; Document is the default.
         auto view=Frame::View::Document;int folder=1;

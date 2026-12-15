@@ -7,10 +7,12 @@ QueryPerformanceCounter's), it reports for each step the median milliseconds sin
 CreateProcess:
 - window: the app's first visible top-level window (a blank frame until it paints);
 - with --git, the paper is a Git repository with one commit (Git's calls at the start);
+- first page (MCP), up to date (MCP): from the app's MCP server's build_status, polled
+  every few milliseconds (also for a build without these trace lines);
 - the app's own steps: app init, frame built, shown, painted, open, opened, spawn, read,
   painted in (the first page drawn), up to date.
 
-    python tools/review/windows-start.py dist/windows-x64 [--starter aps] [--runs 5]
+    python tools/review/windows-start.py dist/windows-x64 [--starter aps | --example paper] [--git] [--runs 5]
 """
 import argparse
 import ctypes
@@ -27,6 +29,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from windows_gui import C, Process, Startup, k, u  # noqa: E402
+import importlib.util  # noqa: E402
+import json  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("windows_mcp", HERE / "windows-mcp.py")
+wm = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(wm)
 
 EnumProc = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
 u.EnumDesktopWindows.argtypes = [W.HANDLE, EnumProc, W.LPARAM]
@@ -48,7 +56,7 @@ def visible_window(desktop, pid):
 
 
 def steps(trace):
-    lines = trace.read_text(errors="replace").splitlines()
+    lines = trace.read_text(errors="replace").splitlines() if trace.exists() else []
     if not lines or not lines[0].startswith("qpc "):
         return {}   # (an older build: its clock starts at its first line)
     base = float(lines[0].split()[1])
@@ -68,7 +76,8 @@ def once(exe, starter, desktop, name, repository):
     paper = work / "paper"
     paper.mkdir()
     for f in starter.iterdir():
-        if f.suffix in (".tex", ".bib") and f.is_file():
+        # (a starter as the New paper dialog copies it; an example as it is)
+        if f.is_file() and (starter.parent.name == "examples" or f.suffix in (".tex", ".bib")):
             shutil.copy(f, paper / f.name)
     if repository:
         # (a paper with its history: one commit)
@@ -92,18 +101,38 @@ def once(exe, starter, desktop, name, repository):
         os.environ.clear()
         os.environ.update(saved)
     try:
-        window = seen = None
+        # (from outside, as for a build without the trace: the window, and the MCP
+        # server's build_status, polled: its first page, and up to date)
+        window = page = done = None
+        client = None
+        config = work / "mcp.json"
         end = time.monotonic() + 60
-        while time.monotonic() < end:
+        while time.monotonic() < end and done is None:
+            now = time.perf_counter() * 1000 - t0
             if window is None and visible_window(desktop, proc.pid):
-                window = time.perf_counter() * 1000 - t0
-            if trace.exists() and "up to date" in trace.read_text(errors="replace"):
-                seen = time.perf_counter() * 1000 - t0
-                break
-            time.sleep(0.002)
+                window = now
+            if client is None and config.exists():
+                try:
+                    c = json.loads(config.read_text())
+                    if c.get("pid") == proc.pid and c.get("port"):
+                        client = wm.Mcp(c["port"], c["token"])
+                except (ValueError, OSError):
+                    pass
+            if client is not None:
+                try:
+                    st = client.data("build_status")
+                except Exception:  # noqa: BLE001 (not serving yet)
+                    st = {}
+                now = time.perf_counter() * 1000 - t0
+                if page is None and st.get("pages", 0) > 0:
+                    page = now
+                if st.get("state") == "up to date" and st.get("pages", 0) > 0:
+                    done = now
+            time.sleep(0.005)
         result = {k_: v - t0 for k_, v in steps(trace).items()}
         result["window"] = window
-        result["up to date (seen)"] = seen
+        result["first page (MCP)"] = page
+        result["up to date (MCP)"] = done
         return result
     finally:
         k.TerminateProcess(proc.process, 0)
@@ -117,11 +146,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("bin", type=Path)
     parser.add_argument("--starter", default="aps")
+    parser.add_argument("--example", help="an example paper (examples/<name>) instead of a starter")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--git", action="store_true", help="the paper in a Git repository")
     a = parser.parse_args()
     exe = (a.bin / "goatex-desktop.exe").resolve()
-    starter = (a.bin / "templates" / a.starter).resolve()
+    starter = (a.bin / "examples" / a.example if a.example else a.bin / "templates" / a.starter).resolve()
     name = "GoatexStart" + str(os.getpid())
     desktop = u.CreateDesktopW(name, None, None, 0, 0x1FF, None)
     assert desktop and u.SetThreadDesktop(desktop)
@@ -129,7 +159,7 @@ def main():
     order = ["app init", "frame", "toolbar", "workspace", "theme", "layout", "frame built", "shown", "window",
              "idle after start", "painted, no pages yet", "painted", "open", "project", "folders", "comments", "file shown",
              "history", "compared", "spawn", "opened", "read", "painted in", "up to date", "git read",
-             "up to date (seen)"]
+             "first page (MCP)", "up to date (MCP)"]
     for step in order:
         values = [r[step] for r in runs if r.get(step) is not None]
         if values:

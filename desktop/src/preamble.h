@@ -35,6 +35,9 @@ std::vector<wxString> dumpArguments(const std::string& entryName, const fs::path
 // not where they are or their times, so a shipped format holds where the app is
 // installed), and the main file's name.
 std::string stamp(const fs::path& engine, const fs::path& baseFormat, const fs::path& entry);
+// Starts working out stamp()'s hashes of the engine and base format on a thread
+// (about 0.4 s the first time after an install), while the window is built.
+void warm(const fs::path& engine, const fs::path& baseFormat);
 // The folder name of this preamble's format.
 std::string slot(const std::string& preamble, const std::string& stamp);
 // The user's format cache (GOATEX_PREAMBLE_CACHE, else %LOCALAPPDATA%\GOATeX\preamble

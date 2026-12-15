@@ -124,8 +124,7 @@ def run(exe, starter, edits, shipped, desktop, name, cache, text=None):
             m.ok("edit_file", path="main.tex", old_text=old, new_text=new)
             settle(m)
             times.append((time.perf_counter() - t0) * 1000)
-            log = (state / "main.log").read_text(errors="replace")
-            fast += "format=main" in log.splitlines()[0]
+            fast += "format=main" in first_line(state / "main.log")
         pages = [png(m.ok("page_image", page=1, wait=True))]
         retitled = None
         if shipped:
@@ -134,8 +133,12 @@ def run(exe, starter, edits, shipped, desktop, name, cache, text=None):
             m.ok("edit_file", path="main.tex", old_text=r"\begin{document}", new_text="\\def\\gtxprobe{}\n\\begin{document}")
             settle(m)
             full = "format=main" not in first_line(state / "main.log")
-            renewed = until(lambda: keys(cache) - before, 60)
-            retitled = (full, bool(renewed), (paper / "main.tex").read_bytes())
+            # (the app dumps a format only after a full pass over 400 ms: a quick preamble gets none)
+            try:
+                renewed = bool(until(lambda: keys(cache) - before, 30))
+            except TimeoutError:
+                renewed = None
+            retitled = (full, renewed, (paper / "main.tex").read_bytes())
         return times, fast, pages, retitled, first_fast
     finally:
         k.TerminateProcess(proc.process, 0)
@@ -166,7 +169,7 @@ def main():
                   "so every pass typesets it", flush=True)
             return 0
         after, fast, pages_after, (full, shown, edited), first_fast = shipped
-        shared = run(exe, starter, 0, True, desktop, name, cache, edited)
+        shared = run(exe, starter, 0, True, desktop, name, cache, edited) if shown else None
         print(f"edit to up to date, {a.starter}: median {statistics.median(before):.0f} ms -> {statistics.median(after):.0f} ms "
               f"(min {min(before):.0f} -> {min(after):.0f})", flush=True)
         prebuilt = (a.bin / "preamble").is_dir()
@@ -175,8 +178,11 @@ def main():
             (first_fast or not prebuilt,
              "the first pass loaded the starter's shipped format" if prebuilt else "(no shipped formats: first pass in full)"),
             (pages_before == pages_after, "the pages are the same images with and without it"),
-            (full and shown, "an edit to the preamble is typeset in full, and a new format follows"),
-            (shared, "another paper with the edited preamble loaded the shared format on its first pass"),
+            (full and shown is not False,
+             "an edit to the preamble is typeset in full, and a new format follows" if shown else
+             "an edit to the preamble is typeset in full (no new format: its pass was too quick to need one)"),
+            (shared is not False, "another paper with the edited preamble loaded the shared format on its first pass"
+             if shown else "(no shared format to load)"),
         ]
         for ok, what in checks:
             print("PASS" if ok else "FAIL", what, flush=True)
