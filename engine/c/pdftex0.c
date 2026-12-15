@@ -29,6 +29,11 @@ extern void gtx_dl_literal(int, int);
 extern void gtx_dl_image(int);
 extern void gtx_dl_par(void);
 #endif
+#if defined(GTX_PARA) && !defined(GTX_WASM)
+/* the desktop engine's early lines of the edited paragraph (desktop/tools/desktop-para.h) */
+extern void gtx_para_done(void);
+extern void gtx_graf_begin(void);
+#endif
 #ifndef _WIN32
 #define gtx_putc(c, f) putc_unlocked((c), (f))
 #else
@@ -33710,7 +33715,7 @@ zpostlinebreak ( boolean d )
   confusion ( 1366 ) ;
   curlist .pgfield = bestline - 1 ;
   curlist .eTeXauxfield = LRptr ;
-#ifdef GTX_WASM
+#if defined(GTX_WASM) || defined(GTX_PARA)
   gtx_para_done () ;
 #endif
 } 
@@ -36364,7 +36369,7 @@ void
 znewgraf ( boolean indented ) 
 {
   newgraf_regmem 
-#ifdef GTX_WASM
+#if defined(GTX_WASM) || defined(GTX_PARA)
   gtx_graf_begin () ;
 #endif
   curlist .pgfield = 0 ;
