@@ -14,7 +14,7 @@ the Claude connector, is at [goatex.app](https://goatex.app).
 ## Install on Windows
 
 **[Download GOATeX for Windows](https://github.com/jcnossen/goatex/releases/latest/download/GOATeX-Setup-x64.exe)**
-(`GOATeX-Setup-x64.exe`, for 64-bit Windows, 65 MB)
+(`GOATeX-Setup-x64.exe`, for 64-bit Windows, 69 MB)
 
 1. Run `GOATeX-Setup-x64.exe`. It installs GOATeX for your account only, so it needs no
    administrator rights. It goes into `%LOCALAPPDATA%\Programs\GOATeX`.
