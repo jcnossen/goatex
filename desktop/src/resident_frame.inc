@@ -59,7 +59,7 @@
     void stopResident(){
         if(!resident)return;
         if(residentPass){engine=nullptr;pid=0;residentPass=false;}
-        resident->abandon();resident.reset();residentBacklog.clear();
+        resident->abandon();resident.reset();residentBacklog.clear();residentPublish=false;
     }
     // What the engine wrote: pages as they ship, the end of the pass.
     // A key waiting: it first (its edit makes this run stale, its paragraph is what to show; the
@@ -81,19 +81,21 @@
 #endif
     }
     std::deque<std::string> residentBacklog;   // (lines read, not handled yet: a key went first)
+    bool residentPublish=false;                // (pages read, not published yet: likewise)
     void pollResident(){
         if(!resident)return;
         for(auto& line:resident->lines())residentBacklog.push_back(std::move(line));
         // (the pages that came together: published and painted once, after them, as the web paints
-        // what has come by its next frame)
-        bool publish=false;
+        // what has come by its next frame; after a key that waits, they wait too)
+        bool& publish=residentPublish;
         auto published_=[&]{
             if(!publish)return;
             publish=false;
             try{publishPages(false);}catch(const std::exception&){}   // (again at the end)
         };
-        while(!residentBacklog.empty()){
-            if(keyWaiting()){published_();return;}
+        while(!residentBacklog.empty()||publish){
+            if(keyWaiting())return;
+            if(residentBacklog.empty())break;
             const auto line=std::move(residentBacklog.front());residentBacklog.pop_front();
             std::istringstream in(line);std::string what;in>>what;
             if(what=="done")publish=false;   // (its pages at its end, once)
@@ -215,7 +217,7 @@
         if(!resident)return;
         bool wasPass=residentPass;
         if(residentPass){engine=nullptr;pid=0;residentPass=false;}
-        resident.reset();residentBacklog.clear();
+        resident.reset();residentBacklog.clear();residentPublish=false;
         trace("resident engine exit "+std::to_string(e.GetExitCode()));
         if(closing){if(!engine&&!exporter&&!preambler)Destroy();return;}
         if(!wasPass)return;
