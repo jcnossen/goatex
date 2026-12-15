@@ -58,23 +58,39 @@
     void stopResident(){
         if(!resident)return;
         if(residentPass){engine=nullptr;pid=0;residentPass=false;}
-        resident->abandon();resident.reset();
+        resident->abandon();resident.reset();residentBacklog.clear();
     }
     // What the engine wrote: pages as they ship, the end of the pass.
-    void pollResident(){
-        if(!resident)return;
+    // A key waiting: it first (its edit makes this run stale, its paragraph is what to show; the
+    // web supersedes a stale run likewise). The lines wait meanwhile, till the app is idle: the input
+    // handled (wx runs a CallAfter before the next message, and a timer's ~15 ms tick is too late).
+    bool keyWaiting(){
 #ifdef __WXMSW__
-        // A key waiting: it first (its edit makes this run stale, its paragraph is what to show; the
-        // web supersedes a stale run likewise). The lines wait in the engine object meanwhile, till
-        // the app is idle: the input handled (wx runs a CallAfter before the next message, and a
-        // timer's ~15 ms tick is too late).
-        if(MSG m;residentDeferred<4&&PeekMessageW(&m,nullptr,WM_KEYFIRST,WM_KEYLAST,PM_NOREMOVE|PM_NOYIELD)){
-            ++residentDeferred;residentIdle=true;wxWakeUpIdle();return;
+        MSG m;
+        if(residentDeferred<4&&PeekMessageW(&m,nullptr,WM_KEYFIRST,WM_KEYLAST,PM_NOREMOVE|PM_NOYIELD)){
+            ++residentDeferred;residentIdle=true;wxWakeUpIdle();return true;
         }
 #endif
-        residentDeferred=0;
-        for(const auto& line:resident->lines()){
+        return false;
+    }
+    std::deque<std::string> residentBacklog;   // (lines read, not handled yet: a key went first)
+    void pollResident(){
+        if(!resident)return;
+        for(auto& line:resident->lines())residentBacklog.push_back(std::move(line));
+        // (the pages that came together: published and painted once, after them, as the web paints
+        // what has come by its next frame)
+        bool publish=false;
+        auto published_=[&]{
+            if(!publish)return;
+            publish=false;
+            try{publishPages(false);}catch(const std::exception&){}   // (again at the end)
+        };
+        while(!residentBacklog.empty()){
+            if(keyWaiting()){published_();return;}
+            const auto line=std::move(residentBacklog.front());residentBacklog.pop_front();
             std::istringstream in(line);std::string what;in>>what;
+            if(what=="done")publish=false;   // (its pages at its end, once)
+            else if(what!="page")published_();
             if(what=="page"){
                 // ("page <n> <ms> <len> <manifest line>", then after "\n" its display list)
                 const auto eol=line.find('\n');
@@ -93,7 +109,7 @@
                 if(!residentPass||closing||runEntry!=project->entry)continue;
                 // (a run a newer edit has made stale: its pages only at its end, unpainted till then)
                 if(revision!=runRevision)continue;
-                try{publishPages(false);}catch(const std::exception&){}   // (again at the end)
+                publish=true;
             }else if(what=="para"){
                 // ("para <id> <ms> <message>": its line ends as \x1f; desktop-para.h)
                 long id=0;double ms=0;in>>id>>ms;
@@ -138,6 +154,8 @@
                 }
             }
         }
+        published_();
+        residentDeferred=0;
     }
     // The edited paragraph's lines (TeX broke them; its page is still to come): on the page that
     // shows that paragraph, in place of the lines it shows, at once (the web's texParaPage).
@@ -185,11 +203,11 @@
     void residentExited(wxProcessEvent& e){
         if(!resident||e.GetPid()!=resident->pid())return;   // (one abandoned before)
         resident->running=false;
-        resident->drained();pollResident();   // (a last "done" still in the pipe)
+        resident->drained();residentDeferred=4;pollResident();   // (a last "done" still in the pipe: now)
         if(!resident)return;
         bool wasPass=residentPass;
         if(residentPass){engine=nullptr;pid=0;residentPass=false;}
-        resident.reset();
+        resident.reset();residentBacklog.clear();
         trace("resident engine exit "+std::to_string(e.GetExitCode()));
         if(closing){if(!engine&&!exporter&&!preambler)Destroy();return;}
         if(!wasPass)return;

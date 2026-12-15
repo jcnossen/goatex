@@ -30,6 +30,7 @@
 #include <wx/tokenzr.h>
 #include <cstring>
 #include <fstream>
+#include <deque>
 #include <set>
 #include <cmath>
 #include <regex>
