@@ -10,7 +10,8 @@
     bool residentPass=false,residentStop=false,residentRerun=false;
     bool passResident=false;   // (the last preview pass ran in it: its pages as it sent them, to its end)
     int residentFailures=0;   // (after two crashes: one process per pass again)
-    int residentDeferred=0;   // (times its lines waited for a key in a row)
+    bool residentDeferred=false;   // (its lines waiting for keys, since residentDeferredSince)
+    std::chrono::steady_clock::time_point residentDeferredSince;
     bool residentIdle=false;  // (its lines to read when the app is next idle)
     // (its last pass's .aux and .log, read as it ended; pass: the count of done lines then)
     struct {bool ok=false;std::string aux,log;int pass=0;} residentFiles;
@@ -64,14 +65,20 @@
     // A key waiting: it first (its edit makes this run stale, its paragraph is what to show; the
     // web supersedes a stale run likewise). The lines wait meanwhile, till the app is idle: the input
     // handled (wx runs a CallAfter before the next message, and a timer's ~15 ms tick is too late).
+    // (at most 100 ms behind keys: then the lines, keys or not)
     bool keyWaiting(){
 #ifdef __WXMSW__
         MSG m;
-        if(residentDeferred<4&&PeekMessageW(&m,nullptr,WM_KEYFIRST,WM_KEYLAST,PM_NOREMOVE|PM_NOYIELD)){
-            ++residentDeferred;residentIdle=true;wxWakeUpIdle();return true;
-        }
-#endif
+        if(!PeekMessageW(&m,nullptr,WM_KEYFIRST,WM_KEYLAST,PM_NOREMOVE|PM_NOYIELD))return false;
+        const auto now=std::chrono::steady_clock::now();
+        if(!residentDeferred)residentDeferredSince=now;
+        else if(now-residentDeferredSince>std::chrono::milliseconds(100))return false;
+        residentDeferred=true;residentIdle=true;wxWakeUpIdle();
+        trace("key first");
+        return true;
+#else
         return false;
+#endif
     }
     std::deque<std::string> residentBacklog;   // (lines read, not handled yet: a key went first)
     void pollResident(){
@@ -155,7 +162,7 @@
             }
         }
         published_();
-        residentDeferred=0;
+        residentDeferred=false;
     }
     // The edited paragraph's lines (TeX broke them; its page is still to come): on the page that
     // shows that paragraph, in place of the lines it shows, at once (the web's texParaPage).
@@ -203,7 +210,8 @@
     void residentExited(wxProcessEvent& e){
         if(!resident||e.GetPid()!=resident->pid())return;   // (one abandoned before)
         resident->running=false;
-        resident->drained();residentDeferred=4;pollResident();   // (a last "done" still in the pipe: now)
+        // (a last "done" still in the pipe: now, keys or not)
+        resident->drained();residentDeferred=true;residentDeferredSince={};pollResident();
         if(!resident)return;
         bool wasPass=residentPass;
         if(residentPass){engine=nullptr;pid=0;residentPass=false;}
