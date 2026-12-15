@@ -24,7 +24,8 @@ Document view is the startup default. The page area shows “Loading...” until
 | Figure lookup and crop capture, figure source lookup for double-click | [src/navigation.cpp](src/navigation.cpp) |
 | Application colors and custom controls | [src/theme.h](src/theme.h), [src/widgets.h](src/widgets.h) |
 | Agent connection: local MCP server, stdio bridge, its tools | [src/mcp.cpp](src/mcp.cpp), [src/mcp_frame.inc](src/mcp_frame.inc) |
-| Preamble format: dumped at `\begin{document}`, when to use it | [src/preamble.cpp](src/preamble.cpp), `buildPreamble` in [src/main.cpp](src/main.cpp), `gtx_fmt_dump` in [../engine/c/pdftex0.c](../engine/c/pdftex0.c) |
+| Preamble format: dumped at `\begin{document}`, when to use it, the shared cache, `--build-preambles` | [src/preamble.cpp](src/preamble.cpp), `buildPreamble` in [src/main.cpp](src/main.cpp), `gtx_fmt_dump` in [../engine/c/pdftex0.c](../engine/c/pdftex0.c) |
+| Start: what runs before the first page, the loading sheet | `Frame` constructor and `open` in [src/main.cpp](src/main.cpp), `Project` in [src/project.cpp](src/project.cpp), [tools/review/windows-start.py](tools/review/windows-start.py) |
 | Resident engine: checkpoints inside the body, for long papers (Windows) | [tools/desktop-resident.h](tools/desktop-resident.h), [src/resident.cpp](src/resident.cpp), [src/resident_frame.inc](src/resident_frame.inc) |
 | Opening a file, one window per project, Windows installer | [src/launch.cpp](src/launch.cpp), [tools/windows-installer.nsi](tools/windows-installer.nsi) |
 
@@ -104,14 +105,22 @@ The question was whether to run the engine inside the app instead of starting `g
 
 So an engine kept loaded in-process would save at most about 60 ms. It would also lose what a separate process gives: kill to cancel a pass, and a TeX crash that can't take the editor down. Instead the app now skips the preamble. The engine is still a separate process.
 
-- **How.** After a full preview pass that took over 400 ms, the app runs the engine once more in the background: `-ini -jobname=<stem> -recorder "&pdflatex" <driver>`. The driver comes from `preamble::driver` in [src/preamble.cpp](src/preamble.cpp). It reads the main file and calls TeX's own `\dump` at `\begin{document}`, after leaving `\begin`'s group. It also makes the dumped `\documentclass` skip, when loaded, to the `\begin{document}` that follows. The result goes to `<state>/preamble/<stem>.fmt`, unpacked so it loads faster. Later passes run with `-fmt=<stem>`.
+- **How.** After a full preview pass that took over 400 ms, the app runs the engine once more in the background: `-ini -jobname=<stem> -recorder "&pdflatex" <driver>`. The driver comes from `preamble::driver` in [src/preamble.cpp](src/preamble.cpp). It reads the main file and calls TeX's own `\dump` at `\begin{document}`, after leaving `\begin`'s group. It also makes the dumped `\documentclass` skip, when loaded, to the `\begin{document}` that follows. The run writes to a build folder of its own. When it succeeds, the format moves, unpacked so it loads faster, to its slot in a cache shared by all papers (see below). Later passes run with `-fmt=<stem>`.
+- **Shared and shipped.** A slot is a folder named by the SHA-1 of the preamble text, the main file's name, and the engine and base format's size and time. The path isn't part of the name, so a format built for the staged app still holds where the installer puts it; NSIS keeps file times.
+  - The app looks in the user's cache first: `%LOCALAPPDATA%\GOATeX\preamble`, `~/.cache/goatex/preamble` on Linux, or `GOATEX_PREAMBLE_CACHE`. Then it looks in `preamble/` beside the app.
+  - Files the dump read from the project are recorded by path relative to the main file and hashed in each project. Papers with the same preamble and the same such files share one format.
+  - The cache keeps its 12 newest slots, ordered by last use; a format is about 19 MB. Leftover build folders older than an hour are removed.
+  - A build moves into place by renaming its folder. If an older format in that slot is in use, the new build is dropped.
+  - A rejection is recorded per project, in `<state>/preamble`, so one project's broken local `.sty` doesn't turn the format off for others.
+  - `goatex-desktop --build-preambles` dumps every starter (`templates/*`, as the New paper dialog copies its `.tex` and `.bib` files) and example (`examples/*`) into `preamble/<slot>`, with the app's own code. [tools/build-windows-installer.sh](tools/build-windows-installer.sh) runs it before NSIS (from WSL, through interop). 16 of the 17 build, in 0.5–1.7 s each. elsarticle writes `main.spl` in its preamble, so elsevier is rejected under the rule below, as it would be in the app.
+  - The 16 formats take 293 MB unpacked on disk. They are nearly the same as each other, so with `SetCompressorDictSize 64` the installer grows from about 65 MB to SIZEMB. Shipping them compressed would take 112 MB on disk but add about 112 MB to the installer; a delta against `pdflatex.fmt` doesn't work, because TeX's memory links move throughout the format.
 - **When it applies.** The format is used only while it still matches:
   - the bytes before `\begin{document}`;
   - the engine and base format (size and time);
   - each file the dump run read outside the bundled TeX tree, by SHA-1, taken from the `-recorder` file;
   - the main file must start with `\documentclass`, with only comments and `\RequirePackage`-like lines before it, and have no `\DocumentMetadata`.
   
-  A dump run that fails, or writes anything besides its format, log and recorder file (a preamble `\openout`, `filecontents`), marks that preamble rejected. So does a pass with the format that fails before the document, judged from its log. The pass then runs again in full.
+  A dump run that fails, or writes anything besides its format, log, recorder file and PDF (a preamble `\openout`, `filecontents`; beamer opens the PDF early), marks that preamble rejected. So does a pass with the format that fails before the document, judged from its log. The pass then runs again in full.
 - **Engine change.** `\dump` keeps TeX's memory but not two pieces of state kept outside it. One is GOATeX's source-position table, so a `\title`'s text on the page would no longer lead to the preamble. The other is pdfTeX's colour stacks (`\pdfcolorstackinit`, as in `pdfcol.sty`). A format dumped with positions on now carries both, behind a `GTX_FMT_SP` marker before the closing 69069 (`gtx_fmt_dump`/`gtx_fmt_undump` in [../engine/c/pdftex0.c](../engine/c/pdftex0.c), called from `pdftexini.c`). The colour stacks are made again in the same order. Formats dumped with positions off, such as `pdflatex.fmt`, are as before. The PDF export (`goatex-pdf`) and BibTeX are unchanged.
 - **Checked.** All 16 starters were compared with and without the format, page by page. 15 give identical display lists, source positions included. Beamer's title page has one fewer repeated "set black" literal in a row of five, which draws the same. Engine-level times, with the format loaded: aps 889→353 ms, article 669→296, beamer 1694→633, springer 768→308. In the app, [tools/review/windows-preamble.py](tools/review/windows-preamble.py) measures from an MCP edit to "up to date". Medians over 8 edits: aps 1846→792 ms, article 1816→566 ms, on a busy machine. The first measurements, 1208→749 and 854→756 ms, included a bug: the format check hashed the ~100 bundled TeX files each pass, because the recorder file spells the drive `c:/` (see the trace below). The same script checks that the edits' passes load the format, that page images match a run with `GOATEX_PREAMBLE=0`, and that a preamble edit gets a full pass and a new format. `windows-mcp.py` (8/8), `windows-open.py` (3/3) and `figures-windows.py` (3/3) pass with it. The Linux UI builds. The Linux engine wasn't rebuilt with the engine change.
 - **Still to do.**
@@ -124,6 +133,35 @@ So an engine kept loaded in-process would save at most about 60 ms. It would als
     The edit-to-"up to date" times above also include up to 150 ms of the test's `build_status` poll, which agents see but users don't.
   - For long papers the body dominates. On Windows the [resident engine](#resident-engine-long-papers) now resumes from a checkpoint inside the body.
   - Set `GOATEX_PREAMBLE=0` to turn the format off.
+- **Checked, shared formats.** `windows-preamble.py` now makes the paper as the New paper dialog does, with a cache of its own. It also checks two more things: that the first pass of a new paper loads the starter's shipped format, and that another paper with the edited preamble loads the shared format on its first pass.
+  - aps passes all five checks: 203 → 199 ms from edit to "up to date", without and with the format. beamer passes too: 408 → 367 ms. elsevier is reported as skipped, since its preamble is rejected.
+  - With the resident engine, the format matters mostly for the first pass: later passes resume after the preamble either way.
+
+## Start
+
+The window used to wait blank because the start ran its slow parts on the UI thread before anything was drawn. A paper in Git started 7 Git commands before its first pass, at 100–400 ms each on Windows. `tools/review/windows-start.py` measures from CreateProcess to the first page. It starts the app on a private desktop with a new paper from a starter and an empty format cache, reads the app's `GOATEX_TRACE` (whose first line now ties its clock to QueryPerformanceCounter), and times the first visible window. `--git` makes the paper a Git repository with one commit. Medians of 5 starts of aps, on this PC:
+
+| Step (ms since launch) | Installed release v2026.12.14 | Before (this branch, shipped formats) | After |
+| --- | --- | --- | --- |
+| Window visible | 312 | 317 | 245 |
+| Whole window painted, loading sheet | n/a | 376 (canvas only) | 295 |
+| First page painted | n/a | 1150 | 797 |
+| Up to date | 4719 | 1744 | 1220 |
+| In Git: project opened | n/a | 1477 | 444 |
+| In Git: first page painted | n/a | 2296 | 945 |
+| In Git: up to date | n/a | 2739 | 1386 |
+
+The release has no startup trace, so only its window time and "up to date", which the launcher sees in the trace, were measured. The first, cold launch of the release took 2.1 s to show its window, mostly loading the executable and its DLLs.
+
+- **What changed.**
+  - The project finds its repository by looking for `.git`, and only runs `git ls-files` for its files. The rest of the history (status, branch, remote, the two logs, and `git show` for the change marks) is read once the first pages are up ("up to date"), or after 8 s at most. Those calls block the UI thread: done right after the first pass, they held up the first page's paint during BibTeX and the reruns.
+  - Before opening the project, the whole window is painted (`RedrawWindow` with all children), not just the page area.
+  - The frame's background is the theme's, so nothing flashes white in dark mode.
+  - Until the first page, the page area shows a blank sheet with faint text lines and "Opening the paper…", then "Typesetting main.tex…", instead of a small "Loading...".
+  - A new paper from a starter loads the shipped format. Its first page is read 350 ms after the engine starts, instead of about 900 ms.
+- **Still to do.**
+  - The window shows about 250 ms after launch: 40 ms to `OnInit`, and about 150 ms building the toolbar and workspace.
+  - The cold first launch is mostly Windows loading 30 MB of executable and DLLs.
 
 ## Resident engine (long papers)
 

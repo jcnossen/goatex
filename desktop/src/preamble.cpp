@@ -1,7 +1,10 @@
 #include "preamble.h"
 #include <wx/wfstream.h>
 #include <wx/zstream.h>
+#include <wx/utils.h>
+#include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -120,16 +123,38 @@ std::string driver(const std::string& entryName) {
            "\\makeatother\\input{" + entryName + "}";
 }
 
+std::vector<wxString> dumpArguments(const std::string& entryName, const fs::path& out) {
+    auto stem = fs::u8path(entryName).stem().u8string();
+    return {"-ini", "-jobname=" + wxString::FromUTF8(stem), "-recorder", "-progname=pdflatex", "-no-shell-escape",
+            "-interaction=batchmode", "-halt-on-error", "-output-directory=" + wxString::FromUTF8(out.u8string()),
+            "&pdflatex", wxString::FromUTF8(driver(entryName))};
+}
+
 std::string stamp(const fs::path& engine, const fs::path& baseFormat, const fs::path& entry) {
+    // (the installer keeps files' times: a format built for the staged app holds when installed)
     std::ostringstream out;
+    out << "goatex-format 2\n";
     for (const auto& p : {engine, baseFormat}) {
         std::error_code ec;
         auto size = fs::file_size(p, ec);
         auto time = fs::last_write_time(p, ec).time_since_epoch().count();
-        out << generic(p) << ' ' << size << ' ' << time << '\n';
+        out << p.filename().u8string() << ' ' << size << ' ' << time << '\n';
     }
-    out << generic(entry);
+    out << entry.filename().u8string();
     return out.str();
+}
+
+std::string slot(const std::string& preamble, const std::string& stamp) { return digest(preamble, stamp); }
+
+fs::path cacheRoot() {
+    wxString v;
+    if (wxGetEnv("GOATEX_PREAMBLE_CACHE", &v) && !v.empty()) return fs::u8path(v.ToStdString(wxConvUTF8));
+#ifdef _WIN32
+    if (wxGetEnv("LOCALAPPDATA", &v) && !v.empty()) return fs::u8path(v.ToStdString(wxConvUTF8)) / "GOATeX" / "preamble";
+#endif
+    if (wxGetEnv("XDG_CACHE_HOME", &v) && !v.empty()) return fs::u8path(v.ToStdString(wxConvUTF8)) / "goatex" / "preamble";
+    if (wxGetEnv("HOME", &v) && !v.empty()) return fs::u8path(v.ToStdString(wxConvUTF8)) / ".cache" / "goatex" / "preamble";
+    return fs::temp_directory_path() / "goatex-preamble";
 }
 
 bool ready(const fs::path& dir, const fs::path& root, const std::string& preamble, const std::string& stamp) {
@@ -167,7 +192,7 @@ void clear(const fs::path& dir) {
 bool record(const fs::path& dir, const fs::path& root, const fs::path& runtime, const std::string& stem,
             const fs::path& entry, const std::string& preamble, const std::string& stamp) {
     std::ifstream fls(dir / (stem + ".fls"), std::ios::binary);
-    if (!fls) { reject(dir, preamble, stamp); return false; }
+    if (!fls) return false;
     const auto base = resolved(root), tree = resolved(runtime), mainFile = resolved(root / entry.filename());
     fs::path pwd = root;
     std::vector<std::pair<std::string, std::string>> inputs;
@@ -184,13 +209,13 @@ bool record(const fs::path& dir, const fs::path& root, const fs::path& runtime, 
         if (kind == "OUTPUT") {
             auto name = full.filename().u8string();
             if (same(full.parent_path(), resolved(dir)) &&
-                (name == stem + ".fmt" || name == stem + ".log" || name == stem + ".fls")) continue;
-            reject(dir, preamble, stamp);
+                (name == stem + ".fmt" || name == stem + ".log" || name == stem + ".fls" ||
+                 name == stem + ".pdf")) continue;   // (the engine's own output, opened early by beamer)
             return false;
         }
         if (kind != "INPUT" || below(tree, full) || same(full, mainFile) || !seen.insert(keyOf(full)).second) continue;
         auto hash = hashOf(full);
-        if (hash.empty()) { reject(dir, preamble, stamp); return false; }
+        if (hash.empty()) return false;
         auto inside = below(base, full);
         inputs.emplace_back(hash, inside ? *inside : generic(full));
     }
@@ -201,5 +226,111 @@ bool record(const fs::path& dir, const fs::path& root, const fs::path& runtime, 
     out << header << '\n' << digest(preamble, stamp) << '\n';
     for (const auto& [hash, path] : inputs) out << hash << ' ' << path << '\n';
     return bool(out);
+}
+
+bool install(const fs::path& built, const fs::path& slotDir) {
+    std::error_code ec;
+    if (fs::exists(slotDir, ec)) {
+        // (a pass may be loading the old format: then it stays, and this build goes)
+        auto old = fs::path(slotDir).concat(".old-" + std::to_string(wxGetProcessId()));
+        fs::rename(slotDir, old, ec);
+        if (ec) { fs::remove_all(built, ec); return false; }
+        fs::remove_all(old, ec);
+    }
+    fs::rename(built, slotDir, ec);
+    if (ec) { fs::remove_all(built, ec); return false; }
+    // The cache keeps its newest slots (a format is about 19 MB): one per preamble
+    // edit would add up. Builds and leftovers of an hour ago go too.
+    const auto root = slotDir.parent_path();
+    if (!same(root, cacheRoot())) return true;
+    const size_t keep = 12;
+    std::vector<std::pair<fs::file_time_type, fs::path>> slots;
+    const auto hourAgo = fs::file_time_type::clock::now() - std::chrono::hours(1);
+    for (auto it = fs::directory_iterator(root, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        if (!it->is_directory(ec)) continue;
+        auto name = it->path().filename().u8string();
+        auto time = fs::last_write_time(it->path() / "key", ec);
+        if (ec) time = fs::last_write_time(it->path(), ec);
+        if (name.size() == 40 && name.find('.') == std::string::npos) slots.emplace_back(time, it->path());
+        else if (time < hourAgo) fs::remove_all(it->path(), ec);
+        ec.clear();
+    }
+    std::sort(slots.begin(), slots.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (size_t i = keep; i < slots.size(); ++i) fs::remove_all(slots[i].second, ec);
+    return true;
+}
+
+void touch(const fs::path& slotDir) {
+    std::error_code ec;
+    fs::last_write_time(slotDir / "key", fs::file_time_type::clock::now(), ec);
+}
+
+int buildShipped(const fs::path& bin) {
+    const auto engine = bin / (std::string("goatex-engine") +
+#ifdef _WIN32
+                               ".exe"
+#else
+                               ""
+#endif
+                               );
+    const auto runtime = bin / "runtime", shipped = bin / "preamble", work = shipped / ".work";
+    std::error_code ec;
+    fs::remove_all(shipped, ec);
+    fs::create_directories(work, ec);
+    std::ofstream report(shipped / "built.txt", std::ios::binary);
+    int failed = 0;
+    for (const char* group : {"templates", "examples"}) {
+        std::error_code walk;   // (the walk's own: the steps below set ec)
+        for (auto it = fs::directory_iterator(bin / group, walk); !walk && it != fs::directory_iterator(); it.increment(walk)) {
+            if (!it->is_directory() || !fs::is_regular_file(it->path() / "main.tex")) continue;
+            const auto name = it->path().filename().u8string();
+            // The project as a new paper from it has it: a starter's .tex and .bib
+            // files (as the New paper dialog copies them), an example as it is.
+            const auto root = work / (std::string(group) + "-" + name), out = work / (std::string(group) + "-" + name + ".fmt");
+            fs::create_directories(root, ec);
+            fs::create_directories(out, ec);
+            for (auto& f : fs::directory_iterator(it->path())) {
+                auto ext = f.path().extension();
+                if (f.is_regular_file() && (std::string(group) == "examples" || ext == ".tex" || ext == ".bib"))
+                    fs::copy_file(f.path(), root / f.path().filename(), fs::copy_options::overwrite_existing, ec);
+            }
+            const auto text = bytes(root / "main.tex");
+            const auto start = documentStart(text);
+            const auto st = stamp(engine, runtime / "pdflatex.fmt", "main.tex");
+            if (!start) { report << group << '/' << name << " skipped: no preamble to dump\n"; continue; }
+            const auto pre = text.substr(0, *start);
+            // (as Frame::texEnvironment sets them, and as buildPreamble runs it)
+            wxExecuteEnv env;
+            wxGetEnvMap(&env.env);
+            env.cwd = wxString::FromUTF8(root.u8string());
+            auto& vars = env.env;
+            vars["TEXFORMATS"] = wxString::FromUTF8(runtime.u8string());
+            vars["TEXMFCNF"] = wxString::FromUTF8(runtime.u8string());
+            if (!vars.count("GOATEX_TEXMF")) vars["GOATEX_TEXMF"] = wxString::FromUTF8((runtime / "texmf").u8string());
+            vars["shell_escape"] = "f";
+            vars["openout_any"] = "p";
+            vars["GTX_SERVE"] = wxString::FromUTF8(out.u8string());
+            vars["GTX_DL"] = "1";
+            std::vector<wxString> args = {wxString::FromUTF8(engine.u8string())};
+            for (auto& a : dumpArguments("main.tex", out)) args.push_back(a);
+            std::vector<const wchar_t*> argv;
+            for (auto& a : args) argv.push_back(a.wc_str());
+            argv.push_back(nullptr);
+            auto started = std::chrono::steady_clock::now();
+            long code = wxExecute(argv.data(), wxEXEC_SYNC | wxEXEC_HIDE_CONSOLE, nullptr, &env);
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+            const auto target = shipped / slot(pre, st);
+            if (code != 0 || !fs::is_regular_file(out / "main.fmt") ||
+                !record(out, root, runtime, "main", "main.tex", pre, st) || !install(out, target)) {
+                ++failed;
+                report << group << '/' << name << " failed (exit " << code << ")\n";
+                continue;
+            }
+            report << group << '/' << name << ' ' << target.filename().u8string() << ' ' << ms << " ms\n";
+            report.flush();
+        }
+    }
+    fs::remove_all(work, ec);
+    return failed;
 }
 }

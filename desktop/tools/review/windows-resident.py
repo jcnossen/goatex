@@ -103,7 +103,7 @@ def run(exe, text, sections, resident, name):
     (folder / "main.tex").write_text(text, encoding="utf8", newline="\n")
     config, trace = work / "mcp.json", work / "trace.txt"
     env = dict(os.environ, TEMP=str(work), TMP=str(work), GOATEX_REVIEW="1", GOATEX_MCP_CONFIG=str(config),
-               GOATEX_TRACE=str(trace))
+               GOATEX_TRACE=str(trace), GOATEX_PREAMBLE_CACHE=str(work / "formats"))
     if not resident:
         env["GOATEX_RESIDENT"] = "0"
     si = Startup()
@@ -126,7 +126,7 @@ def run(exe, text, sections, resident, name):
         until(lambda: not m.call("list_files")["isError"], 30)
         assert m.data("build_status", wait=True)["state"] == "up to date"
         state = until(lambda: next(work.glob("goatex-*/state"), None), 10)
-        until(lambda: (state / "preamble" / "key").exists(), 90)
+        until(lambda: any((work / "formats").glob("*/key")), 90)
         npages = m.data("build_status")["pages"]
 
         def settle(old, new):

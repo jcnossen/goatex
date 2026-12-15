@@ -40,6 +40,24 @@
 using namespace ui;
 static wxString utf(const std::string& s){return wxString::FromUTF8(s);}
 static std::string str(const wxString& s){return s.ToStdString(wxConvUTF8);}
+// GOATEX_TRACE=<file>: a line per step (an edit to its page, the start to the first page),
+// with milliseconds since the process started; the first line, "qpc <ms>", is that start on
+// QueryPerformanceCounter's clock (for a launcher's own times).
+static const auto processStart=std::chrono::steady_clock::now();
+static void traceLine(const std::string& what){
+    static FILE* out=[]{
+        wxString v;FILE* f=wxGetEnv("GOATEX_TRACE",&v)&&!v.empty()?wxFopen(v,"w"):nullptr;
+#ifdef __WXMSW__
+        LARGE_INTEGER t,hz;QueryPerformanceCounter(&t);QueryPerformanceFrequency(&hz);
+        auto since=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-processStart).count();
+        if(f)fprintf(f,"qpc %.1f\n",t.QuadPart*1000.0/hz.QuadPart-since);
+#endif
+        return f;
+    }();
+    if(!out)return;
+    auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-processStart).count();
+    fprintf(out,"%.1f %s\n",ms,what.c_str());fflush(out);
+}
 // File names as people sort them: case aside, and "fig2" before "fig10".
 struct NaturalLess {
     bool operator()(const std::string& a,const std::string& b) const {
@@ -170,16 +188,10 @@ private:
     // The preamble format (preamble.h): the -ini run that dumps it, what it was
     // started for, and whether the running preview pass loads it.
     wxProcess* preambler=nullptr; long preamblePid=0;
-    fs::path preambleEntry,preambleDir; std::string preambleText,preambleStamp;
+    fs::path preambleEntry,preambleDir,preambleSlot,preambleProject; std::string preambleText,preambleStamp;
     bool fastPass=false;
     // GOATEX_TRACE=<file>: a line per step from an edit to the page, with milliseconds since start.
-    void trace(const std::string& what){
-        static FILE* out=[]{wxString v;return wxGetEnv("GOATEX_TRACE",&v)&&!v.empty()?wxFopen(v,"w"):nullptr;}();
-        if(!out)return;
-        static auto start=std::chrono::steady_clock::now();
-        auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-        fprintf(out,"%.1f %s\n",ms,what.c_str());fflush(out);
-    }
+    void trace(const std::string& what){traceLine(what);}
     wxStopWatch passWatch; long passMs=0;
     struct TypesetPass {
         fs::path entry;
@@ -538,7 +550,7 @@ private:
         files->update(std::move(rows),sel);
     }
     void drawHistory(){
-        auto& h=project->history;branchButton->SetLabel(utf(h.branch)+"  v");branchButton->Refresh();
+        auto& h=project->history;branchButton->SetLabel(utf(h.loaded?h.branch:"...")+"  v");branchButton->Refresh();
         changeTitle->SetLabel(h.changes.empty()?"CHANGES":wxString::Format("CHANGES (%zu)",h.changes.size()));
         wxString paths;int count=0;for(auto& c:h.changes){if(count++==7){paths+="...";break;}paths+=utf(c.code)+"   "+label(c.file)+"\n";}
         if(paths.empty())paths="No uncommitted changes.";else paths.Trim();
@@ -581,7 +593,7 @@ private:
             baseButton->SetLabel(fullCaption);
             baseButton->SetMinSize({baseButton->GetTextExtent(fullCaption).x+baseButton->FromDIP(48),28});baseButton->on(true);stat->Show(false);
         }
-        if(project->history.repository){
+        if(project->history.repository&&project->history.loaded){
             if(!file.empty()&&isTex(file)&&fs::is_regular_file(project->mirror/file)){
                 auto work=bytes(project->mirror/file);
                 marks[file]=compareText(oldFile(from,file),to.empty()?work:oldFile(to,file),work);
@@ -932,7 +944,7 @@ private:
         if(engine||exporter){report("Wait for typesetting to finish.");return;}
         if(!flush()||engine)return;
         if(dir.empty()){wxDirDialog dialog(this,"Open a project folder");if(dialog.ShowModal()!=wxID_OK)return;dir=pathOf(dialog.GetPath());}
-        auto next=std::make_unique<Project>(dir);
+        auto next=std::make_unique<Project>(dir);trace("project");
         stopPreamble();stopResident();
         opening=false;
         previewPass={};exportPass={};
@@ -941,9 +953,9 @@ private:
         project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();queuedSources.clear();caret.reset();painter=std::make_unique<Painter>();
         baseRev=endRev=rangeAnchor="";dirty=false;valid=false;pageFocus=false;++revision;message->reset();note("");report("");
         commentCard->fold();
-        loadFolders();
+        loadFolders();trace("folders");
         safely([&]{comments.open(project->folder,head());});
-        updateComments();
+        updateComments();trace("comments");
         settings.Write("lastFolder",label(project->folder));
         auto name=label(project->folder.filename());SetTitle("GOATeX - "+name);
         fs::path first=project->entry;
@@ -951,7 +963,11 @@ private:
         hideElement();stopsReady=false;
         if(!first.empty())selectFile(first,false);
         else{loading=true;source->ClearAll();source->SetReadOnly(true);loading=false;filename->SetLabel("");}
-        drawFiles();drawHistory();compare();layout();if(!project->entry.empty())compile();else stat->SetLabel("");
+        trace("file shown");
+        drawFiles();drawHistory();trace("history");compare();layout();trace("compared");
+        if(!project->entry.empty())compile();else stat->SetLabel("");
+        // Git's history once the first pages are up (finishedPass), or in a few seconds at most.
+        if(project->history.repository){if(project->entry.empty())refreshGit();else gitTimer.StartOnce(8000);}
     }
     fs::path executable(const char* name){auto p=bin/name;
 #ifdef __WXMSW__
@@ -969,7 +985,8 @@ private:
         if(!vars.count("GOATEX_TEXMF"))vars["GOATEX_TEXMF"]=label(bin/"runtime"/"texmf");
         vars["shell_escape"]="f";vars["openout_any"]="p";
     }
-    struct PreambleOf{fs::path dir,root;std::string name,text,stamp;bool usable=false;};
+    // dir: the project's (what was rejected here); cache, shipped: the shared slots.
+    struct PreambleOf{fs::path dir,root,cache,shipped;std::string name,text,stamp;bool usable=false;};
     // The main file's preamble, if a format can stand in for it (preamble.h).
     PreambleOf preambleOf(const fs::path& entry){
         PreambleOf pre;
@@ -983,8 +1000,19 @@ private:
         if(!start)return pre;
         pre.text=text.substr(0,*start);
         pre.stamp=preamble::stamp(executable("goatex-engine"),bin/"runtime"/"pdflatex.fmt",entry);
+        const auto slot=preamble::slot(pre.text,pre.stamp);
+        pre.cache=preamble::cacheRoot()/slot;pre.shipped=bin/"preamble"/slot;
         pre.usable=true;
         return pre;
+    }
+    // The folder with a format that holds for this preamble here: the user's cache, else the
+    // one shipped for a starter. Empty if none, or if the preamble was rejected in this project.
+    fs::path preambleFormat(const PreambleOf& pre){
+        if(!pre.usable||preamble::rejected(pre.dir,pre.text,pre.stamp))return {};
+        const auto format=fs::path(pre.name).stem().u8string()+".fmt";
+        for(const auto& dir:{pre.cache,pre.shipped})
+            if(fs::is_regular_file(dir/format)&&preamble::ready(dir,pre.root,pre.text,pre.stamp))return dir;
+        return {};
     }
     // After a full preview pass: dump the preamble as a format in the background,
     // unless it is already there or did not work before.
@@ -993,35 +1021,42 @@ private:
         if(preambler||fastPass||passMs<400||closing||!project||project->entry.empty())return;
         const auto entry=project->entry;
         auto pre=preambleOf(entry);
-        if(!pre.usable||preamble::rejected(pre.dir,pre.text,pre.stamp))return;
-        const auto stem=entry.stem().u8string();
-        if(fs::is_regular_file(pre.dir/(stem+".fmt"))&&preamble::ready(pre.dir,pre.root,pre.text,pre.stamp))return;
-        preamble::clear(pre.dir);fs::create_directories(pre.dir);
+        if(!pre.usable||preamble::rejected(pre.dir,pre.text,pre.stamp)||!preambleFormat(pre).empty())return;
+        // Built in a folder of its own, then moved to its slot (preambleBuilt): another
+        // window may be building or loading the same preamble's.
+        static int builds=0;
+        auto dir=preamble::cacheRoot()/("build-"+std::to_string(wxGetProcessId())+"-"+std::to_string(++builds));
+        std::error_code ec;fs::remove_all(dir,ec);fs::create_directories(dir,ec);
+        if(ec)return;
         wxExecuteEnv env;wxGetEnvMap(&env.env);auto& vars=env.env;
         env.cwd=label(pre.root);
         texEnvironment(vars);
         // Positions on, as in a preview pass, so the format keeps the preamble's.
-        vars["GTX_SERVE"]=label(pre.dir);vars["GTX_DL"]="1";
-        std::vector<wxString> args={label(executable("goatex-engine")),"-ini","-jobname="+wxString::FromUTF8(stem),"-recorder",
-            "-progname=pdflatex","-no-shell-escape","-interaction=batchmode","-halt-on-error","-output-directory="+label(pre.dir),
-            "&pdflatex",wxString::FromUTF8(preamble::driver(pre.name))};
+        vars["GTX_SERVE"]=label(dir);vars["GTX_DL"]="1";
+        std::vector<wxString> args={label(executable("goatex-engine"))};
+        for(auto& arg:preamble::dumpArguments(pre.name,dir))args.push_back(arg);
         std::vector<const wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.wc_str());argv.push_back(nullptr);
         auto proc=std::make_unique<wxProcess>(this,Preamble);
         long child=wxExecute(argv.data(),wxEXEC_ASYNC|wxEXEC_HIDE_CONSOLE,proc.get(),&env);
-        if(child<=0)return;
+        if(child<=0){fs::remove_all(dir,ec);return;}
         preambler=proc.release();preamblePid=child;
-        preambleEntry=entry;preambleDir=pre.dir;preambleText=pre.text;preambleStamp=pre.stamp;
+        preambleEntry=entry;preambleDir=dir;preambleSlot=pre.cache;preambleProject=project->state;
+        preambleText=pre.text;preambleStamp=pre.stamp;
     }
     void preambleBuilt(wxProcessEvent& e){
         delete preambler;preambler=nullptr;preamblePid=0;
         if(closing){if(!engine&&!exporter)Destroy();return;}
-        if(!project||preambleDir!=project->state/"preamble"||project->entry!=preambleEntry)return;
+        std::error_code ec;
+        if(!project||preambleProject!=project->state||project->entry!=preambleEntry){fs::remove_all(preambleDir,ec);return;}
         auto pre=preambleOf(preambleEntry);
         // The preamble changed while it was dumped: the next full pass tries again.
-        if(!pre.usable||pre.text!=preambleText||pre.stamp!=preambleStamp)return;
+        if(!pre.usable||pre.text!=preambleText||pre.stamp!=preambleStamp){fs::remove_all(preambleDir,ec);return;}
         const auto stem=preambleEntry.stem().u8string();
-        if(e.GetExitCode()!=0||!fs::is_regular_file(pre.dir/(stem+".fmt"))){preamble::reject(pre.dir,pre.text,pre.stamp);return;}
-        preamble::record(pre.dir,pre.root,bin/"runtime",stem,preambleEntry,pre.text,pre.stamp);
+        if(e.GetExitCode()!=0||!fs::is_regular_file(preambleDir/(stem+".fmt"))||
+           !preamble::record(preambleDir,pre.root,bin/"runtime",stem,preambleEntry,pre.text,pre.stamp)){
+            fs::remove_all(preambleDir,ec);preamble::reject(pre.dir,pre.text,pre.stamp);return;
+        }
+        preamble::install(preambleDir,preambleSlot);
     }
     // A pass that loaded the preamble format failed because of it, not because of the document.
     bool fastPassBroke(){
@@ -1045,14 +1080,15 @@ private:
         const auto root=mirror/pass.entry.parent_path();
         wxExecuteEnv env;wxGetEnvMap(&env.env);auto& vars=env.env;
         env.cwd=label(pass.runningBibtex?state:root);
-        fastPass=false;
+        fastPass=false;fs::path format;
         if(!output&&!pass.runningBibtex&&!preambler){
-            auto pre=preambleOf(pass.entry);
-            fastPass=pre.usable&&fs::is_regular_file(pre.dir/(pass.entry.stem().u8string()+".fmt"))&&preamble::ready(pre.dir,pre.root,pre.text,pre.stamp);
+            format=preambleFormat(preambleOf(pass.entry));fastPass=!format.empty();
+            static std::set<fs::path> touched;
+            if(fastPass&&touched.insert(format).second)preamble::touch(format);
         }
         if(!output&&!pass.runningBibtex){vars["GTX_SERVE"]=label(state);vars["GTX_DL"]="1";}
         texEnvironment(vars);
-        if(fastPass)vars["TEXFORMATS"]=label(project->state/"preamble")+pathSeparator+label(bin/"runtime");
+        if(fastPass)vars["TEXFORMATS"]=label(format)+pathSeparator+label(bin/"runtime");
         std::vector<wxString> args={label(exe)};
         if(pass.runningBibtex){
             const auto separator=pathSeparator;
@@ -1259,6 +1295,9 @@ private:
         if(!current){arrangePages();if(!dirty)compile();return;}
         stat->SetLabel(wxString::Format("%zu page%s",pages.size(),pages.size()==1?"":"s"));ribbon->Layout();arrangePages();compare();
         trace("up to date");
+        // Git's history once the pages are up (its calls hold the UI thread: not while they come)
+        if(project->history.repository&&!project->history.loaded)
+            CallAfter([this]{safely([&]{if(project&&project->history.repository&&!project->history.loaded){refreshGit();trace("git read");}});});
         safely([&]{buildPreamble();});
     }
     void exportPdf(){
@@ -1303,12 +1342,33 @@ private:
         for(auto& p:pages){double k=w/p.width;double h=p.height*k;sheets.push_back({22,std::round(y),k,w,h});y+=h+18;}
         canvas->SetVirtualSize(int(std::ceil(w))+44,std::max(1,int(y+2)));canvas->Refresh(false);
     }
+    // Before the first page: where it will be, a blank sheet that says what is going on.
+    void paintWaiting(wxDC& dc){
+        const auto client=canvas->GetClientSize();
+        const bool busy=opening||engine;
+        wxString what=!busy?wxString("No preview available"):opening?wxString("Opening the paper"):
+            "Typesetting "+utf(runEntry.filename().u8string());
+        if(!busy){dc.SetFont(font(16));dc.SetTextForeground(muted);dc.DrawLabel(what,wxRect(client),wxALIGN_CENTER);return;}
+        const int w=std::min(std::max(80,client.x-44),canvas->FromDIP(760)),h=int(w*1.294);
+        const wxRect sheet((client.x-w)/2,20,w,h);
+        dc.SetPen(wxPen(line));dc.SetBrush(wxBrush(card));dc.DrawRectangle(sheet);
+        // (faint lines where the text will be)
+        dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush(line));
+        const int margin=w/8,row=std::max(6,w/48);
+        int y=sheet.y+h/6+3*row;
+        for(int i=0;i<14&&y+row<sheet.GetBottom()-margin;++i,y+=2*row){
+            int len=(i%5==4)?(w-2*margin)*3/5:w-2*margin;
+            dc.DrawRoundedRectangle(sheet.x+margin,y,len,row/2,row/4.);
+        }
+        dc.SetFont(font(16,true));dc.SetTextForeground(muted);
+        dc.DrawLabel(what+wxString::FromUTF8("\u2026"),wxRect(sheet.x,sheet.y+h/12,w,2*row+20),wxALIGN_CENTER);
+    }
     void paint(wxPaintEvent&){
         pins.clear();commentBoxes.clear();
         wxAutoBufferedPaintDC dc(canvas);dc.SetBackground(wxBrush(desk));dc.Clear();
         if(pages.empty()){
-            dc.SetFont(font(16));dc.SetTextForeground(muted);
-            dc.DrawLabel(opening||engine?"Loading...":"No preview available",canvas->GetClientRect(),wxALIGN_CENTER);
+            paintWaiting(dc);
+            static bool once=false;if(!once){once=true;trace("painted, no pages yet");}
             return;
         }
         canvas->PrepareDC(dc);
@@ -2630,8 +2690,10 @@ public:
         settings.Read("ratio",&ratio,.5);
         if(!(ratio>=.15 && ratio<=.85))ratio=.5;
         SetMinSize({760,440});root=panel(this,paper);auto main=new wxBoxSizer(wxVERTICAL);root->SetSizer(main);
-        setWindowIcons();toolbar(main);workspace(main);
-        theme=settings.Read("theme","System");applyTheme(true);
+        trace("frame");
+        setWindowIcons();toolbar(main);trace("toolbar");workspace(main);trace("workspace");
+        theme=settings.Read("theme","System");applyTheme(true);trace("theme");
+        SetBackgroundColour(paper);   // (what shows before the panels first paint: not white in dark mode)
         Bind(wxEVT_SYS_COLOUR_CHANGED,[this](wxSysColourChangedEvent& e){e.Skip();CallAfter([this]{applyTheme(true);});});
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){endGesture();},undoTimer.GetId());
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){report("");},hintTimer.GetId());
@@ -2772,7 +2834,9 @@ public:
         },pageTimer.GetId());
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{flush();});},SaveTimer);
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{
-            if(project && project->history.repository && project->history.readChanges(project->folder))drawHistory();
+            if(!project||!project->history.repository)return;
+            if(!project->history.loaded)refreshGit();   // (if the first pass has not ended yet)
+            else if(project->history.readChanges(project->folder))drawHistory();
         });},GitTimer);
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{if(theme=="System")applyTheme();external();});},WatchTimer);
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{finished(e);});},Compile);
@@ -2793,11 +2857,19 @@ public:
             stopResident();
             if((engine||exporter||preambler)&&e.CanVeto()){closing=true;if(pid)wxProcess::Kill(pid,wxSIGKILL);if(exportPid)wxProcess::Kill(exportPid,wxSIGKILL);if(preamblePid)wxProcess::Kill(preamblePid,wxSIGKILL);e.Veto();return;}e.Skip();
         });
-        watch.Start(3000);layout();
+        watch.Start(3000);layout();trace("layout");
         startAgent();acceptHandOffs(GetHandle());
+        trace("frame built");
         CallAfter([this,initial]{
-            // Paint before indexing the project and querying its Git history.
-            canvas->Refresh(false);canvas->Update();
+            trace("idle after start");
+            // Paint all of the window before opening the project (its files are copied and
+            // listed first: the window would stay as Windows first drew it, blank).
+#ifdef __WXMSW__
+            RedrawWindow((HWND)GetHandle(),nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+#else
+            Refresh(false);Update();
+#endif
+            trace("painted");
             auto folder=initial;
             fs::path show;
             // A file, as Explorer passes a double-clicked .tex: open the folder it is in and show it.
@@ -2829,7 +2901,9 @@ public:
                 folder=pathOf(settings.Read("lastFolder",wxString()));
                 if(folder.empty()||!fs::is_directory(folder))folder=bin/"examples"/"paper";
             }
+            trace("open "+folder.filename().u8string());
             if(!initial.empty()||fs::is_directory(folder))safely([&]{open(folder);});
+            trace("opened");
             if(!show.empty()&&project)safely([&]{selectFile(show,true);});
             if(opening){opening=false;canvas->Refresh(false);}
         });
@@ -2843,6 +2917,12 @@ public:
         return wxApp::Initialize(argc,argv);
     }
     bool OnInit()override{
+        // --build-preambles: dump the bundled starters' preamble formats beside the
+        // app (bin/preamble, for the installer; preamble.h), then exit.
+        if(argc>1&&wxString(argv[1])=="--build-preambles"){
+            std::exit(preamble::buildShipped(pathOf(wxStandardPaths::Get().GetExecutablePath()).parent_path()));
+        }
+        traceLine("app init");
         wxInitAllImageHandlers();
         // --split or --latex choose the starting view; Document is the default.
         auto view=Frame::View::Document;int folder=1;
@@ -2855,7 +2935,7 @@ public:
             if(fs::is_regular_file(path)&&handOff(path))return false;
         }
         auto f=new Frame(path,view);
-        f->Show();return true;
+        f->Show();traceLine("shown");return true;
     }
 };
 wxIMPLEMENT_APP(App);

@@ -17,6 +17,9 @@ struct Commit { std::string hash, shortId, subject, author, age; bool local; };
 struct Change { std::string code; fs::path file; };
 struct History {
     bool repository=false, remote=false;
+    // read() done: a project opens with repository and prefix only (from its .git),
+    // and its history is read after the first pass (a Git call takes 100-400 ms on Windows).
+    bool loaded=false;
     std::string branch;
     std::vector<Commit> commits;
     std::vector<Change> changes;
