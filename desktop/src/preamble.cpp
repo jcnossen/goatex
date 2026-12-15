@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <map>
 #include <set>
 #include <system_error>
 #include <vector>
@@ -130,16 +131,39 @@ std::vector<wxString> dumpArguments(const std::string& entryName, const fs::path
             "&pdflatex", wxString::FromUTF8(driver(entryName))};
 }
 
-std::string stamp(const fs::path& engine, const fs::path& baseFormat, const fs::path& entry) {
-    // (the installer keeps files' times: a format built for the staged app holds when installed)
-    std::ostringstream out;
-    out << "goatex-format 2\n";
-    for (const auto& p : {engine, baseFormat}) {
-        std::error_code ec;
-        auto size = fs::file_size(p, ec);
-        auto time = fs::last_write_time(p, ec).time_since_epoch().count();
-        out << p.filename().u8string() << ' ' << size << ' ' << time << '\n';
+// A file's SHA-1, worked out once for each path, size and time: in this process, and
+// across starts in the cache's "identities" (the engine and base format are 30 MB).
+static std::string identity(const fs::path& p) {
+    std::error_code ec;
+    const auto size = fs::file_size(p, ec);
+    if (ec) return "missing";
+    const auto time = fs::last_write_time(p, ec).time_since_epoch().count();
+    std::ostringstream key;
+    key << size << ' ' << time << ' ' << keyOf(p);
+    static std::map<std::string, std::string> known;
+    static bool loaded = false;
+    const auto file = cacheRoot() / "identities";
+    if (!loaded) {
+        loaded = true;
+        std::ifstream in(file, std::ios::binary);
+        for (std::string line; std::getline(in, line);)
+            if (line.size() > 41 && line[40] == ' ') known[line.substr(41)] = line.substr(0, 40);
     }
+    auto it = known.find(key.str());
+    if (it != known.end()) return it->second;
+    auto hash = sha1(bytes(p));
+    known[key.str()] = hash;
+    fs::create_directories(file.parent_path(), ec);
+    std::ofstream(file, std::ios::binary | std::ios::app) << hash << ' ' << key.str() << '\n';
+    return hash;
+}
+
+std::string stamp(const fs::path& engine, const fs::path& baseFormat, const fs::path& entry) {
+    // By content, not by time: the installer keeps files' times only to two seconds
+    // (in local time), and a format built for the staged app must hold when installed.
+    std::ostringstream out;
+    out << "goatex-format 3\n";
+    for (const auto& p : {engine, baseFormat}) out << p.filename().u8string() << ' ' << identity(p) << '\n';
     out << entry.filename().u8string();
     return out.str();
 }

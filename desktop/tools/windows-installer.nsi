@@ -52,6 +52,8 @@ BrandingText "GOATeX ${VERSION}"
 Section "GOATeX" SecApp
   SectionIn RO
   SetOutPath "$INSTDIR"
+  ; (the shipped preamble formats are for this engine: an older install's would stay, unused)
+  RMDir /r "$INSTDIR\preamble"
   File /r "${DIST}/*"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "Software\GOATeX" "InstallDir" "$INSTDIR"

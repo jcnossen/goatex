@@ -81,7 +81,7 @@ python tools/review/windows-project.py dist/windows-x64 /path/to/paper --pages 1
   - The optional "Open .tex files" section, on by default, registers the `GOATeX.tex` ProgID, adds it to `.tex\OpenWithProgids`, and registers GOATeX for Default apps. It sets the `.tex` default only for a user who has none.
   - Windows never lets an installer take over a type that other apps also register. On this machine VS Code, Cursor and Antigravity register `.tex`, so the first double-click shows Windows' own chooser.
   - The uninstaller removes only the staged top-level entries and its own keys. It keeps the app's settings (`HKCU\Software\GOATeX Desktop`, `%APPDATA%\GOATeX\mcp.json`).
-  - It doesn't close a running GOATeX first.
+  - It doesn't close a running GOATeX first. A silent install (`/S`) skips a file that is in use without saying so. On 15 December a leftover preamble dump kept the old `goatex-engine.exe` in place until it was stopped and the install was run again.
 - **Verification.** `windows-open.py` passed 3/3, and `windows-mcp.py` still passed 8/8. The installer was built from the test distribution (30 MB) and installed silently on this machine with the user's OK. In that test:
   - Opening `notes.tex` through the `GOATeX.tex` type started the installed app on its folder, and a second file went to the same window.
   - A plain double-click showed Windows' "How do you want to open this?" chooser.
@@ -106,17 +106,17 @@ The question was whether to run the engine inside the app instead of starting `g
 So an engine kept loaded in-process would save at most about 60 ms. It would also lose what a separate process gives: kill to cancel a pass, and a TeX crash that can't take the editor down. Instead the app now skips the preamble. The engine is still a separate process.
 
 - **How.** After a full preview pass that took over 400 ms, the app runs the engine once more in the background: `-ini -jobname=<stem> -recorder "&pdflatex" <driver>`. The driver comes from `preamble::driver` in [src/preamble.cpp](src/preamble.cpp). It reads the main file and calls TeX's own `\dump` at `\begin{document}`, after leaving `\begin`'s group. It also makes the dumped `\documentclass` skip, when loaded, to the `\begin{document}` that follows. The run writes to a build folder of its own. When it succeeds, the format moves, unpacked so it loads faster, to its slot in a cache shared by all papers (see below). Later passes run with `-fmt=<stem>`.
-- **Shared and shipped.** A slot is a folder named by the SHA-1 of the preamble text, the main file's name, and the engine and base format's size and time. The path isn't part of the name, so a format built for the staged app still holds where the installer puts it; NSIS keeps file times.
+- **Shared and shipped.** A slot is a folder named by the SHA-1 of the preamble text, the main file's name, and the contents of the engine and base format. The path isn't part of it, so a format built for the staged app still holds where the installer puts it. Times wouldn't do: NSIS installs files with their time rounded down to two seconds, in local time. The 30 MB are hashed once per path, size and time, and the result is kept in the cache's `identities` file.
   - The app looks in the user's cache first: `%LOCALAPPDATA%\GOATeX\preamble`, `~/.cache/goatex/preamble` on Linux, or `GOATEX_PREAMBLE_CACHE`. Then it looks in `preamble/` beside the app.
   - Files the dump read from the project are recorded by path relative to the main file and hashed in each project. Papers with the same preamble and the same such files share one format.
   - The cache keeps its 12 newest slots, ordered by last use; a format is about 19 MB. Leftover build folders older than an hour are removed.
   - A build moves into place by renaming its folder. If an older format in that slot is in use, the new build is dropped.
   - A rejection is recorded per project, in `<state>/preamble`, so one project's broken local `.sty` doesn't turn the format off for others.
   - `goatex-desktop --build-preambles` dumps every starter (`templates/*`, as the New paper dialog copies its `.tex` and `.bib` files) and example (`examples/*`) into `preamble/<slot>`, with the app's own code. [tools/build-windows-installer.sh](tools/build-windows-installer.sh) runs it before NSIS (from WSL, through interop). 16 of the 17 build, in 0.5–1.7 s each. elsarticle writes `main.spl` in its preamble, so elsevier is rejected under the rule below, as it would be in the app.
-  - The 16 formats take 293 MB unpacked on disk. They are nearly the same as each other, so with `SetCompressorDictSize 64` the installer grows from about 65 MB to SIZEMB. Shipping them compressed would take 112 MB on disk but add about 112 MB to the installer; a delta against `pdflatex.fmt` doesn't work, because TeX's memory links move throughout the format.
+  - The 16 formats take 293 MB unpacked on disk. They are nearly the same as each other, so they compress together. With `SetCompressorDictSize 64` they add 5.2 MB to the installer: 32.5 MB without them, 37.7 MB with. The larger dictionary also shrinks the rest: the 14 December release, built with the default 8 MB dictionary, is 65 MB. Installed, the app takes 404 MB instead of 118 MB. Shipping them compressed would take 112 MB on disk but add about 112 MB to the installer; a delta against `pdflatex.fmt` doesn't work, because TeX's memory links move throughout the format.
 - **When it applies.** The format is used only while it still matches:
   - the bytes before `\begin{document}`;
-  - the engine and base format (size and time);
+  - the engine and base format (their contents);
   - each file the dump run read outside the bundled TeX tree, by SHA-1, taken from the `-recorder` file;
   - the main file must start with `\documentclass`, with only comments and `\RequirePackage`-like lines before it, and have no `\DocumentMetadata`.
   

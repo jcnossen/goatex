@@ -31,9 +31,9 @@ std::string driver(const std::string& entryName);
 // The -ini run's command line (after the engine) that dumps `entryName`'s
 // preamble into `out` as <stem>.fmt, in the main file's folder.
 std::vector<wxString> dumpArguments(const std::string& entryName, const fs::path& out);
-// What a format also depends on: the engine and its base format (size and time,
-// not where they are, so a shipped format holds where the app is installed), and
-// the main file's name.
+// What a format also depends on: the engine and its base format (their contents,
+// not where they are or their times, so a shipped format holds where the app is
+// installed), and the main file's name.
 std::string stamp(const fs::path& engine, const fs::path& baseFormat, const fs::path& entry);
 // The folder name of this preamble's format.
 std::string slot(const std::string& preamble, const std::string& stamp);
