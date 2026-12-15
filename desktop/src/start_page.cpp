@@ -183,7 +183,7 @@ private:
     }
 };
 
-StartPage::StartPage(wxWindow* parent, const fs::path& templates, const fs::path& logo, Actions a)
+StartScreen::StartScreen(wxWindow* parent, const fs::path& templates, const fs::path& logo, Actions a)
     : wxPanel(parent, wxID_ANY), actions(std::move(a)) {
     SetBackgroundColour(card);
     auto row = new wxBoxSizer(wxHORIZONTAL);
@@ -272,7 +272,7 @@ StartPage::StartPage(wxWindow* parent, const fs::path& templates, const fs::path
     });
 }
 
-void StartPage::show(const std::vector<fs::path>& recent, const fs::path& where, const wxString& back, const wxString& version) {
+void StartScreen::show(const std::vector<fs::path>& recent, const fs::path& where, const wxString& back, const wxString& version) {
     recents->set(recent);
     location->ChangeValue(label(fs::path(where).make_preferred()));
     // (a name no folder there has yet)
@@ -287,9 +287,9 @@ void StartPage::show(const std::vector<fs::path>& recent, const fs::path& where,
     Layout();
 }
 
-void StartPage::focusName() { name->SetFocus(); name->SelectAll(); }
+void StartScreen::focusName() { name->SetFocus(); name->SelectAll(); }
 
-void StartPage::create() {
+void StartScreen::create() {
     try {
         auto value = name->GetValue().Trim().Trim(false);
         if (value.empty() || value == "." || value == ".." || value.find_first_of("\\/:*?\"<>|") != wxString::npos)

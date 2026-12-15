@@ -220,7 +220,7 @@ private:
     } previewPass,exportPass;
     wxPanel *root,*left,*right,*editorPane,*previewPane,*ribbon;
     // The start page (a new paper, the recent ones) in place of the ribbon and the workspace.
-    StartPage* startPage=nullptr;wxWindow* ribbonRule=nullptr;wxSizer* mainSizer=nullptr;bool starting=false;
+    StartScreen* startPage=nullptr;wxWindow* ribbonRule=nullptr;wxSizer* mainSizer=nullptr;bool starting=false;
     wxMenu *recentMenu=nullptr,*viewMenu=nullptr;
     wxTimer idleTimer{this,IdleTimer};std::function<void()> whenIdle;
     wxSplitterWindow* middle;
@@ -3139,7 +3139,7 @@ public:
         trace("frame");
         setWindowIcons();toolbar(main);trace("toolbar");workspace(main);trace("workspace");
         mainSizer=main;
-        startPage=new StartPage(root,bin/"templates",bin/"goat.png",{
+        startPage=new StartScreen(root,bin/"templates",bin/"goat.png",{
             [this](const fs::path& f){safely([&]{openWhenIdle(f);});},
             [this]{wxDirDialog dialog(this,"Open a paper's folder");if(dialog.ShowModal()==wxID_OK)safely([&]{openWhenIdle(pathOf(dialog.GetPath()));});},
             [this]{safely([&]{clonePaper();});},
