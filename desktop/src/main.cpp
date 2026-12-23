@@ -1037,12 +1037,12 @@ private:
         if(project&&project->folder.parent_path()!=bin/"examples")return project->folder.parent_path();
         return pathOf(wxStandardPaths::Get().GetDocumentsDir());
     }
-    void showStart(bool on){
+    void showStart(bool on,bool offerBack=true){
         if(on){endGesture();hideElement();}
         starting=on;
         mainSizer->Show(ribbon,!on);mainSizer->Show(ribbonRule,!on);mainSizer->Show(body,!on);mainSizer->Show(startPage,on);
         if(on){
-            startPage->show(recentFolders(),paperParent(),project?label(project->folder.filename()):wxString(),"Version " GOATEX_VERSION);
+            startPage->show(recentFolders(),paperParent(),project&&offerBack?label(project->folder.filename()):wxString(),"Version " GOATEX_VERSION);
             SetTitle("GOATeX");
         }else if(project)SetTitle("GOATeX - "+label(project->folder.filename()));
         root->Layout();
@@ -1125,7 +1125,7 @@ private:
         SetMenuBar(bar);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{clonePaper();});},CmdClone);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{exportPdf();});},CmdExport);
-        Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{if(flush())showStart(true);});},CmdClose);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{if(flush())showStart(true,false);});},CmdClose);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){Close();},wxID_EXIT);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(View::Latex);},CmdLatexView);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(View::Document);},CmdDocView);
@@ -1176,7 +1176,9 @@ private:
         centred(text(&dialog,"A LaTeX editor that typesets as you type.",13),14);
         centred(text(&dialog,wxString::FromUTF8("pdfTeX (TeX Live 2026)  \xC2\xB7  PDFium  \xC2\xB7  ")+wxString(wxVERSION_STRING),12,false,muted),10);
         auto link=new wxHyperlinkCtrl(&dialog,wxID_ANY,"github.com/jcnossen/goatex","https://github.com/jcnossen/goatex");
-        link->SetFont(font(13));centred(link,18);
+        link->SetFont(font(13));link->SetBackgroundColour(card);
+        link->SetNormalColour(accent);link->SetVisitedColour(accent);link->SetHoverColour(accent);
+        centred(link,18);
         auto buttons=new wxBoxSizer(wxHORIZONTAL);
         auto licenses=new Button(&dialog,"Licenses",90,[this]{wxLaunchDefaultApplication(label(bin/"licenses"));});
         auto done=new Button(&dialog,"Close",90,[&dialog]{dialog.EndModal(wxID_OK);},0,true);
@@ -3155,7 +3157,10 @@ void closePicker(){
 #ifdef __WXMSW__
     WXLRESULT MSWWindowProc(WXUINT message,WXWPARAM wParam,WXLPARAM lParam)override{
         if(auto path=handOffMessage(message,(long long)lParam))return takeHandOff(*path)?1:0;
-        return wxFrame::MSWWindowProc(message,wParam,lParam);
+        LRESULT drawn;if(ui::menuBar(GetHWND(),message,lParam,drawn))return drawn;
+        auto result=wxFrame::MSWWindowProc(message,wParam,lParam);
+        ui::menuBarLine(GetHWND(),message);
+        return result;
     }
 #endif
 #include "mcp_frame.inc"

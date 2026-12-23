@@ -1,5 +1,5 @@
 #pragma once
-// The start page: a new paper from a template (a gallery of their first pages), the recent papers,
+// The start page (StartScreen: the Win32 StartPage() hides that name): a new paper from a template (a gallery of their first pages), the recent papers,
 // open a folder or a repository. Shown at launch and by File > New paper, in place of the workspace.
 #include "project.h"
 #include "widgets.h"
@@ -8,7 +8,6 @@
 
 class TemplateGallery;
 class RecentList;
-// (not StartPage: the name of a Win32 GDI function, windows.h hides the class behind it)
 class StartScreen : public wxPanel {
 public:
     struct Actions {
@@ -24,8 +23,9 @@ private:
     TemplateGallery* gallery;
     RecentList* recents;
     wxTextCtrl *name, *location;
-    wxStaticText *error, *versionText;
+    wxStaticText *error, *versionText, *recentTitle;
     ui::Button* backButton;
     wxWindow* side;
     void create();
+    void setError(const wxString& message);
 };

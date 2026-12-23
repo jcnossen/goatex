@@ -10,7 +10,11 @@ The wxWidgets app lives in `desktop/` alongside the web editor in `app/`. Extrac
 .\goatex-desktop.exe path\to\paper
 ```
 
-Document view is the startup default. The page area shows “Loading...” until TeX publishes the first sheet. LaTeX and Split are available on the ribbon and through `--latex` and `--split`. Theme offers Auto, Light and Dark (the setting is still stored as System for Auto). Auto follows the user’s app color preference. The typeset paper keeps its print colors.
+Launched without a file or folder, and not from a folder with a top-level TeX file, the app does not reopen the last paper. It shows the start page: a gallery of the templates, each drawn from its first page (`assets/templates/<key>/preview.png`, rendered by [tools/template-previews.py](tools/template-previews.py)), the new paper’s name and folder, the recent papers (settings `recent`), Open folder and Open repository. File > New paper and the ribbon’s New paper show the same page, with a Back button (or Escape) to the open paper. In the gallery, Home, End and the arrows choose a template and Enter creates the paper; the gallery window’s text is the chosen template’s title, which the GUI tests read. The class is `StartScreen` in [src/start_page.cpp](src/start_page.cpp), since the Win32 `StartPage()` hides that name.
+
+The menu bar offers File, View, Settings and Help. View switches between LaTeX, Document and Split and controls the panes and theme. Settings lets you choose what a double-click in LaTeX view does. Help > About shows the version from `GOATEX_VERSION`, falling back to `git describe` or `dev` in the Windows build.
+
+Papers open in Document view by default. A placeholder sheet shows progress while the paper opens and TeX typesets the first page. LaTeX and Split are available on the ribbon and through `--latex` and `--split`. Auto theme follows the system appearance. The typeset paper keeps its print colors.
 
 ## Where to work
 
@@ -22,6 +26,7 @@ Document view is the startup default. The page area shows “Loading...” until
 | Git, working copies and remote operations | [src/project.cpp](src/project.cpp), [src/remote.cpp](src/remote.cpp) |
 | Comments, anchor mapping and the floating thread card | [src/comments.cpp](src/comments.cpp), [src/comment_card.cpp](src/comment_card.cpp), [web reference](../app/comments.js) |
 | Figure lookup and crop capture, figure source lookup for double-click | [src/navigation.cpp](src/navigation.cpp) |
+| Start page (template gallery, recent papers) and the menu bar | [src/start_page.cpp](src/start_page.cpp), `showStart` and `menus` in [src/main.cpp](src/main.cpp) |
 | Application colors and custom controls | [src/theme.h](src/theme.h), [src/widgets.h](src/widgets.h) |
 | Agent connection: local MCP server, stdio bridge, its tools | [src/mcp.cpp](src/mcp.cpp), [src/mcp_frame.inc](src/mcp_frame.inc) |
 | Preamble format: dumped at `\begin{document}`, when to use it, the shared cache, `--build-preambles` | [src/preamble.cpp](src/preamble.cpp), `buildPreamble` in [src/main.cpp](src/main.cpp), `gtx_fmt_dump` in [../engine/c/pdftex0.c](../engine/c/pdftex0.c) |

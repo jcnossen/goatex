@@ -9,7 +9,7 @@ import time
 import traceback
 import zlib
 
-from windows_gui import C, click, dimensions, grab, u, until, windows
+from windows_gui import click, dimensions, grab, u, until, windows
 
 gui = importlib.import_module("windows-editing")
 paper = importlib.import_module("windows-paper")
@@ -23,12 +23,8 @@ def files(folder):
 
 
 def choose(editor, entries, index, name):
-    button = paper.named(editor.frame, "New paper")
-    assert u.PostMessageW(button, 0x202, 0, 5 << 16 | 5)
-    dialog = until(lambda: next((h for h, _, t in windows(desk=gui.desktop)
-                                 if t == "New paper" and u.IsWindowVisible(h)), None))
-    fields = [h for h, cls, _ in windows(parent=dialog) if cls.lower() == "edit" and u.IsWindowVisible(h)]
-    field = next(h for h in fields if gui.caption(h) == "Untitled paper")
+    field, gallery = paper.new_paper(editor.frame)
+    fields = [h for h, cls, _ in windows(parent=editor.frame) if cls.lower() == "edit" and u.IsWindowVisible(h)]
     assert any(Path(gui.caption(h)) == editor.folder.parent for h in fields if h != field), \
         "New paper would create the project outside this disposable workspace"
     click(field)
@@ -36,30 +32,18 @@ def choose(editor, entries, index, name):
     gui.key(editor.tid, 35, gui.SHIFT)
     gui.type_text(editor.tid, name)
     assert gui.caption(field) == name
-    combo = paper.dropdown(dialog)
-    count = u.SendMessageW(combo, 0x146, 0, 0)  # CB_GETCOUNT
-    assert count == len(entries), f"Dialog offers {count} templates, catalog has {len(entries)}"
-    names = []
-    for i in range(count):
-        length = u.SendMessageW(combo, 0x149, i, 0)
-        assert length > 0
-        buf = C.create_unicode_buffer(length + 1)
-        u.SendMessageW(combo, 0x148, i, C.addressof(buf))
-        names.append(buf.value)
-    assert names == [row[1] for row in entries], names
-    click(combo)
-    gui.key(editor.tid, 36)
-    for _ in range(index):
-        gui.key(editor.tid, 40)
-    gui.key(editor.tid, 13)
-    assert u.SendMessageW(combo, 0x147, 0, 0) == index
-    note = " ".join(entries[index][2].split())
-    assert any(" ".join(t.split()) == note for _, _, t in windows(parent=dialog)), \
-        "Template description did not follow the selected item"
+    # The gallery's text is the chosen template's title: walk it in catalog order.
+    names = [paper.pick(editor.tid, gallery, 0)]
+    for _ in range(len(entries)):
+        gui.key(editor.tid, 39)
+        names.append(gui.caption(gallery))
+    assert names == [row[1] for row in entries] + [entries[-1][1]], f"Gallery offers {names}"
+    assert paper.pick(editor.tid, gallery, index) == entries[index][1]
     if index in (0, len(entries) - 1):
-        grab(dialog, gui.output / f"{gui.case}-choice.png")
-    click(paper.named(dialog, "Create paper"))
-    until(lambda: not u.IsWindowVisible(dialog))
+        time.sleep(.15)
+        grab(editor.frame, gui.output / f"{gui.case}-choice.png")
+    gui.key(editor.tid, 13)  # Enter: create
+    until(lambda: not u.IsWindowVisible(field))
 
 
 def preview(editor, target, old):
@@ -71,7 +55,12 @@ def preview(editor, target, old):
         status = next((s for s in labels if re.fullmatch(r"\d+ pages?", s)), None)
         if status:
             for path in target.parent.glob("goatex-*/state/pages"):
-                if path != old and len(path.read_text().splitlines()) == int(status.split()[0]):
+                if path == old or len(path.read_text().splitlines()) != int(status.split()[0]):
+                    continue
+                # The resident engine publishes a page count before it checks the log
+                # for a BibTeX or cross-reference rerun. Wait for a complete, clean pass.
+                log = path.with_name("main.log").read_text(errors="replace")
+                if "Output written on" in log and not ISSUES.search(log):
                     return path, status
     return until(ready)
 
@@ -169,7 +158,9 @@ def main():
     templates = gui.exe.parent / "templates"
     catalog = (templates / "catalog.tsv").read_bytes()
     entries = [line.split("\t", 2) for line in catalog.decode().splitlines() if line]
-    sources = {key: files(templates / key) for key, _, _ in entries}
+    installed = {key: files(templates / key) for key, _, _ in entries}
+    # A new paper gets the starter's sources, not its gallery picture (preview.png).
+    sources = {key: {f: b for f, b in all.items() if f.endswith((".tex", ".bib"))} for key, all in installed.items()}
     assert entries and len(sources) == len(entries)
     assert set(args.only or []) <= sources.keys(), "Unknown template requested"
     results = {}
@@ -186,17 +177,17 @@ def main():
             except Exception as exc:
                 traceback.print_exc()
                 grab(editor.frame, gui.output / f"{key}-failed.png")
-                for h, _, t in windows(desk=gui.desktop):
-                    if t == "New paper" and u.IsWindowVisible(h):
-                        grab(h, gui.output / f"{key}-dialog-failed.png")
-                        click(paper.named(h, "Cancel"))
+                # (still on the start page: Escape goes back to the open paper)
+                if any(cls.lower() == "edit" and u.IsWindowVisible(h) and t.startswith("Untitled paper")
+                       for h, cls, t in windows(parent=editor.frame)):
+                    gui.key(editor.tid, 27)
                 results[key] = {"result": "FAIL", "reason": repr(exc)}
             print(key, results[key]["result"], results[key].get("status", ""), flush=True)
             record = {"sha256": app, "catalog": hashlib.sha256(catalog).hexdigest(), "templates": results}
             (gui.output / "results.json").write_text(json.dumps(record, indent=2))
     assert app == hashlib.sha256(gui.exe.read_bytes()).hexdigest(), "Executable changed during test"
     assert catalog == (templates / "catalog.tsv").read_bytes()
-    assert all(files(templates / key) == contents for key, contents in sources.items())
+    assert all(files(templates / key) == contents for key, contents in installed.items())
     return int(any(r["result"] != "PASS" for r in results.values()))
 
 
