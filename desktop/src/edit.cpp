@@ -43,6 +43,8 @@ const auto &delim = RX("left|right|middle|[bB]igg?[lrm]?");
 const auto &prefix = RX(R"([ \t]*(?:\\[A-Za-z@]+\*?(?:\[[^\]\n]*\])?\{|\{)+)");
 const auto &blockLine = RX(
     R"(\\(?:part|chapter|(?:sub)*section|frametitle|framesubtitle|opening|maketitle|tableofcontents|begin|label|par|medskip|bigskip|smallskip|newpage|clearpage)\*?(?![A-Za-z@])(?:\[[^\]\n]*\]|\{[^{}\n]*\})*(?:\\label\{[^}\n]*\})*\s*(?:%.*)?)");
+const auto &paragraphStop = RX(
+    R"(^[ \t]*(?:%|\\(?:begin|end|item|part|chapter|(?:sub)*section|(?:sub)?paragraph|frametitle|framesubtitle|label|maketitle|tableofcontents|caption|includegraphics|centering|par|bibliography|printbibliography|newpage|clearpage)(?![A-Za-z@])|\\\[|\\\]|\$\$))");
 bool letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '@'; }
 bool space(char c) { return c && std::isspace(static_cast<unsigned char>(c)); }
 bool horizontal(char c) { return c == ' ' || c == '\t'; }
@@ -1183,6 +1185,29 @@ template <class F> Result withLineEndings(const string &text, int a, int b, F op
 }
 } // namespace
 
+std::pair<int, int> sourceParagraph(const std::string &text, int offset) {
+    Source t(text);
+    int a = t.ls(offset), b = t.le(offset);
+    auto prose = [&](int start, int end) {
+        auto line = t.slice(start, end);
+        return !blank(line) && !regex_search(line, paragraphStop);
+    };
+    if (prose(a, b)) {
+        // A single newline can be a hard wrap. Keep explicit \par commands outside the selection.
+        while (a > 0 && prose(t.ls(a - 1), a - 1)) a = t.ls(a - 1);
+        while (b < t.n && prose(b + 1, t.le(b + 1))) b = t.le(b + 1);
+        for (int p = a; p < b; ++p) {
+            if (t.at(p) != '\\' || text.compare(p, 4, "\\par") || letter(t.at(p + 4)) || t.escaped(p))
+                continue;
+            if (p + 4 <= offset) a = p + 4;
+            else { b = p; break; }
+        }
+        while (a < b && space(t.at(a))) ++a;
+    }
+    while (b > a && space(t.at(b - 1))) --b;
+    return {a, b};
+}
+
 std::optional<Edit> pageEnter(const string &text, int offset, bool shift) {
     return withLineEndings(text, offset, offset,
                            [shift](const Source &t, int o, int) { return t.enter(o, shift); });
@@ -1310,20 +1335,18 @@ std::optional<Edit> pageTyped(const string &text, int a, int b, const string &va
         auto left = t.slice(line, o);
         std::smatch m;
         if (regex_match(left, m, RX(R"(([ \t]*)([-*]|1[.)]))"))) {
-            const auto &stop = RX(
-                R"(^[ \t]*(?:%|\\(?:begin|end|item|part|chapter|(?:sub)*section|(?:sub)?paragraph|frametitle|framesubtitle|label|maketitle|tableofcontents|caption|includegraphics|centering|par|bibliography|printbibliography|newpage|clearpage)(?![A-Za-z@])|\\\[|\\\]|\$\$))");
             auto prev = line > 0 ? t.slice(t.ls(line - 1), line - 1) : "";
             auto doc = t.s.find("\\begin{document}");
             auto e = t.env(o);
             if (doc != t.s.npos && o > int(doc) + 16 && !t.math(o) && t.groups(o).empty() &&
                 regex_match(e.name, RX("document|quote|quotation|center|flushleft|flushright|abstract|minipage|"
                                        "frame|column|block|alertblock|exampleblock")) &&
-                (blank(prev) || regex_search(prev, stop))) {
+                (blank(prev) || regex_search(prev, paragraphStop))) {
                 int end = t.le(o);
                 while (end < t.n) {
                     int next = t.le(end + 1);
                     auto s = t.slice(end + 1, next);
-                    if (blank(s) || regex_search(s, stop))
+                    if (blank(s) || regex_search(s, paragraphStop))
                         break;
                     end = next;
                 }

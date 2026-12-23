@@ -266,6 +266,92 @@ def figure_jump():
 u.TrackPopupMenu = None
 u.GetMenuItemCount.argtypes = [W.HMENU]
 u.GetMenuStringW.argtypes = [W.HMENU, W.UINT, W.LPWSTR, C.c_int, W.UINT]
+u.GetMenu.argtypes = [W.HWND]
+u.GetMenu.restype = W.HMENU
+u.GetSubMenu.argtypes = [W.HMENU, C.c_int]
+u.GetSubMenu.restype = W.HMENU
+u.GetMenuItemID.argtypes = [W.HMENU, C.c_int]
+u.GetMenuState.argtypes = [W.HMENU, W.UINT, W.UINT]
+
+
+def menu_labels(menu):
+    items = []
+    for i in range(u.GetMenuItemCount(menu)):
+        buf = C.create_unicode_buffer(256)
+        u.GetMenuStringW(menu, i, buf, 256, 0x400)
+        items.append(buf.value.split("\t")[0])
+    return items
+
+
+def double_click_settings():
+    def actions(ed):
+        menu = u.GetMenu(ed.frame)
+        for label in ("Settings", "Double-click in LaTeX view"):
+            index = [s.replace("&", "") for s in menu_labels(menu)].index(label)
+            menu = u.GetSubMenu(menu, index)
+        assert [s.replace("&", "") for s in menu_labels(menu)] == [
+            "Go to Document view", "Select word", "Select paragraph"]
+        return menu
+
+    def checked(menu):
+        return [i for i in range(3) if u.GetMenuState(menu, i, 0x400) & 8]
+
+    def choose_action(ed, menu, index):
+        u.SendMessageW(ed.frame, 0x111, u.GetMenuItemID(menu, index), 0)  # WM_COMMAND
+        assert checked(menu) == [index]
+
+    body = "First line of text\ncontinues in the meadow.\\par\nNext paragraph.\n"
+    with gui.opened(body) as ed:
+        menu = actions(ed)
+        assert checked(menu) == [0]
+        view(ed, "LaTeX")
+        path = ed.folder / "main.tex"
+        lines = path.read_text().splitlines()
+        row = next(i for i, s in enumerate(lines) if "meadow" in s)
+        choose_action(ed, menu, 1)
+        double_click_source(ed, row, lines[row], "meadow")
+        assert not shown(ed.canvas)
+        gui.type_text(ed.tid, "field")
+        wait_text(path, lambda t: body.replace("meadow", "field") in t, "Select word")
+        choose_action(ed, menu, 2)
+        saved = (ed.folder.parent / "review.ini").read_text()
+
+    with gui.opened(body, preferences=saved) as ed:
+        menu = actions(ed)
+        assert checked(menu) == [2], "The selection preference survives a restart"
+        view(ed, "LaTeX")
+        double_click_source(ed, row, lines[row], "meadow")
+        assert not shown(ed.canvas)
+        gui.type_text(ed.tid, "Replaced")
+        wait_text(ed.folder / "main.tex", lambda t: "\\maketitle\nReplaced\\par\nNext paragraph." in t,
+                  "Select paragraph across hard wraps")
+        choose_action(ed, menu, 0)
+        double_click_source(ed, row - 1, "Replaced\\par", "Replaced")
+        until(lambda: shown(ed.canvas) and not shown(source_window(ed)))
+
+
+def round_trip():
+    with gui.opened() as ed:
+        view(ed, "Document")
+        ed.click_text("meadow", 2, twice=True)
+        until(lambda: shown(source_window(ed)) and not shown(ed.canvas))
+        lines = (ed.folder / "main.tex").read_text().splitlines()
+        row = next(i for i, s in enumerate(lines) if "meadow" in s)
+        double_click_source(ed, row, lines[row], "meadow")
+        until(lambda: shown(ed.canvas) and not shown(source_window(ed)))
+        gui.type_text(ed.tid, "field")
+        wait_text(ed.folder / "main.tex", lambda t: "The quiet field opens." in t, "Round trip")
+
+
+def unmapped_source():
+    # notes.tex is in the project, but this main document never includes it.
+    with gui.opened("Just the main document.\n") as ed:
+        view(ed, "LaTeX")
+        files = next(h for h, _, t in windows(parent=ed.frame) if t == "wxVListBox")
+        click(files, 40, 31 + 27 + 31 + 13)
+        until(lambda: named(ed, "notes.tex"))
+        double_click_source(ed, 0, gui.NOTES.strip(), "stones")
+        until(lambda: shown(ed.canvas) and not shown(source_window(ed)))
 
 
 def popup(ed, x, y):
@@ -277,12 +363,7 @@ def popup(ed, x, y):
     menu = until(lambda: next((h for h, cls, _ in windows(desk=gui.desktop)
                                if cls == "#32768" and u.IsWindowVisible(h) and h not in before), None))
     handle = u.SendMessageW(menu, 0x01E1, 0, 0)   # MN_GETHMENU
-    items = []
-    for i in range(u.GetMenuItemCount(handle)):
-        buf = C.create_unicode_buffer(256)
-        u.GetMenuStringW(handle, i, buf, 256, 0x400)
-        items.append(buf.value.split("\t")[0])
-    return menu, items
+    return menu, menu_labels(handle)
 
 
 def choose(menu, letter):
@@ -382,6 +463,7 @@ def source_comment():
 
 
 cases = {"views": views, "source-comment": source_comment, "tree": tree, "page-to-latex": page_to_latex, "formula-to-latex": formula_to_latex,
+         "round-trip": round_trip, "double-click-settings": double_click_settings, "unmapped-source": unmapped_source,
          "latex-to-page": latex_to_page, "split-flash": split_flash, "figure-jump": figure_jump,
          "page-menu": page_menu, "figure-image": figure_image}
 

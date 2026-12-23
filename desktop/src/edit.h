@@ -1,6 +1,7 @@
 #pragma once
 #include <optional>
 #include <string>
+#include <utility>
 
 // Source edits use UTF-8 byte offsets. The caret is in the resulting document.
 struct Edit {
@@ -8,6 +9,7 @@ struct Edit {
     std::string insert;
     int caret;
 };
+std::pair<int, int> sourceParagraph(const std::string &text, int offset);
 std::optional<Edit> pageEnter(const std::string &text, int offset, bool shift);
 std::optional<Edit> pageDelete(const std::string &text, int offset, int direction);
 std::optional<Edit> pageReplace(const std::string &text, int a, int b, const std::string &insert);

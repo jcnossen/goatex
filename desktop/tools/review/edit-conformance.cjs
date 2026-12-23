@@ -11,6 +11,7 @@ if (!reference || !driver) throw Error('Provide preview.js and a native executab
 const source = fs.readFileSync(reference, 'utf8');
 const context = vm.createContext({
   window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
+  document: { addEventListener() {} }, // preview.js registers a pointer listener on load.
   navigator: { platform: 'Win32' },
   $: () => null, // onInput checks whether the context menu is visible.
 });

@@ -86,7 +86,8 @@ struct NaturalLess {
 enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, DiskTimer, CaretTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment,
     ResidentExit, ResidentLine,
     CmdClone, CmdExport, CmdClose, CmdUpdates, CmdWebsite, CmdLatexView, CmdDocView, CmdSplitView, CmdShowComments, CmdShowGit, CmdShowChanges,
-    CmdThemeSystem, CmdThemeLight, CmdThemeDark, IdleTimer, CmdRecent=wxID_HIGHEST+500 };
+    CmdThemeSystem, CmdThemeLight, CmdThemeDark, CmdJumpToDocument, CmdSelectWord, CmdSelectParagraph,
+    IdleTimer, CmdRecent=wxID_HIGHEST+500 };
 #ifndef GOATEX_VERSION
 #define GOATEX_VERSION "dev"
 #endif
@@ -1106,6 +1107,15 @@ private:
         themes->AppendRadioItem(CmdThemeSystem,"&System");themes->AppendRadioItem(CmdThemeLight,"&Light");themes->AppendRadioItem(CmdThemeDark,"&Dark");
         viewMenu->AppendSubMenu(themes,"&Theme");
         bar->Append(viewMenu,"&View");
+        auto preferencesMenu=new wxMenu;
+        auto doubleClick=new wxMenu;
+        doubleClick->AppendRadioItem(CmdJumpToDocument,"&Go to Document view");
+        doubleClick->AppendRadioItem(CmdSelectWord,"Select &word");
+        doubleClick->AppendRadioItem(CmdSelectParagraph,"Select &paragraph");
+        auto action=settings.Read("latexDoubleClick","document");
+        doubleClick->Check(action=="word"?CmdSelectWord:action=="paragraph"?CmdSelectParagraph:CmdJumpToDocument,true);
+        preferencesMenu->AppendSubMenu(doubleClick,"&Double-click in LaTeX view");
+        bar->Append(preferencesMenu,"&Settings");
         auto help=new wxMenu;
         help->Append(CmdUpdates,"Check for &updates...","Open the page with GOATeX's releases");
         help->Append(CmdWebsite,"GOATeX on &GitHub");
@@ -1126,6 +1136,10 @@ private:
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("System");},CmdThemeSystem);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Light");},CmdThemeLight);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Dark");},CmdThemeDark);
+        Bind(wxEVT_MENU,[this](wxCommandEvent& e){
+            settings.Write("latexDoubleClick",e.GetId()==CmdSelectWord?"word":e.GetId()==CmdSelectParagraph?"paragraph":"document");
+            settings.Flush();
+        },CmdJumpToDocument,CmdSelectParagraph);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){wxLaunchDefaultBrowser("https://github.com/jcnossen/goatex/releases");},CmdUpdates);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){wxLaunchDefaultBrowser("https://github.com/jcnossen/goatex");},CmdWebsite);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){about();},wxID_ABOUT);
@@ -2826,7 +2840,7 @@ void closePicker(){
     // A double-click in the source. In the LaTeX view: the Document view at that place, the word
     // selected on the page. In Split: the place on the pages flashes; the focus stays in the source.
     void revealFromSource(int pos){
-        if(!showingDoc()||view==View::Document||pages.empty()||sheets.empty())return;
+        if(!showingDoc()||view==View::Document)return;
         int a=source->GetSelectionStart(),b=source->GetSelectionEnd();
         bool word=a<b&&a<=pos&&pos<=b;
         std::optional<PageBox> target;bool figure=false;
@@ -2842,9 +2856,10 @@ void closePicker(){
             }
         }
         if(!target)target=word?placeOf(a,b):placeOf(pos,pos);
-        if(!target)return;
         if(view==View::Latex){
             mode(View::Document);
+            // An unrendered file (or a preview still loading) has no source map yet.
+            if(!target){canvas->SetFocus();return;}
             scrollToBox(*target);
             if(!figure){
                 hideElement();generated=false;generatedPosition.reset();preferredX.reset();
@@ -2855,7 +2870,7 @@ void closePicker(){
                 inputClip->Move(pt+wxPoint(4,4));inputClip->Show();ime->SetFocus();
             }else showFlash(*target);
             canvas->Refresh(false);
-        }else{
+        }else if(target){
             scrollToBox(*target);showFlash(*target);
         }
     }
@@ -3309,7 +3324,19 @@ public:
         });
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){foldLater();},foldTimer.GetId());
         source->Bind(wxEVT_LEFT_DCLICK,[this](wxMouseEvent& e){
-            int pos=source->PositionFromPoint(e.GetPosition());e.Skip();
+            if(!showingDoc()||e.GetX()<source->GetMarginWidth(0)+source->GetMarginWidth(1)){
+                e.Skip();return;
+            }
+            int pos=source->PositionFromPoint(e.GetPosition());
+            if(view==View::Latex){
+                if(GetMenuBar()->IsChecked(CmdSelectWord)){e.Skip();return;}
+                if(GetMenuBar()->IsChecked(CmdSelectParagraph)){
+                    auto [a,b]=sourceParagraph(str(source->GetText()),pos);
+                    source->SetSelection(a,b);return;
+                }
+                // Take the clicked word even if Scintilla would extend a previous selection.
+                source->SetSelection(source->WordStartPosition(pos,true),source->WordEndPosition(pos,true));
+            }else e.Skip(); // Split keeps Scintilla's normal selection and flashes the preview.
             CallAfter([this,pos]{safely([&]{revealFromSource(pos);});});
         });
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){
