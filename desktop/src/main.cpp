@@ -1720,9 +1720,7 @@ private:
             drawFlash(*gc,n,box.scale);
             if(pageFocus && valid && !editingElement && source->GetSelectionStart()==source->GetSelectionEnd()){
                 const auto* stop=generatedPosition?&*generatedPosition:stopAt(source->GetCurrentPos());
-                if(stop&&stop->page==n){
-                    gc->SetBrush(*wxBLACK_BRUSH);gc->DrawRectangle(stop->x,stop->y-stop->height*.8,1.3/box.scale,stop->height);
-                }
+                if(stop&&stop->page==n)drawCaret(*gc,stop->x,stop->y,stop->height,box.scale);
             }
             gc->PopState();
         }
@@ -1771,10 +1769,17 @@ private:
         gc.PopState();
         if(commentCard->open()&&commentCard->where()==Where::Page)CallAfter([this]{placeCard();});
     }
+    void drawCaret(wxGraphicsContext& gc,double x,double baseline,double height,double k){
+        const double width=1.3/k;
+        gc.SetPen(*wxTRANSPARENT_PEN);gc.SetBrush(*wxBLACK_BRUSH);
+        gc.DrawRectangle(x-width/2,baseline-height*.8,width,height);
+    }
     void drawMarks(wxGraphicsContext& gc,const Page& page,double k){
         bool hasCaret=caret&&pageFocus;int pos=source->GetCurrentPos(),a=source->GetSelectionStart(),b=source->GetSelectionEnd();
         if((!hasCaret||(a==b&&valid))&&(!showMarks||marks.empty()))return;
-        for(auto& i:page.items){if(i.source.file.empty())continue;auto f=page.fonts.find(i.font);if(f==page.fonts.end())continue;
+        for(size_t index=0;index<page.items.size();++index){
+            const auto& i=page.items[index];
+            if(i.source.file.empty())continue;auto f=page.fonts.find(i.font);if(f==page.fonts.end())continue;
             double size=f->second.size;int off=i.source.offset;
             auto m=marks.find(i.source.file);
             if(showMarks&&m!=marks.end()){
@@ -1782,8 +1787,10 @@ private:
                 if(std::binary_search(m->second.deleted.begin(),m->second.deleted.end(),off)){gc.SetBrush(wxBrush(wxColour("#d93025")));gc.DrawRectangle(i.x-1/k,i.y-size*.75,2/k,size*.85);}
             }
             if(hasCaret&&i.source.file==file){
-                if(a<b&&off>=a&&off<b){gc.SetBrush(wxBrush(wxColour(47,111,235,65)));gc.DrawRectangle(i.x,i.y-size*.8,painter->advance(page,i),size);}
-                else if(a==b&&off==pos&&!valid){gc.SetBrush(*wxBLACK_BRUSH);gc.DrawRectangle(i.x,i.y-size*.8,1.3/k,size);}
+                if(a<b&&off>=a&&off<b){
+                    auto [left,right]=painter->caretEdges(page,index);
+                    gc.SetBrush(wxBrush(wxColour(47,111,235,65)));gc.DrawRectangle(left,i.y-size*.8,right-left,size);
+                }else if(a==b&&off==pos&&!valid)drawCaret(gc,painter->caretEdges(page,index).first,i.y,size,k);
             }
         }
     }
@@ -2504,7 +2511,8 @@ void closePicker(){
                 for(int i=columnStart;i<=line;++i)lineMargins[i]=margin;
                 columnStart=line+1; margin=page.width;
             };
-            for(const auto& glyph:page.items){
+            for(size_t index=0;index<page.items.size();++index){
+                const auto& glyph=page.items[index];
                 const auto& span=glyph.source;
                 if(span.file!=file||span.offset<0||span.offset>=length)continue;
                 if(content[span.offset]=='\\'&&!generatedLabel(content,span.offset).empty())continue;
@@ -2518,11 +2526,12 @@ void closePicker(){
                     ++line;baselineY=glyph.y;band=size*.48;previousX=glyph.x;
                 }
                 margin=std::min(margin,glyph.x);
-                previousEnd=glyph.x+painter->advance(page,glyph);
+                auto [left,right]=painter->caretEdges(page,index);
+                previousEnd=right;
                 int offset=span.offset,spanLength=span.length;
                 normalizeLetter(letters,offset,spanLength);
-                Stop a{offset,n,glyph.x,glyph.y,size,line};
-                Stop b{std::min(length,offset+spanLength),n,previousEnd,glyph.y,size,line};
+                Stop a{offset,n,left,glyph.y,size,line};
+                Stop b{std::min(length,offset+spanLength),n,right,glyph.y,size,line};
                 if(auto e=elementAt(elements,a.offset);e&&e->closed){
                     auto [it,first]=edges.try_emplace(e->start,Ends{a,b});
                     auto& edge=it->second;

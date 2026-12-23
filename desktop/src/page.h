@@ -9,6 +9,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -31,7 +32,8 @@ struct Item {
 struct Font {
     fs::path file, encoding;
     double size{}, slant{}, extend{1};
-    mutable std::map<int,double> widths;
+    struct Metrics { double advance, left, right; }; // horizontal ink bounds relative to the origin
+    mutable std::map<int,Metrics> metrics;
 };
 struct Page {
     double width{}, height{};
@@ -52,6 +54,7 @@ std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, 
 class Painter {
     struct Impl;
     std::unique_ptr<Impl> impl;
+    const Font::Metrics& metrics(const Page& page,const Item& item);
 public:
     Painter();
     ~Painter();
@@ -67,5 +70,6 @@ public:
     void draw(wxGraphicsContext& gc, const Page& page, const fs::path& project,
               const std::vector<size_t>* only = nullptr);
     double advance(const Page& page,const Item& item);
+    std::pair<double,double> caretEdges(const Page& page,size_t index);
     std::optional<PageHit> hit(const Page& page, double x, double y);
 };

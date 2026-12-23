@@ -25,7 +25,7 @@ def main():
         return hashlib.sha256(binary.read_bytes()).hexdigest()
     report = {"binary": str(binary), "sha256": digest(), "suites": {}}
     if windows:
-        scripts = {"editing": "windows-editing", "critic": "critic-workflows",
+        scripts = {"editing": "windows-editing", "caret": "windows-caret", "critic": "critic-workflows",
                    "themes": "windows-themes", "views": "windows-views", "comments": "windows-comments",
                    "starters": "windows-starters", "remote": "windows-remote",
                    "references": "windows-references", "import": "windows-import", "paper": "windows-paper"}

@@ -18,6 +18,8 @@ On Linux install Xvfb, xauth, xdotool and GTK 3. Extract the tarball into a nati
 
 Both commands write a binary hash and suite results to `summary.json` alongside individual logs. Append `--suite editing` to run one suite. On Windows use `--suite critic` for the independent authoring matrix, `--suite views` for the LaTeX/Document/Split views, folder tree, double-click jumps, page menu and figure capture, and `--suite comments` for the comment card against the web `comments.js`. To repeat a single sequence, run `python tools/review/critic-workflows.py dist/windows-x64 --case encoded-braced`. The web comparison target and the GUI tests check different layers. Run both after changing how a click or keystroke becomes an edit.
 
+On Windows, `--suite caret` measures the caret against the rendered outlines of A–Z and a–z. It checks both sides of M and m, kerned pairs, arrow keys and the saved insertion point. The output includes before and after screenshots and `positions.json` with the error in pixels for each position.
+
 ### Journal templates and remote repositories
 
 Use `--suite starters` to open each catalog entry in the native UI and check every displayed page. Use `--suite templates` to verify the underlying display lists, font files, bibliography and PDF export. Refresh the catalog from the web source with `node tools/review/sync-templates.cjs C:/dev/goatex/app/templates.js assets/templates` and copy the updated templates into both app directories.

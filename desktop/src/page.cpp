@@ -432,7 +432,7 @@ struct Painter::Impl {
     std::map<Key, wxRect2DDouble> boxes;   // (each path's bounds)
     const wxGraphicsPath* glyphPath(const Page& page, const Item& i);
     std::vector<Ink> inks(const Page& page);
-    std::map<Key,double> advances;
+    std::map<Key,Font::Metrics> metrics;
     std::map<std::pair<fs::path,int>,wxBitmap> images;
     std::unique_ptr<PdfFigures> pdf;
     Impl() {
@@ -707,20 +707,57 @@ void Painter::draw(wxGraphicsContext& gc,const Page& page,const fs::path& projec
     }
 }
 
-double Painter::advance(const Page& page,const Item& item){
+const Font::Metrics& Painter::metrics(const Page& page,const Item& item){
     const auto& f=page.fonts.at(item.font);
-    auto [local,unknown]=f.widths.try_emplace(item.code,0.);
+    auto [local,unknown]=f.metrics.try_emplace(item.code);
     if(!unknown)return local->second;
-    auto [pos,first]=impl->advances.try_emplace({f.file,f.encoding,f.size,f.slant,f.extend,item.code},f.size*.5);
+    auto [pos,first]=impl->metrics.try_emplace({f.file,f.encoding,f.size,f.slant,f.extend,item.code});
     if(!first)return local->second=pos->second;
+    auto& m=pos->second;
+    m={f.size*.5,0,f.size*.5};
     auto face=impl->glyph(f,item.code);
-    if(face && face->units_per_EM)pos->second=face->glyph->metrics.horiAdvance*f.size*f.extend/face->units_per_EM;
-    return local->second=pos->second;
+    if(face && face->units_per_EM){
+        const double scale=f.size/face->units_per_EM;
+        m.advance=face->glyph->metrics.horiAdvance*scale*f.extend;
+        m.right=m.advance;
+        // The same horizontal transform as Outline::point, including synthetic slant.
+        const auto& outline=face->glyph->outline;
+        for(int j=0;j<outline.n_points;++j){
+            const auto& p=outline.points[j];
+            const double x=(p.x*f.extend+p.y*f.slant)*scale;
+            m.left=j?std::min(m.left,x):x;
+            m.right=j?std::max(m.right,x):x;
+        }
+    }
+    return local->second=m;
+}
+
+double Painter::advance(const Page& page,const Item& item){
+    return metrics(page,item).advance;
+}
+
+std::pair<double,double> Painter::caretEdges(const Page& page,size_t index){
+    const auto& item=page.items[index];
+    const auto& m=metrics(page,item);
+    double left=item.x+std::min(0.,m.left),right=item.x+std::max(m.advance,m.right);
+    // Both glyphs must give the same insertion point. TeX can kern their origins,
+    // and a font's advance need not split the white space evenly.
+    auto join=[&](const Item& a,const Item& b,double& edge){
+        if(a.source.file!=b.source.file||a.source.offset+a.source.length!=b.source.offset||
+           a.y!=b.y||a.x>=b.x||!a.source.length||!b.source.length)return;
+        const auto& first=metrics(page,a);
+        const double gap=b.x-(a.x+first.advance),em=page.fonts.at(a.font).size;
+        if(gap<-.5*em||gap>.12*em)return; // separate runs, columns or words
+        edge=(a.x+first.right+b.x+metrics(page,b).left)*.5;
+    };
+    if(index)join(page.items[index-1],item,left);
+    if(index+1<page.items.size())join(item,page.items[index+1],right);
+    return {left,right};
 }
 
 std::optional<PageHit> Painter::hit(const Page& page,double x,double y) {
     const Item* best=nullptr;
-    double bestRow=1e20,bestGap=1e20,bestCentre=1e20,fraction=0;
+    double bestRow=1e20,bestGap=1e20,bestCentre=1e20;
     for (const auto& i:page.items) {
         if (i.kind!='t'&&i.kind!='c'&&i.kind!='C') continue;
         const auto& f=page.fonts.at(i.font);
@@ -733,9 +770,9 @@ std::optional<PageHit> Painter::hit(const Page& page,double x,double y) {
         double centre=std::abs(i.x+width*.5-x)+std::abs(i.y-f.size*.3-y);
         if (std::tie(row,gap,centre)<std::tie(bestRow,bestGap,bestCentre)) {
             best=&i;bestRow=row;bestGap=gap;bestCentre=centre;
-            fraction=std::clamp((x-i.x)/width,0.0,1.0);
         }
     }
     if(!best)return {};
-    return PageHit{best->source,fraction};
+    auto [left,right]=caretEdges(page,size_t(best-page.items.data()));
+    return PageHit{best->source,std::clamp((x-left)/std::max(.1,right-left),0.0,1.0)};
 }
