@@ -83,10 +83,27 @@ bool History::readChanges(const fs::path& dir) {
     }
     return true;
 }
+// Poll the small Git metadata files instead of starting Git every few seconds.
+// Linked worktrees have their own HEAD but share branch refs.
+std::string History::headStamp() const {
+    if(gitDir.empty()||commonDir.empty())return {};
+    auto line=[](const fs::path& p){std::ifstream in(p);std::string s;std::getline(in,s);return s;};
+    auto head=line(gitDir/"HEAD");
+    if(head.rfind("ref: refs/",0)!=0||head.find("..")!=head.npos)return head;
+    auto ref=line(commonDir/fs::u8path(head.substr(5)));
+    if(!ref.empty())return head+ref;
+    std::error_code ec;
+    return head+std::to_string(fs::last_write_time(commonDir/"packed-refs",ec).time_since_epoch().count());
+}
 void History::read(const fs::path& dir) {
     *this={};
     loaded=true;
-    prefix=trim(git(dir,{"rev-parse","--show-prefix"}).output);
+    auto paths=split(git(dir,{"rev-parse","--show-prefix","--path-format=absolute","--git-dir","--git-common-dir"}).output,'\n');
+    if(!paths.empty())prefix=trim(paths[0]);
+    if(paths.size()>=3){
+        gitDir=fs::u8path(trim(paths[1]));commonDir=fs::u8path(trim(paths[2]));
+        lastHead=headStamp();
+    }
     if(!readChanges(dir))return;
     repository=true;
     branch=trim(git(dir,{"branch","--show-current"}).output);
@@ -134,7 +151,10 @@ Project::Project(const fs::path& dir):folder(fs::canonical(dir)) {
             auto src=folder/p; if(!within(folder,src)||!fs::is_regular_file(src)||fs::is_symlink(src)) continue;
             fs::create_directories((mirror/p).parent_path()); fs::copy_file(src,mirror/p);
             files.push_back(p);
-            if(isTex(p) && bytes(src).find("\\documentclass")!=std::string::npos) documents.push_back(p);
+            if(isTex(p)){
+                texTimes[p]=fs::last_write_time(src);
+                if(bytes(src).find("\\documentclass")!=std::string::npos)documents.push_back(p);
+            }
         }
         if(!documents.empty()) entry=std::find(documents.begin(),documents.end(),"main.tex")!=documents.end()?"main.tex":documents.front();
     } catch(...) { std::error_code e;fs::remove_all(temp,e); throw; }
@@ -224,21 +244,36 @@ static std::vector<int> align(const std::vector<Token>& a,const std::vector<Toke
     return map;
 }
 Marks compareText(const std::string& before,const std::string& after,const std::string& working) {
-    auto a=tokens(before),b=tokens(after),c=tokens(working);
-    auto matches=align(a,b),live=align(b,c);
+    auto a=tokens(before),b=tokens(after);
+    auto matches=align(a,b);
+    // The usual comparison is directly against the working tree. Only a
+    // historical range needs a second alignment to today's page positions.
+    const bool range=&after!=&working;
+    auto c=range?tokens(working):std::vector<Token>{};
+    auto live=range?align(b,c):std::vector<int>{};
+    auto position=[&](int j){return range?live[j]:j;};
+    const auto& current=range?c:b;
     std::vector<bool> same(b.size(),false);
     for(int j:matches) if(j>=0) same[j]=true;
     Marks r;
-    for(size_t j=0;j<b.size();++j) if(!same[j]&&live[j]>=0) {
-        auto& t=c[live[j]]; r.added.emplace_back(t.start,t.end);
+    for(size_t j=0;j<b.size();++j) if(!same[j]&&position(j)>=0) {
+        auto& t=current[position(j)]; r.added.emplace_back(t.start,t.end);
     }
     for(size_t i=0;i<matches.size();) {
         if(matches[i]>=0){++i;continue;}
+        auto first=i;
+        int j=i?matches[i-1]+1:0;
         while(i<matches.size()&&matches[i]<0) ++i;
-        int j=i<matches.size()?matches[i]:int(b.size());
-        while(j<int(live.size())&&live[j]<0)++j;
-        if(j<int(live.size())) r.deleted.push_back(c[live[j]].start);
-        else if(!c.empty()) r.deleted.push_back(c.back().start);
+        // A common suffix can pair the period after a removed sentence with
+        // the one before it. Keep the closing punctuation with its sentence.
+        if(i<matches.size()&&matches[i]==j&&a[first].text==a[i].text&&
+           (a[i].text=="."||a[i].text=="!"||a[i].text=="?")&&position(j)>=0){
+            r.deleted.push_back({current[position(j)].end,before.substr(a[first+1].start,a[i].end-a[first+1].start)});
+            continue;
+        }
+        while(j<int(b.size())&&position(j)<0)++j;
+        int offset=j<int(b.size())?current[position(j)].start:int(working.size());
+        r.deleted.push_back({offset,before.substr(a[first].start,a[i-1].end-a[first].start)});
     }
     return r;
 }

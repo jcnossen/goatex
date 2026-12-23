@@ -126,7 +126,8 @@ def temporary_folder():
 
 
 @contextmanager
-def opened(content=BODY, preamble="", git_project=False, extra_files=None, from_cwd=False, preferences=""):
+def opened(content=BODY, preamble="", git_project=False, extra_files=None, from_cwd=False, preferences="",
+           working_files=None):
     # Both the engine mirror and autosaved sources die with this directory.
     with temporary_folder() as work:
         folder = Path(work) / "paper"
@@ -142,6 +143,8 @@ def opened(content=BODY, preamble="", git_project=False, extra_files=None, from_
             for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "Start observing"]):
                 subprocess.run(["git", "-c", "user.name=Review", "-c", "user.email=review@example.invalid",
                                 "-C", str(folder), *args], check=True, capture_output=True)
+        for path, text in (working_files or {}).items():
+            (folder / path).write_bytes(text.encode())
         saved = {v: os.environ.get(v) for v in ("TEMP", "TMP", "GOATEX_REVIEW")}
         os.environ.update(TEMP=work, TMP=work, GOATEX_REVIEW="1")
         si = Startup()

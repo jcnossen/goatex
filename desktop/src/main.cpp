@@ -86,12 +86,12 @@ struct NaturalLess {
 enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, DiskTimer, CaretTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment,
     ResidentExit, ResidentLine,
     CmdClone, CmdExport, CmdClose, CmdUpdates, CmdWebsite, CmdLatexView, CmdDocView, CmdSplitView, CmdShowComments, CmdShowGit, CmdShowChanges,
-    CmdThemeSystem, CmdThemeLight, CmdThemeDark, CmdJumpToDocument, CmdSelectWord, CmdSelectParagraph,
+    CmdShowDeleted, CmdThemeSystem, CmdThemeLight, CmdThemeDark, CmdJumpToDocument, CmdSelectWord, CmdSelectParagraph,
     IdleTimer, CmdRecent=wxID_HIGHEST+500 };
 #ifndef GOATEX_VERSION
 #define GOATEX_VERSION "dev"
 #endif
-struct Sheet { double x,y,scale,w,h; };
+struct Sheet { double x,y,scale,w,h,extra=0; };
 struct CommandChoice {std::string name,description;char kind;};
 static const CommandChoice commandCatalog[]={
 #include "commands.inc"
@@ -101,6 +101,14 @@ class Frame:public wxFrame {
     std::unique_ptr<Project> project;
     std::unique_ptr<Painter> painter;
     FigureEditor figures;
+    // Scintilla owns the undo stack for each document. Keep one reference
+    // while an edited source is off screen (e.g. following an \input).
+    struct SavedDocument {void* doc;FigureEditor figures;};
+    std::map<fs::path,SavedDocument> savedDocuments;
+    void releaseDocuments(){
+        for(auto& [path,saved]:savedDocuments)source->ReleaseDocument(saved.doc);
+        savedDocuments.clear();
+    }
     ReferencePicker refs;
     Comments comments;
     struct Erasure { fs::path file;std::string text;int start,length; };
@@ -145,6 +153,7 @@ class Frame:public wxFrame {
     // and reads several files: ~8 ms of every keystroke's pass). ok false: find it again.
     struct {fs::path entry;std::string text;fs::path format;bool ok=false;} formatMemo;
     std::map<fs::path,Marks> marks;
+    std::set<fs::path> editedSources;
     std::map<std::pair<std::string,fs::path>,std::string> blobs;
     std::optional<Span> caret;
     int anchor=-1,saveRetries=0;
@@ -153,7 +162,7 @@ public:
     enum class View {Latex,Document,Split};
 private:
     View view=View::Document;
-    bool gitShown=true,showMarks=true,dirty=false,loading=false,valid=false,closing=false;
+    bool gitShown=true,showMarks=true,showDeleted=false,dirty=false,loading=false,valid=false,closing=false;
     bool opening=true;
     bool pageFocus=false,drag=false,arranging=false,generated=false;
     double ratio=.5;
@@ -321,7 +330,8 @@ private:
         saveStat=new wxStaticText(ribbon,wxID_ANY,"",wxDefaultPosition,wxDefaultSize,wxST_ELLIPSIZE_END|wxALIGN_RIGHT|wxST_NO_AUTORESIZE);
         saveStat->SetMinSize({0,22});saveStat->SetFont(font(13));saveStat->SetForegroundColour(muted);
         row->Add(saveStat,1,wxALIGN_CENTER_VERTICAL|wxRIGHT,8);
-        marksButton=new Button(ribbon,"Changes",73,[this]{showMarks=!showMarks;settings.Write("changes",showMarks);marksButton->on(showMarks);canvas->Refresh();});
+        marksButton=new Button(ribbon,"Changes",73,[this]{setChanges(!showMarks);});
+        marksButton->SetToolTip("Highlight changes since the checked-out commit or the selected revision");
         pdf=new Button(ribbon,"PDF",46,[this]{safely([&]{exportPdf();});});
         commentsButton=new Button(ribbon,"Comments",118,[this]{showComments(!commentsShown);});
         commentsButton->SetToolTip("Show comments. Ctrl+Alt+M adds a comment to the selection.");
@@ -378,6 +388,7 @@ private:
         source->StyleSetFont(wxSTC_STYLE_DEFAULT,f);source->StyleSetForeground(wxSTC_STYLE_DEFAULT,ink);
         source->StyleSetBackground(wxSTC_STYLE_DEFAULT,paper);source->StyleSetSizeFractional(wxSTC_STYLE_DEFAULT,960);source->StyleClearAll();
         source->SetCodePage(wxSTC_CP_UTF8);source->SetLexer(wxSTC_LEX_LATEX);
+        source->CmdKeyAssign('Z',wxSTC_KEYMOD_CTRL|wxSTC_KEYMOD_SHIFT,wxSTC_CMD_REDO);
         source->SetCaretForeground(ink);
         source->StyleSetForeground(wxSTC_L_COMMAND,wxColour(ui::dark?"#71dfb4":"#008555"));source->StyleSetForeground(wxSTC_L_TAG,wxColour(ui::dark?"#a3bcff":"#3347a5"));
         source->StyleSetForeground(wxSTC_L_COMMENT,muted);source->StyleSetForeground(wxSTC_L_MATH,wxColour(ui::dark?"#f8c180":"#88541b"));
@@ -449,7 +460,16 @@ private:
         inputClip=new wxPanel(canvas,wxID_ANY,{0,0},{1,1},wxBORDER_NONE);
         inputClip->SetBackgroundStyle(wxBG_STYLE_PAINT);
         inputClip->Bind(wxEVT_PAINT,[this](wxPaintEvent&){paintInputFrame();});
-        ime=new wxTextCtrl(inputClip,wxID_ANY,"",{0,0},{180,48},wxBORDER_NONE|wxTE_MULTILINE|wxTE_NO_VSCROLL|wxTE_PROCESS_ENTER|wxTE_PROCESS_TAB);
+        long inputStyle=wxBORDER_NONE|wxTE_MULTILINE|wxTE_PROCESS_ENTER|wxTE_PROCESS_TAB;
+#ifndef __WXMSW__
+        inputStyle|=wxTE_NO_VSCROLL;
+#endif
+        ime=new wxTextCtrl(inputClip,wxID_ANY,"",{0,0},{180,48},inputStyle);
+#ifdef __WXMSW__
+        // A non-scrolling Windows EDIT rejects the character that would
+        // wrap before EVT_TEXT can grow the box. Keep automatic scrolling.
+        ::ShowScrollBar((HWND)ime->GetHandle(),SB_VERT,FALSE);
+#endif
         ime->SetName("Page text input");inputClip->Hide();
         choices=new wxListBox(inputClip,wxID_ANY);choices->SetName("LaTeX command choices");choices->Hide();
         choices->Bind(wxEVT_LISTBOX,[this](wxCommandEvent&){if(refs.reopened)chooseReopened();else if(picking)takeCommand(true);});
@@ -610,9 +630,14 @@ private:
         auto res=git(project->folder,{"show",utf(rev+":./"+f.generic_u8string())});
         return blobs[key]=res.code?"":res.output;
     }
-    void compare(){
-        marks.clear();stat->Show(baseRev.empty()&&showingDoc());baseButton->Show(!baseRev.empty()&&showingDoc());
-        std::string from=baseRev.empty()?"HEAD":baseRev, to=endRev;
+    void setChanges(bool enabled){
+        showMarks=enabled;settings.Write("changes",enabled);settings.Flush();
+        marksButton->on(enabled);updateMenus();arrangePages();
+    }
+    void compare(bool currentOnly=false){
+        if(!currentOnly)marks.clear();
+        stat->Show(baseRev.empty()&&showingDoc());baseButton->Show(!baseRev.empty()&&showingDoc());
+        std::string from=baseRev.empty()?head():baseRev, to=endRev;
         if(!baseRev.empty()){
             std::string caption="Changes since "+baseRev.substr(0,7);
             const auto& commits=project->history.commits;
@@ -632,10 +657,20 @@ private:
             baseButton->SetMinSize({baseButton->GetTextExtent(fullCaption).x+baseButton->FromDIP(48),28});baseButton->on(true);stat->Show(false);
         }
         if(project->history.repository&&project->history.loaded){
-            if(!file.empty()&&isTex(file)&&fs::is_regular_file(project->mirror/file)){
-                auto work=bytes(project->mirror/file);
-                marks[file]=compareText(oldFile(from,file),to.empty()?work:oldFile(to,file),work);
+            std::set<fs::path> paths{file};
+            if(!currentOnly){
+                paths.insert(editedSources.begin(),editedSources.end());
+                for(auto& change:project->history.changes)paths.insert(change.file);
+                if(!baseRev.empty())for(auto& page:pages)for(auto& item:page.items)
+                    if(!item.source.file.empty())paths.insert(item.source.file.lexically_normal());
             }
+            for(auto& path:paths){
+                if(!isTex(path)||std::find(project->files.begin(),project->files.end(),path)==project->files.end())continue;
+                auto work=textOf(path);
+                auto before=from.empty()?std::string{}:oldFile(from,path);
+                marks[path]=to.empty()?compareText(before,work,work):compareText(before,oldFile(to,path),work);
+            }
+            placeDeletions();
         }
         ribbon->Layout();canvas->Refresh();
     }
@@ -644,12 +679,19 @@ private:
         auto h=project->history.commits[n].hash;
         if(range&&!rangeAnchor.empty()){baseRev=rangeAnchor;endRev=h;}
         else{baseRev=h==baseRev&&endRev.empty()?"":h;rangeAnchor=baseRev;endRev.clear();}
-        showMarks=true;marksButton->on(true);compare();drawHistory();
+        showMarks=true;marksButton->on(true);updateMenus();compare();drawHistory();
     }
     std::string head() const {
         return project->history.commits.empty()?std::string{}:project->history.commits.front().hash;
     }
-    void refreshGit(){if(project){project->history.read(project->folder);comments.setHead(head());blobs.clear();drawHistory();compare();}}
+    void refreshGit(){
+        if(!project)return;
+        // Keep the current menu and comparison usable until Git has finished.
+        History next;next.read(project->folder);
+        if(!next.repository)return;
+        project->history=std::move(next);
+        comments.setHead(head());blobs.clear();drawHistory();compare();updateMenus();
+    }
     void updateComments(){
         int count=comments.openCount();
         commentsButton->SetLabel(count?wxString::Format("Comments (%d)",count):wxString("Comments"));
@@ -917,8 +959,25 @@ private:
             preferredX.reset();
             auto raw=bytes(project->folder/f);auto value=wxString::FromUTF8(raw.data(),raw.size());
             if(!raw.empty()&&value.empty()){report("This file is not UTF-8 text.");return;}
-            figures.clear();
-            loading=true;file=f;baseline=raw;source->SetReadOnly(false);source->SetText(value);source->EmptyUndoBuffer();source->SetSavePoint();
+            loading=true;
+            if(!file.empty()&&(source->CanUndo()||source->CanRedo())){
+                auto doc=source->GetDocPointer();
+                source->AddRefDocument(doc);
+                savedDocuments.emplace(file,SavedDocument{doc,std::move(figures)});
+            }
+            auto saved=savedDocuments.find(f);
+            const bool restored=saved!=savedDocuments.end();
+            if(restored){
+                source->SetDocPointer(saved->second.doc);
+                source->ReleaseDocument(saved->second.doc);
+                figures=std::move(saved->second.figures);
+                savedDocuments.erase(saved);
+            }else if(!file.empty())source->SetDocPointer(nullptr);
+            file=f;baseline=raw;source->SetReadOnly(false);
+            if(!restored||source->GetText()!=value){
+                figures.clear();source->SetText(value);source->EmptyUndoBuffer();
+            }
+            source->SetSavePoint();styleSource();
             source->SetEOLMode(raw.find("\r\n")!=raw.npos?wxSTC_EOL_CRLF:wxSTC_EOL_LF);source->GotoPos(0);loading=false;dirty=false;
             caret.reset();pageFocus=false;inputClip->Hide();filename->SetLabel(label(f));filename->GetParent()->Layout();
         }
@@ -975,6 +1034,7 @@ private:
             trace("save");auto content=str(source->GetText());
             // TeX first (it reads the mirror), then the file itself
             queuedSources[file]=content;
+            editedSources.insert(file);
             if(!project->entry.empty()){
                 size_t at=0;const size_t n=std::min(baseline.size(),content.size());
                 while(at<n&&baseline[at]==content[at])++at;
@@ -986,20 +1046,47 @@ private:
             disk.content=content;disk.due=true;
             if(later)diskTimer.StartOnce(150);
             else if(!writeDisk())return false;
-            baseline=std::move(content);saveRetries=0;dirty=false;source->SetSavePoint();report("saved");
+            // A Scintilla save point after every autosave splits native typing
+            // into one undo step per character. baseline tracks disk state.
+            baseline=std::move(content);saveRetries=0;dirty=false;report("saved");
             gitTimer.StartOnce(700);
             if(comments.dirty()){saveComments();commentCard->refresh();}
             return true;
         }catch(const std::exception& e){report(utf(e.what()));return false;}
     }
     void external(){
-        if(!project||file.empty()||dirty||disk.due||engine||exporter||!IsActive())return;
+        if(!project||file.empty()||dirty||disk.due||engine||exporter)return;
+        auto& history=project->history;
+        bool moved=history.loaded&&history.repository&&history.lastHead!=history.headStamp();
+        if(!IsActive()&&!moved)return;
         if(comments.refresh()){updateComments();commentCard->refresh();}
-        if(!fs::is_regular_file(project->folder/file))return;
-        auto actual=bytes(project->folder/file);if(actual==baseline)return;
-        hideElement();stopsReady=false;auto pos=source->GetCurrentPos();loading=true;source->SetText(utf(actual));source->GotoPos(std::min(pos,source->GetTextLength()));loading=false;
-        figures.clear();put(project->mirror/file,actual);if(file==project->entry)mirrorEntry={file,actual};baseline=actual;++revision;valid=false;report("updated from disk");compile();gitTimer.StartOnce(350);
-        if(comments.reanchor(file,actual)){updateComments();commentCard->refresh();}
+        // An external checkout or editor can change a chapter while another
+        // source has focus. Read changed files only, and never write them back.
+        for(auto& [path,stamp]:project->texTimes){
+            std::error_code ec;
+            auto diskPath=project->folder/path;
+            auto time=fs::last_write_time(diskPath,ec);
+            if(ec||time==stamp||queuedSources.count(path))continue;
+            if(path!=file&&fs::is_regular_file(diskPath)&&!fs::is_symlink(diskPath)&&within(project->folder,diskPath)){
+                auto actual=bytes(diskPath);
+                if(actual!=bytes(project->mirror/path))queuedSources[path]=std::move(actual);
+            }
+            stamp=time;
+        }
+        if(fs::is_regular_file(project->folder/file)){
+            auto actual=bytes(project->folder/file);
+            if(actual!=baseline){
+                endGesture();hideElement();stopsReady=false;
+                auto pos=source->GetCurrentPos();loading=true;source->SetText(utf(actual));
+                source->EmptyUndoBuffer();source->GotoPos(std::min(pos,source->GetTextLength()));loading=false;
+                figures.clear();baseline=actual;queuedSources[file]=actual;
+                if(comments.reanchor(file,actual)){updateComments();commentCard->refresh();}
+            }
+        }
+        if(!queuedSources.empty()&&!project->entry.empty()){
+            ++revision;valid=false;report("updated from disk");compile();gitTimer.StartOnce(350);
+        }
+        if(moved)refreshGit();
     }
     void clonePaper(){
         endGesture();
@@ -1100,7 +1187,8 @@ private:
         viewMenu->AppendRadioItem(CmdSplitView,"&Split: source and pages");
         viewMenu->AppendSeparator();
         viewMenu->AppendCheckItem(CmdShowComments,"&Comments");
-        viewMenu->AppendCheckItem(CmdShowChanges,"C&hanges since a commit");
+        viewMenu->AppendCheckItem(CmdShowChanges,"Highlight &changes");
+        viewMenu->AppendCheckItem(CmdShowDeleted,"Show &deleted text");
         viewMenu->AppendCheckItem(CmdShowGit,"&Git panel");
         viewMenu->AppendSeparator();
         auto themes=new wxMenu;
@@ -1131,7 +1219,11 @@ private:
         Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(View::Document);},CmdDocView);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){mode(View::Split);},CmdSplitView);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){if(project)showComments(!commentsShown);updateMenus();},CmdShowComments);
-        Bind(wxEVT_MENU,[this](wxCommandEvent&){showMarks=!showMarks;settings.Write("changes",showMarks);marksButton->on(showMarks);canvas->Refresh();updateMenus();},CmdShowChanges);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){setChanges(!showMarks);},CmdShowChanges);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){
+            showDeleted=!(showDeleted&&showMarks);settings.Write("showDeleted",showDeleted);
+            placeDeletions();setChanges(showDeleted||showMarks);
+        },CmdShowDeleted);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){gitShown=commentsShown||!gitShown;commentsShown=false;settings.Write("git",gitShown);layout();},CmdShowGit);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("System");},CmdThemeSystem);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Light");},CmdThemeLight);
@@ -1157,6 +1249,7 @@ private:
         bar->Check(view==View::Split?CmdSplitView:view==View::Latex?CmdLatexView:CmdDocView,true);
         bar->Enable(CmdShowComments,open);bar->Check(CmdShowComments,commentsShown);
         bar->Enable(CmdShowChanges,hasGit&&pv);bar->Check(CmdShowChanges,showMarks);
+        bar->Enable(CmdShowDeleted,hasGit&&pv);bar->Check(CmdShowDeleted,showDeleted&&showMarks);
         bar->Enable(CmdShowGit,hasGit);bar->Check(CmdShowGit,gitShown&&!commentsShown);
         bar->Check(theme=="Dark"?CmdThemeDark:theme=="Light"?CmdThemeLight:CmdThemeSystem,true);
     }
@@ -1207,7 +1300,7 @@ private:
         opening=false;
         previewPass={};exportPass={};
         pendingChanges.clear();
-        figures.clear();
+        releaseDocuments();figures.clear();editedSources.clear();deletions.clear();
         project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();queuedSources.clear();formatMemo.ok=false;caret.reset();painter=std::make_unique<Painter>();
         baseRev=endRev=rangeAnchor="";dirty=false;valid=false;pageFocus=false;++revision;message->reset();note("");report("");
         commentCard->fold();
@@ -1594,7 +1687,7 @@ private:
         valid=current;stopsReady=false;
         // Edits after this frame started are still needed to rebase clicks.
         if(!current){arrangePages();if(!dirty)compile();return;}
-        stat->SetLabel(wxString::Format("%zu page%s",pages.size(),pages.size()==1?"":"s"));ribbon->Layout();arrangePages();compare();
+        stat->SetLabel(wxString::Format("%zu page%s",pages.size(),pages.size()==1?"":"s"));ribbon->Layout();arrangePages();compare(true);
         trace("up to date");
         // Git's history once the pages are up (its calls hold the UI thread: not while they come)
         if(project->history.repository&&!project->history.loaded)
@@ -1640,7 +1733,13 @@ private:
     void arrangePages(){
         if(!canvas)return;sheets.clear();double y=20;int width=std::max(80,canvas->GetClientSize().x);
         double w=std::max(40,width-44)*zoomPercent/100.;
-        for(auto& p:pages){double k=w/p.width;double h=p.height*k;sheets.push_back({22,std::round(y),k,w,h});y+=h+18;}
+        for(auto& p:pages){
+            double k=w/p.width,h=p.height*k;
+            sheets.push_back({22,std::round(y),k,w,h});
+            if(showMarks&&showDeleted&&deletions.count(sheets.size()-1))
+                layoutDeletions(deletions.at(sheets.size()-1),p,sheets.back());
+            y+=h+sheets.back().extra+18;
+        }
         canvas->SetVirtualSize(int(std::ceil(w))+44,std::max(1,int(y+2)));canvas->Refresh(false);
     }
     // Before the first page: where it will be, a blank sheet that says what is going on.
@@ -1678,7 +1777,7 @@ private:
         if(!painter)return;
         if(pageFocus && valid)prepareStops();
         int top=canvas->GetViewStart().y,bottom=top+canvas->GetClientSize().y;
-        auto shown=[&](const Sheet& box){return !(box.y+box.h<top||box.y>bottom);};
+        auto shown=[&](const Sheet& box){return !(box.y+box.h+box.extra<top||box.y>bottom);};
         // The shadows (rings round each sheet, as the three stacked page-sized fills they were:
         // those blended a page of pixels each, ~3 ms a sheet with GDI+), then the sheets
         if(std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::Create(dc)}){
@@ -1711,7 +1810,7 @@ private:
             if(!blitted[n])painter->drawSheet(*gc,pages[n],project->mirror,pageKeys[n],box.scale,density,n);
             gc->Scale(box.scale,box.scale);
             drawComments(*gc,n,box);
-            drawMarks(*gc,pages[n],box.scale);
+            drawMarks(*gc,n,box.scale);
             if(int(n)==elementPage)if(auto ink=elementInk()){
                 double d=3/box.scale;
                 gc->SetPen(wxPen(accent,1.4/box.scale));gc->SetBrush(wxBrush(wxColour(accent.Red(),accent.Green(),accent.Blue(),22)));
@@ -1774,18 +1873,119 @@ private:
         gc.SetPen(*wxTRANSPARENT_PEN);gc.SetBrush(*wxBLACK_BRUSH);
         gc.DrawRectangle(x-width/2,baseline-height*.8,width,height);
     }
-    void drawMarks(wxGraphicsContext& gc,const Page& page,double k){
+    struct DeletedNote {
+        double x,y,size;
+        wxString text;
+        std::vector<std::pair<wxPoint,wxString>> lines;
+    };
+    std::map<size_t,std::vector<DeletedNote>> deletions;
+    void placeDeletions(){
+        bool hadNotes=!deletions.empty();deletions.clear();
+        if(showDeleted)for(auto& [path,diff]:marks){
+            if(diff.deleted.empty())continue;
+            // A deletion can be next to whitespace, hidden markup or EOF.
+            // Find its next printed letter across pages, falling back to the last.
+            std::map<int,std::pair<size_t,const Item*>> glyphs;
+            for(size_t n=0;n<pages.size();++n)for(auto& item:pages[n].items)
+                if((item.kind=='c'||item.kind=='C')&&item.source.file==path)
+                    glyphs.emplace(item.source.offset,std::make_pair(n,&item));
+            for(auto& d:diff.deleted){
+                if(glyphs.empty()){
+                    if(path==project->entry&&!pages.empty())deletions[0].push_back({0,0,0,utf(d.text)});
+                    continue;
+                }
+                auto it=glyphs.lower_bound(d.offset);
+                bool tail=it==glyphs.end();
+                if(!tail&&it!=glyphs.begin()&&it->first>d.offset){
+                    const auto& previous=std::prev(it)->second.second->source;
+                    tail=previous.offset+std::max(1,previous.length)==d.offset;
+                }
+                if(tail)--it;
+                auto [n,i]=it->second;
+                auto& page=pages[n];auto f=page.fonts.find(i->font);if(f==page.fonts.end())continue;
+                double x=i->x+(tail?painter->advance(page,*i):0);
+                deletions[n].push_back({x,i->y,f->second.size,utf(d.text)});
+            }
+        }
+        if(hadNotes||!deletions.empty())arrangePages();
+    }
+    // Keep the PDF and all printed glyph positions intact. Long deletions
+    // continue under the sheet when there is no more space in its margin.
+    void layoutDeletions(std::vector<DeletedNote>& notes,const Page& page,Sheet& box){
+        double margin=box.w*.25;
+        for(auto& i:page.items)if(i.kind=='c'||i.kind=='C'||i.kind=='R'||!i.image.empty())
+            margin=std::min(margin,i.x*box.scale);
+        std::stable_sort(notes.begin(),notes.end(),[](auto& a,auto& b){return a.y<b.y;});
+        wxClientDC dc(canvas);dc.SetFont(font(12));
+        int step=dc.GetCharHeight()+3,next=6;
+        for(auto& note:notes){
+            note.lines.clear();
+            int y=std::max(next,int((note.y-note.size*.8)*box.scale));
+            wxString text=note.text;
+            text.Replace("\r"," ");text.Replace("\n"," ");text.Replace("\t"," ");
+            wxArrayInt widths;dc.GetPartialTextExtents(text,widths);
+            for(size_t start=0;start<widths.size();){
+                bool below=margin<54||y+step>box.h-6;
+                if(below)y=std::max(y,int(box.h)+8);
+                int room=int(below?box.w:margin)-18;
+                int limit=room+(start?widths[start-1]:0);
+                size_t end=start+1;
+                while(end<widths.size()&&widths[end]<=limit)++end;
+                if(end<widths.size()){
+                    size_t space=end;
+                    while(space>start&&text[space]!=' ')--space;
+                    if(space>start)end=space;
+                }
+                note.lines.push_back({{8,y},text.Mid(start,end-start)});
+                y+=step;start=end;
+                while(start<widths.size()&&text[start]==' ')++start;
+            }
+            next=y+4;
+        }
+        box.extra=std::max(0.,next-box.h);
+    }
+    void drawDeletions(wxGraphicsContext& gc,size_t n,double k){
+        auto found=deletions.find(n);if(found==deletions.end())return;
+        gc.PushState();gc.Scale(1/k,1/k);
+        gc.SetFont(font(12),wxColour("#873938"));gc.SetPen(*wxTRANSPARENT_PEN);
+        for(auto& note:found->second){
+            gc.SetBrush(wxBrush(wxColour("#c46059")));
+            gc.DrawRectangle(note.x*k-1,(note.y-note.size*.8)*k,2,note.size*k);
+            for(auto& [pt,line]:note.lines){
+                double w,h;gc.GetTextExtent(line,&w,&h);
+                gc.SetBrush(wxBrush(wxColour("#fce5e4")));
+                gc.DrawRoundedRectangle(pt.x-2,pt.y,w+4,h,2);
+                gc.DrawText(line,pt.x,pt.y);
+                gc.SetBrush(wxBrush(wxColour("#aa4641")));
+                gc.DrawRectangle(pt.x,pt.y+std::round(h*.56),w,1);
+            }
+        }
+        gc.PopState();
+    }
+    void drawMarks(wxGraphicsContext& gc,size_t n,double k){
+        const auto& page=pages[n];
         bool hasCaret=caret&&pageFocus;int pos=source->GetCurrentPos(),a=source->GetSelectionStart(),b=source->GetSelectionEnd();
         if((!hasCaret||(a==b&&valid))&&(!showMarks||marks.empty()))return;
+        gc.SetPen(*wxTRANSPARENT_PEN);
+        double left=0,right=0,base=0,height=0;
+        auto fill=[&]{
+            if(right>left){
+                gc.SetBrush(wxBrush(wxColour(57,191,102,47)));
+                gc.DrawRectangle(left,base-height*.85,right-left,height*1.08);
+            }
+            left=right=0;
+        };
         for(size_t index=0;index<page.items.size();++index){
             const auto& i=page.items[index];
-            if(i.source.file.empty())continue;auto f=page.fonts.find(i.font);if(f==page.fonts.end())continue;
-            double size=f->second.size;int off=i.source.offset;
+            if(i.source.file.empty()||(i.kind!='c'&&i.kind!='C'))continue;
+            auto f=page.fonts.find(i.font);if(f==page.fonts.end())continue;
+            double size=f->second.size;int off=liveSpan(i.source,pageChanges[n]).offset;
             auto m=marks.find(i.source.file);
-            if(showMarks&&m!=marks.end()){
-                if(m->second.addition(off)){gc.SetBrush(wxBrush(accent));gc.DrawRectangle(i.x,i.y+1/k,painter->advance(page,i),1.4/k);}
-                if(std::binary_search(m->second.deleted.begin(),m->second.deleted.end(),off)){gc.SetBrush(wxBrush(wxColour("#d93025")));gc.DrawRectangle(i.x-1/k,i.y-size*.75,2/k,size*.85);}
-            }
+            if(showMarks&&m!=marks.end()&&m->second.addition(off)){
+                if(i.y!=base||size!=height||i.x<left||i.x>right+size*.7)fill();
+                if(right==left){left=i.x;base=i.y;height=size;}
+                right=std::max(right,i.x+painter->advance(page,i));
+            }else fill();
             if(hasCaret&&i.source.file==file){
                 if(a<b&&off>=a&&off<b){
                     auto [left,right]=painter->caretEdges(page,index);
@@ -1793,6 +1993,8 @@ private:
                 }else if(a==b&&off==pos&&!valid)drawCaret(gc,painter->caretEdges(page,index).first,i.y,size,k);
             }
         }
+        fill();
+        if(showMarks&&showDeleted)drawDeletions(gc,n,k);
     }
     std::optional<PageHit> mapped(const wxPoint& pt){
         int x,y;canvas->CalcUnscrolledPosition(pt.x,pt.y,&x,&y);
@@ -2224,7 +2426,18 @@ void closePicker(){
         drawFiles();flush();canvas->Refresh(false);
         return true;
     }
+    void undoEdit(bool redo){
+        endGesture();
+        hideElement();undoList.reset();generated=false;generatedPosition.reset();
+        if(!figureUndo(redo)){
+            if(redo&&source->CanRedo())source->Redo();
+            if(!redo&&source->CanUndo())source->Undo();
+        }
+        anchor=source->GetCurrentPos();
+        canvas->Refresh(false);
+    }
     void hideElement(){
+        if(editingElement)endGesture();
         hideReferenceEditor();
         if(picking)closePicker();
         bool shown=activeElement.has_value();
@@ -2308,8 +2521,10 @@ void closePicker(){
         auto bounds=canvas->GetClientSize();
         wxClientDC dc(ime);dc.SetFont(ime->GetFont());
         int widest=0;for(auto& l:wxSplit(text,'\n','\0'))widest=std::max(widest,dc.GetTextExtent(l).x);
-        int w=std::clamp(widest+2*boxPad+12,140,std::max(120,std::min(560,bounds.x-12)));
-        int rows=int(wrapped(text,dc,w-2*boxPad-8).size());
+        int w=std::clamp(widest+2*boxPad+12+2*dc.GetCharWidth(),140,std::max(140,std::min(560,bounds.x-12)));
+        int width=w-2*boxPad-8,rows=0;
+        for(auto& row:wrapped(text,dc,width))
+            rows+=std::max(1,(dc.GetTextExtent(row).x+width-1)/width);
         return {w,2*boxPad+std::clamp(rows,1,8)*(ime->GetCharHeight()+1)+2};
     }
     wxString elementSource(const Element& e){
@@ -2406,7 +2621,6 @@ void closePicker(){
         canvas->Refresh(false);
     }
     void closeElement(bool escape){
-        endGesture();
         if(!activeElement)return;
         auto e=*activeElement;
         int target=e.end;
@@ -2421,7 +2635,7 @@ void closePicker(){
             source->SetTargetStart(e.start);source->SetTargetEnd(e.end);
             target=e.start+source->ReplaceTarget(literal);
         }
-        source->GotoPos(target);hideElement();ime->SetFocus();canvas->Refresh(false);
+        endGesture();source->GotoPos(target);hideElement();ime->SetFocus();canvas->Refresh(false);
     }
     void typeOnPage(const wxString& value){
         if(generated){generatedFeedback();return;}
@@ -2434,6 +2648,7 @@ void closePicker(){
             auto text=str(source->GetText());
             if(canTypeDollar(text,a,b)){
                 auto selected=source->GetSelectedText();
+                if(a==b)groupGesture(Gesture::Formula);
                 source->ReplaceSelection("\\("+selected+"\\)");
                 if(a!=b){source->GotoPos(b+2);return;}
                 source->GotoPos(a+2);
@@ -3015,10 +3230,7 @@ void closePicker(){
                 }
             }
             else if(key=='C'||key=='X'||key=='V'){if(!pageClipboard(key))return;}
-            else if(key=='Z'||key=='Y'){
-                bool redo=ext||key=='Y';
-                if(!figureUndo(redo)){if(redo)source->Redo();else source->Undo();}
-            }else if(key=='S')flush();
+            else if(key=='S')flush();
             else{e.Skip();return;}
         }else if(key==WXK_BACK||key==WXK_DELETE){
             groupGesture(Gesture::Deleting);
@@ -3175,8 +3387,10 @@ void closePicker(){
 #include "mcp_frame.inc"
 #include "resident_frame.inc"
 public:
+    ~Frame() override {releaseDocuments();}
     Frame(const fs::path& initial,View initialView):wxFrame(nullptr,wxID_ANY,"GOATeX",wxDefaultPosition,{1440,900}){
         view=initialView;gitShown=settings.ReadBool("git",true);commentsShown=settings.ReadBool("comments",true);showMarks=settings.ReadBool("changes",true);
+        showDeleted=settings.ReadBool("showDeleted",false);
         settings.Read("ratio",&ratio,.5);
         if(!(ratio>=.15 && ratio<=.85))ratio=.5;
         SetMinSize({760,440});root=panel(this,paper);auto main=new wxBoxSizer(wxVERTICAL);root->SetSizer(main);
@@ -3197,21 +3411,28 @@ public:
         theme=settings.Read("theme","System");applyTheme(true);trace("theme");
         SetBackgroundColour(paper);   // (what shows before the panels first paint: not white in dark mode)
         Bind(wxEVT_SYS_COLOUR_CHANGED,[this](wxSysColourChangedEvent& e){e.Skip();CallAfter([this]{applyTheme(true);});});
-        Bind(wxEVT_TIMER,[this](wxTimerEvent&){endGesture();},undoTimer.GetId());
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){
+            // Pausing after the opening dollar must not leave an empty
+            // pair of math delimiters as a separate undo step.
+            if(freshFormula&&activeElement&&activeElement->body==activeElement->endBody)return;
+            endGesture();
+        },undoTimer.GetId());
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){report("");},hintTimer.GetId());
-        source->Bind(wxEVT_CHAR_HOOK,[this](wxKeyEvent& e){
+        auto sourceShortcut=[this](wxKeyEvent& e){
             if(e.ControlDown()){
                 const int key=e.GetKeyCode();
                 if(key=='V'||key=='Z'||key=='Y'){
                     safely([&]{
-                        bool handled=key=='V'?figureAction(true):figureUndo(key=='Y'||e.ShiftDown());
-                        if(!handled)e.Skip();
+                        if(key=='V'){if(!figureAction(true))e.Skip();}
+                        else undoEdit(key=='Y'||e.ShiftDown());
                     });
                     return;
                 }
             }
             e.Skip();
-        });
+        };
+        source->Bind(wxEVT_CHAR_HOOK,sourceShortcut);
+        source->Bind(wxEVT_KEY_DOWN,sourceShortcut);
         source->Bind(wxEVT_STC_MODIFIED,[this](wxStyledTextEvent& e){
             if(loading||!project||file.empty())return;
             int type=e.GetModificationType();
@@ -3268,9 +3489,13 @@ public:
         canvas->Bind(wxEVT_LEAVE_WINDOW,leave);elementHint->Bind(wxEVT_LEAVE_WINDOW,leave);
         auto pageInputKey=[this,elementKey](wxKeyEvent& e){
             safely([&]{
+                int key=e.GetKeyCode();
+                if(!picking&&e.ControlDown()&&(key=='Z'||key=='Y')){
+                    undoEdit(key=='Y'||e.ShiftDown());return;
+                }
                 if(referenceKey(e))return;
                 if(!picking){if(editingElement)elementKey(e);else pageKey(e);return;}
-                int key=e.GetKeyCode(),count=int(suggestions.size());
+                int count=int(suggestions.size());
                 if(key==WXK_ESCAPE){closePicker();ime->SetFocus();}
                 else if(key==WXK_RETURN||key==WXK_NUMPAD_ENTER||key==WXK_TAB)takeCommand(true);
                 else if((key==WXK_DOWN||key==WXK_UP)&&count){
@@ -3368,7 +3593,10 @@ public:
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{
             if(!project||!project->history.repository)return;
             if(!project->history.loaded)refreshGit();   // (if the first pass has not ended yet)
-            else if(project->history.readChanges(project->folder))drawHistory();
+            else if(project->history.readChanges(project->folder)){
+                if(!disk.due&&!dirty)editedSources.clear();
+                drawHistory();compare();
+            }
         });},GitTimer);
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{if(theme=="System")applyTheme();external();});},WatchTimer);
         Bind(wxEVT_END_PROCESS,[this](wxProcessEvent& e){safely([&]{finished(e);});},Compile);

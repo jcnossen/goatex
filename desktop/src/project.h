@@ -24,6 +24,9 @@ struct History {
     std::vector<Commit> commits;
     std::vector<Change> changes;
     std::string prefix;
+    fs::path gitDir,commonDir;
+    std::string lastHead;
+    std::string headStamp() const;
     bool readChanges(const fs::path& folder);
     void read(const fs::path& folder);
 };
@@ -31,6 +34,7 @@ struct SaveAccessError : std::runtime_error { using std::runtime_error::runtime_
 struct Project {
     fs::path folder, entry, temp, mirror, state;
     std::vector<fs::path> documents, files;
+    std::map<fs::path,fs::file_time_type> texTimes;
     History history;
     explicit Project(const fs::path& dir);
     ~Project();
@@ -41,7 +45,8 @@ void saveSources(Project& project, const std::map<fs::path, std::string>& before
                  const std::map<fs::path, std::string>& after, std::map<fs::path, std::string>& queued);
 struct Marks {
     std::vector<std::pair<int,int>> added;
-    std::vector<int> deleted;
+    struct Deletion {int offset;std::string text;};
+    std::vector<Deletion> deleted;
     bool addition(int offset) const;
 };
 Marks compareText(const std::string& before,const std::string& after,const std::string& working);

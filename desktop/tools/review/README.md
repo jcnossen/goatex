@@ -20,6 +20,10 @@ Both commands write a binary hash and suite results to `summary.json` alongside 
 
 On Windows, `--suite caret` measures the caret against the rendered outlines of A–Z and a–z. It checks both sides of M and m, kerned pairs, arrow keys and the saved insertion point. The output includes before and after screenshots and `positions.json` with the error in pixels for each position.
 
+Use `--suite undo` to check the source bytes and rendered pages after editing, undoing, redoing and undoing again. The Windows suite also walks a 12-edit history in both directions. To vary the randomized sequence, run `python tools/review/windows-undo.py dist/windows-x64 --seed 9281 --rounds 4`. Each four rounds exercise insertion, selection replacement, Backspace and Delete across 19 LaTeX contexts.
+
+Use `--suite changes` to check working-copy highlights and deletion marks on rendered Windows pages. The suite creates disposable Git repositories and exercises staged edits, external changes, commits, selected revisions, ranges and the View menu.
+
 ### Journal templates and remote repositories
 
 Use `--suite starters` to open each catalog entry in the native UI and check every displayed page. Use `--suite templates` to verify the underlying display lists, font files, bibliography and PDF export. Refresh the catalog from the web source with `node tools/review/sync-templates.cjs C:/dev/goatex/app/templates.js assets/templates` and copy the updated templates into both app directories.
