@@ -26,6 +26,8 @@ def main():
     report = {"binary": str(binary), "sha256": digest(), "suites": {}}
     if windows:
         scripts = {"editing": "windows-editing", "caret": "windows-caret", "critic": "critic-workflows",
+                   "caret-fonts": "windows-caret-fonts", "caret-navigation": "windows-caret-navigation",
+                   "zoom": "windows-zoom",
                    "undo": "windows-undo", "changes": "windows-changes",
                    "themes": "windows-themes", "views": "windows-views", "comments": "windows-comments",
                    "starters": "windows-starters", "remote": "windows-remote",

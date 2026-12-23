@@ -22,7 +22,7 @@ PREAMBLE = r"""\renewcommand{\maketitle}{}
 """
 
 
-def lines(ed):
+def lines(ed, words=None):
     # TeX's glyph positions locate each pair. The expected caret comes from
     # pixels on the unedited page, independently of FreeType and source offsets.
     data = (ed.state.parent / "dl" / (ed.pages()[0] + ".gdl")).read_text().splitlines()
@@ -36,11 +36,16 @@ def lines(ed):
             sizes[int(fields[1])] = int(fields[2]) * scale
         elif fields[0] == "f":
             font = int(fields[1])
-        elif fields[0] == "c":
-            code, x, y = map(int, fields[1:4])
-            rows.setdefault(y, []).append((chr(code), 22 + x * scale, sizes[font]))
-    for word, (y, glyphs) in zip(SAMPLES + ROWS, rows.items()):
-        assert "".join(g[0] for g in glyphs) == word, (word, glyphs)
+        elif fields[0] in ("c", "t"):
+            start = 2 if fields[0] == "t" else 1
+            code, x, y = map(int, fields[start:start + 3])
+            face = int(fields[1]) if start == 2 else font
+            rows.setdefault(y, []).append((chr(code), 22 + x * scale, sizes[face]))
+    for word, (y, glyphs) in zip(words or SAMPLES + ROWS, rows.items()):
+        # T1 and OT1 don't use the Unicode slot numbers for every glyph.
+        assert len(glyphs) == len(word), (word, glyphs)
+        if word.isascii() and word.isalpha():
+            assert "".join(g[0] for g in glyphs) == word, (word, glyphs)
         yield word, [g[1] for g in glyphs], 20 + y * scale, glyphs[0][2]
 
 
@@ -62,12 +67,16 @@ def ink_bounds(sample, rows):
         for i, (letter, x) in enumerate(zip(word, xs)):
             left = round(x - .3 * em)
             right = round(xs[i+1] - .3 * em) if i+1 < len(xs) else stop
-            columns = [j for j in range(left, right) if min(pixels[j-start::width]) < 128]
-            bounds[letter] = (min(columns) - x, max(columns) + 1 - x)
+            # Include fractional coverage of the edge columns. A hard black/
+            # white threshold rounds each reference outline to a whole pixel.
+            coverage = {j: 1 - min(pixels[j-start::width]) / 255 for j in range(left, right)}
+            columns = [j for j in coverage if coverage[j] > .05]
+            a, b = min(columns), max(columns)
+            bounds[letter] = (a + 1 - coverage[a] - x, b + coverage[b] - x)
     return bounds
 
 
-def measure(ed, sample, bounds, word, xs, y, em):
+def measure(ed, sample, bounds, word, xs, y, em, traverse=False):
     w = dimensions(ed.canvas)[2]
     top, bottom = round(y - .79 * em), round(y + .19 * em)
     def strip():
@@ -79,6 +88,13 @@ def measure(ed, sample, bounds, word, xs, y, em):
         midpoint = (x0 + x1) / 2
         if action == "click":
             click_at(ed.canvas, midpoint, y - .35 * em)
+        elif traverse:
+            vk = 39 if action == "right" else 37
+            handle = gui.focus(ed.tid)
+            flags = 1 | (u.MapVirtualKeyW(vk, 0) << 16) | (1 << 24)
+            u.SendMessageW(handle, 0x100, vk, flags)
+            u.SendMessageW(handle, 0x101, vk, flags | (3 << 30))
+            latency.redraw(ed.canvas)
         else:
             gui.key(ed.tid, 39 if action == "right" else 37)
         after = strip()
@@ -90,7 +106,7 @@ def measure(ed, sample, bounds, word, xs, y, em):
                     caret=round(center, 3), error=round(center-midpoint, 3))
     for i in range(1, len(xs)):
         yield check(i, "click")
-    if word in (string.ascii_lowercase, string.ascii_uppercase):
+    if traverse or word in (string.ascii_lowercase, string.ascii_uppercase):
         for i in range(len(xs)-2, 0, -1):
             yield check(i, "left")
         for i in range(2, len(xs)):

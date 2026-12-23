@@ -22,7 +22,11 @@ On Windows, `--suite caret` measures the caret against the rendered outlines of 
 
 Use `--suite undo` to check the source bytes and rendered pages after editing, undoing, redoing and undoing again. The Windows suite also walks a 12-edit history in both directions. To vary the randomized sequence, run `python tools/review/windows-undo.py dist/windows-x64 --seed 9281 --rounds 4`. Each four rounds exercise insertion, selection replacement, Backspace and Delete across 19 LaTeX contexts.
 
-Use `--suite changes` to check working-copy highlights and deletion marks on rendered Windows pages. The suite creates disposable Git repositories and exercises staged edits, external changes, commits, selected revisions, ranges and the View menu.
+Use `--suite caret-fonts` for the longer sweep of printed characters beside M and m in Times, Helvetica, bold and typewriter text. It measures the painted caret after clicks and each arrow in both directions. The fixtures include T1 accents, punctuation and verbatim text. Use `--suite caret-navigation` for held keys, up/down movement, invisible formatting boundaries, ligatures and saved insertions on both sides of M in SIMFLUX.
+
+Use `--suite zoom` to send full and fractional Ctrl+wheel messages to the Windows canvas. The test times forced paints, checks that the pointer stays anchored, and compares the pixels after zooming back to fit width. Run it on an idle machine for timing comparisons.
+
+Use `--suite changes` to check working-copy highlights and deletion marks on rendered Windows pages. The suite creates disposable Git repositories and exercises typing and undo in Times and Helvetica, staged edits, external changes, commits, selected revisions, ranges and the View menu.
 
 ### Journal templates and remote repositories
 

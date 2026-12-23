@@ -3,6 +3,7 @@
 #include "project.h"
 #include <wx/brush.h>
 #include <wx/dcmemory.h>
+#include <wx/stdpaths.h>
 #include <list>
 #include <unordered_map>
 #include <ft2build.h>
@@ -132,6 +133,8 @@ Page Page::parse(const std::string& manifest, std::string_view data) {
     p.items.reserve(std::count(data.begin(),data.end(),'\n')+1);
     std::vector<GraphicsState> graphics(1);
     int font = -1;
+    std::vector<Font::Component>* components=nullptr;
+    double origin=0;
     auto* source=&sources[-1]; // std::map keeps references stable across N records.
     std::string_view lines(data);
     while (!lines.empty()) {
@@ -152,6 +155,15 @@ Page Page::parse(const std::string& manifest, std::string_view data) {
             if (!rectangle) item.code=row.number<int>();
             item.x=row.number<double>()*pixel;
             item.y=row.number<double>()*pixel;
+            // Virtual fonts have no outline file. Learn each character's
+            // expansion once from the real glyphs shipped by pdfTeX.
+            if(op=='t'){
+                auto [it,fresh]=p.fonts.at(item.font).components.try_emplace(item.code);
+                components=fresh?&it->second:nullptr;
+                origin=item.x;
+            }else if(op=='C'&&components){
+                components->push_back({item.font,item.code,item.x-origin});
+            }else if(op=='c')components=nullptr;
             if (rectangle) {
                 item.w=row.number<double>()*pixel;
                 item.h=row.number<double>()*pixel;
@@ -191,6 +203,21 @@ Page Page::parse(const std::string& manifest, std::string_view data) {
                 in.get(); std::getline(in, file, '\t'); std::getline(in, enc, '\t');
             } else in >> file >> enc;
             in >> slant >> extend;
+            // The minimal TeX tree ships the 10pt CM-Super typewriter
+            // outlines but not every optical size of EC typewriter. Keep
+            // TeX's size and positions when using the available outlines.
+            if(file=="-"&&tfm.rfind("ectt",0)==0&&tfm.size()>=8){
+                static const auto root=[]{
+                    wxString path;
+                    if(wxGetEnv("GOATEX_TEXMF",&path))return pathOf(path);
+                    return pathOf(wxStandardPaths::Get().GetExecutablePath()).parent_path()/"runtime"/"texmf";
+                }();
+                auto face=root/"fonts/type1/public/cm-super/sftt1000.pfb";
+                auto encoding=root/"fonts/enc/dvips/cm-super/cm-super-t1.enc";
+                if(fs::is_regular_file(face)&&fs::is_regular_file(encoding)){
+                    file=face.u8string();enc=encoding.u8string();
+                }
+            }
             p.fonts[id] = {fs::u8path(file), fs::u8path(enc), size*pixel,
                            slant/1000., extend ? extend/1000. : 1.};
         } else if (op == 'N') {
@@ -532,6 +559,11 @@ void Painter::drawSheet(wxGraphicsContext& gc,const Page& page,const fs::path& p
     gc.DrawBitmap(made.bitmap,0,0,image->GetWidth()/density,image->GetHeight()/density);
 }
 
+const wxBitmap* Painter::cachedSheet(const std::string& hash) const {
+    for(const auto& row:impl->sheets)if(row.hash==hash)return &row.image;
+    return nullptr;
+}
+
 const wxBitmap* Painter::sheet(const Page& page,const fs::path& project,const std::string& hash,double factor,size_t slot) {
     const int w=int(std::ceil(page.width*factor)),h=int(std::ceil(page.height*factor));
     auto& sheets=impl->sheets;
@@ -711,6 +743,25 @@ const Font::Metrics& Painter::metrics(const Page& page,const Item& item){
     const auto& f=page.fonts.at(item.font);
     auto [local,unknown]=f.metrics.try_emplace(item.code);
     if(!unknown)return local->second;
+    if(item.kind=='t'){
+        auto& m=local->second;
+        m={f.size*.5,0,f.size*.5};
+        auto parts=f.components.find(item.code);
+        if(parts==f.components.end())return m;
+        bool first=true;
+        for(const auto& part:parts->second){
+            Item glyph;glyph.kind='C';glyph.font=part.font;glyph.code=part.code;
+            const auto& ink=metrics(page,glyph);
+            if(first)m={part.dx+ink.advance,part.dx+ink.left,part.dx+ink.right};
+            else{
+                m.advance=std::max(m.advance,part.dx+ink.advance);
+                m.left=std::min(m.left,part.dx+ink.left);
+                m.right=std::max(m.right,part.dx+ink.right);
+            }
+            first=false;
+        }
+        return m;
+    }
     auto [pos,first]=impl->metrics.try_emplace({f.file,f.encoding,f.size,f.slant,f.extend,item.code});
     if(!first)return local->second=pos->second;
     auto& m=pos->second;
@@ -743,15 +794,18 @@ std::pair<double,double> Painter::caretEdges(const Page& page,size_t index){
     // Both glyphs must give the same insertion point. TeX can kern their origins,
     // and a font's advance need not split the white space evenly.
     auto join=[&](const Item& a,const Item& b,double& edge){
-        if(a.source.file!=b.source.file||a.source.offset+a.source.length!=b.source.offset||
+        if(a.source.file!=b.source.file||a.source.offset+a.source.length>b.source.offset||
            a.y!=b.y||a.x>=b.x||!a.source.length||!b.source.length)return;
         const auto& first=metrics(page,a);
         const double gap=b.x-(a.x+first.advance),em=page.fonts.at(a.font).size;
         if(gap<-.5*em||gap>.12*em)return; // separate runs, columns or words
         edge=(a.x+first.right+b.x+metrics(page,b).left)*.5;
     };
-    if(index)join(page.items[index-1],item,left);
-    if(index+1<page.items.size())join(item,page.items[index+1],right);
+    auto prev=index,next=index+1;
+    while(prev&&page.items[prev-1].kind=='C')--prev;
+    while(next<page.items.size()&&page.items[next].kind=='C')++next;
+    if(prev)join(page.items[prev-1],item,left);
+    if(next<page.items.size())join(item,page.items[next],right);
     return {left,right};
 }
 
@@ -759,7 +813,7 @@ std::optional<PageHit> Painter::hit(const Page& page,double x,double y) {
     const Item* best=nullptr;
     double bestRow=1e20,bestGap=1e20,bestCentre=1e20;
     for (const auto& i:page.items) {
-        if (i.kind!='t'&&i.kind!='c'&&i.kind!='C') continue;
+        if (!i.character()) continue;
         const auto& f=page.fonts.at(i.font);
         double width=std::max(.1,advance(page,i));
         double row=std::max({i.y-f.size*.78-y,y-i.y-f.size*.2,0.0});

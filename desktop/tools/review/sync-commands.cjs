@@ -2,7 +2,11 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(process.argv[2], 'utf8');
-const env = vm.createContext({window:{matchMedia:()=>({matches:false,addEventListener(){}})},navigator:{platform:'Win32'}});
+const env = vm.createContext({
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
+  document: { addEventListener() {} }, // preview.js registers a pointer listener on load.
+  navigator: { platform: 'Win32' },
+});
 vm.runInContext(source, env);
 const commands = vm.runInContext('[...CMDS]', env);
 const entries = commands.map(([name,[glyph,kind]]) =>

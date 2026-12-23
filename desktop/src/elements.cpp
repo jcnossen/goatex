@@ -113,13 +113,21 @@ const Element* elementAt(const std::vector<Element>& ranges,int offset){
 std::map<int,int> encodedLetters(const std::string& text){
     // A TeX accent, its braces and the accented glyph form one printed letter.
     static const std::regex letter(
-        R"(\\(?:ss|ae|AE|oe|OE|aa|AA|o|O|l|L|i|j)(?![A-Za-z@])(?:\{\}|[ \t](?=[A-Za-z\x80-\xFF]))?)"
+        R"(\\(?:ss|ae|AE|oe|OE|aa|AA|o|O|l|L|i|j|textbackslash|textasciicircum|textasciitilde|textbar|textless|textgreater|textbraceleft|textbraceright|textunderscore)(?![A-Za-z@])(?:\{\}|[ \t](?=[A-Za-z\x80-\xFF]))?)"
         R"(|\\(?:['"^\x60~]|[uvHc](?=[{ \t])|[rkdb](?=\{))[ \t]*(?:\{[ \t]*(?:\\['"^\x60~][ \t]*)?(?:[A-Za-z]|\\[ij](?:\{\})?)[ \t]*\}|[A-Za-z]|\\[ij](?![A-Za-z@])(?:\{\}|[ \t](?=[A-Za-z\x80-\xFF]))?))");
     std::map<int,int> result;
     for(std::sregex_iterator it(text.begin(),text.end(),letter),end;it!=end;++it){
         int start=int(it->position()),escape=start;
         while(escape>0&&text[escape-1]=='\\')--escape;
         if((start-escape)%2==0)result.emplace(start,start+int(it->length()));
+    }
+    // pdfTeX may report only the first byte of a UTF-8 input character.
+    // Its trailing bytes cannot be independent caret or deletion stops.
+    for(size_t i=0;i<text.size();++i){
+        if(static_cast<unsigned char>(text[i])<0xc0)continue;
+        size_t start=i;
+        while(i+1<text.size()&&(text[i+1]&0xc0)==0x80)++i;
+        if(i>start)result.emplace(int(start),int(i+1));
     }
     return result;
 }

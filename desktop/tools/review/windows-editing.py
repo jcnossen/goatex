@@ -256,7 +256,9 @@ class Editor:
                 sizes[int(v[1])] = int(v[2])
             elif v[0] == "f":
                 font = int(v[1])
-            elif v[0] in ("c", "C", "t"):
+            # A virtual character (t) is painted by one or more C records.
+            # Counting both makes every letter of Times appear twice.
+            elif v[0] in ("c", "t"):
                 slot = 2 if v[0] == "t" else 1
                 size = sizes[int(v[1]) if slot == 2 else font] * scale
                 ch, x, y = map(int, v[slot:slot + 3])

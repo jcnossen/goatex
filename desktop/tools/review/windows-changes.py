@@ -110,6 +110,29 @@ def check_changes():
             print("PASS working copy, includes, undo, staged edits, HEAD refresh, selected commit, external edits, deletion toggle")
 
 
+def check_virtual_font():
+    preamble = "\\usepackage[T1]{fontenc}\n\\usepackage{mathptmx,helvet,microtype}\n"
+    body = r"Measuring precision (SIMFLUX) with \textsf{single} molecules."
+    work = gui.document(body.replace("single", "multiple"), preamble)
+    with gui.opened(body, preamble, git_project=True, working_files={"main.tex": work}) as ed:
+        views.view(ed, "Document")
+        with latency.capture(ed) as sample:
+            until(lambda: green(ed, sample, "multiple"))
+            assert not green(ed, sample, "SIMFLUX")
+            before = ed.pages()
+            ed.click_text("SIMFLUX", 3)
+            gui.type_text(ed.tid, "7")
+            undo.check(ed, work.replace("SIMFLUX", "SIM7FLUX"), changed=before)
+            until(lambda: green(ed, sample, "SIM7FLUX"))
+            assert green(ed, sample, "multiple") and not green(ed, sample, "precision")
+            grab(ed.frame, gui.output / "virtual-font-changes.png")
+            undo.shortcut(ed)
+            undo.check(ed, work, before)
+            until(lambda: not green(ed, sample, "SIMFLUX"))
+            assert green(ed, sample, "multiple")
+            print("PASS Times typing and undo preserve existing Helvetica changes")
+
+
 def check_deletion():
     body = "Meadow near the old willow. A quiet afternoon beside the river."
     work = gui.document(body.replace("old ", "").replace(" A quiet afternoon beside the river.", ""))
@@ -132,6 +155,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("build/review"))
     args = parser.parse_args()
     gui.initialize(args.bin, args.out)
+    gui.case = "virtual-font"
+    check_virtual_font()
     gui.case = "changes"
     check_changes()
     gui.case = "deletion"

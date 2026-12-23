@@ -28,12 +28,16 @@ struct Item {
     Span source;
     fs::path image;
     int imagePage=1;
+    // GDL: c and t represent characters. C only paints part of a preceding t.
+    bool character() const { return kind=='c'||kind=='t'; }
 };
 struct Font {
     fs::path file, encoding;
     double size{}, slant{}, extend{1};
     struct Metrics { double advance, left, right; }; // horizontal ink bounds relative to the origin
     mutable std::map<int,Metrics> metrics;
+    struct Component { int font,code; double dx; };
+    std::map<int,std::vector<Component>> components;
 };
 struct Page {
     double width{}, height{};
@@ -66,6 +70,7 @@ public:
     // null if too large: to blit with a plain DC (GDI's BitBlt: GDI+ takes ~6 ms a sheet)
     const wxBitmap* sheet(const Page& page, const fs::path& project, const std::string& hash,
                           double factor, size_t slot = size_t(-1));
+    const wxBitmap* cachedSheet(const std::string& hash) const;
     // only: the indices of the items to draw (all if null)
     void draw(wxGraphicsContext& gc, const Page& page, const fs::path& project,
               const std::vector<size_t>* only = nullptr);

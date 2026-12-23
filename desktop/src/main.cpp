@@ -166,7 +166,9 @@ private:
     bool opening=true;
     bool pageFocus=false,drag=false,arranging=false,generated=false;
     double ratio=.5;
-    int zoomPercent=100;
+    double zoomPercent=100,gestureStart=100;
+    double zoomRemainderX=0,zoomRemainderY=0;
+    wxTimer zoomTimer{this};
     wxChoice* zoomChoice;
     unsigned revision=0,runRevision=0;
     fs::path runEntry;
@@ -259,6 +261,7 @@ private:
     static constexpr int boxPad=8;
     struct Stop {int offset;size_t page;double x,y,height;int line=0;};
     std::optional<Stop> generatedPosition;
+    std::optional<Stop> caretLocation;
     std::optional<double> preferredX;
     BodyBounds bodyBounds;
     std::vector<Stop> stops;
@@ -320,7 +323,7 @@ private:
         zoomChoice->SetToolTip("Page zoom relative to fit width. Ctrl+wheel zooms around the pointer.");
         zoomChoice->Bind(wxEVT_CHOICE,[this](wxCommandEvent& e){
             auto size=canvas->GetClientSize();
-            zoomAt(100+25*e.GetSelection(),{size.x/2,size.y/2});
+            if(e.GetSelection()<9)zoomAt(100+25*e.GetSelection(),{size.x/2,size.y/2});
         });
         row->Add(zoomChoice,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);
         auto sep=panel(ribbon,line);sep->SetMinSize({1,50});row->Add(sep,0,wxALIGN_CENTER_VERTICAL|wxLEFT|wxRIGHT,8);
@@ -809,7 +812,7 @@ private:
             CommentMark m{id,{},active,resolved,draft,count};
             std::map<int,PageBox> rows;
             for(const auto& i:page.items){
-                if(i.source.file!=file||(i.kind!='c'&&i.kind!='C'))continue;
+                if(i.source.file!=file||!i.character())continue;
                 auto span=liveSpan(i.source,pageChanges[n]);
                 int s=span.offset,e=s+std::max(1,span.length);
                 if(b>a?(e<=a||s>=b):(s>a||e<a))continue;
@@ -1035,6 +1038,13 @@ private:
             // TeX first (it reads the mirror), then the file itself
             queuedSources[file]=content;
             editedSources.insert(file);
+            // A progressive pass can put the edited paragraph on screen well
+            // before the last page arrives. Mark it from the in-memory text
+            // against the cached checkout, without waiting for disk or Git.
+            if(showMarks&&endRev.empty()){
+                auto base=blobs.find({baseRev.empty()?head():baseRev,file});
+                if(base!=blobs.end())marks[file]=compareText(base->second,content,content);
+            }
             if(!project->entry.empty()){
                 size_t at=0;const size_t n=std::min(baseline.size(),content.size());
                 while(at<n&&baseline[at]==content[at])++at;
@@ -1714,24 +1724,51 @@ private:
         wxTempFile out(label(exportPath));if(data.rfind("%PDF-",0)||!out.IsOpened()||!out.Write(data.data(),data.size())||!out.Commit())throw std::runtime_error("Could not save the PDF.");
         report("PDF saved");
     }
-    void zoomAt(int value,wxPoint point){
-        value=std::clamp(value,100,300);
-        if(zoomPercent==value)return;
+    void updateZoomChoice(){
+        const int percent=wxRound(zoomPercent);
+        if(percent%25==0){
+            zoomChoice->SetSelection((percent-100)/25);
+            if(zoomChoice->GetCount()>9)zoomChoice->Delete(9);
+        }else{
+            auto label=wxString::Format("%d%%",percent);
+            if(zoomChoice->GetCount()==9)zoomChoice->Append(label);
+            else if(zoomChoice->GetString(9)!=label)zoomChoice->SetString(9,label);
+            zoomChoice->SetSelection(9);
+        }
+    }
+    void zoomAt(double value,wxPoint point,bool gesture=false){
+        value=std::clamp(value,100.,300.);
+        if(std::abs(zoomPercent-value)<1e-6)return;
+        if(!gesture||!zoomTimer.IsRunning())zoomRemainderX=zoomRemainderY=0;
+        if(gesture)zoomTimer.StartOnce(150);
+        else zoomTimer.Stop();
         const auto doc=canvas->CalcUnscrolledPosition(point);
         size_t index=0;
         while(index+1<sheets.size()&&doc.y>=sheets[index+1].y)++index;
         const Sheet old=sheets.empty()?Sheet{}:sheets[index];
-        zoomPercent=value;zoomChoice->SetSelection((value-100)/25);
-        arrangePages();
-        if(!old.scale||index>=sheets.size())return;
+        zoomPercent=value;
+        if(!gesture)updateZoomChoice();
+        if(!old.scale){arrangePages();return;}
+        auto extent=layoutSheets();
         const auto& sheet=sheets[index];
         double factor=sheet.scale/old.scale;
-        int x=int(std::round(sheet.x+(doc.x-old.x)*factor))-point.x;
-        int y=int(std::round(sheet.y+(doc.y-old.y)*factor))-point.y;
-        canvas->Scroll(std::max(0,x),std::max(0,y));canvas->Refresh(false);
+        // Preserve the fraction lost to integral scroll positions over many small deltas.
+        double x=sheet.x+(doc.x+zoomRemainderX-old.x)*factor-point.x;
+        double y=sheet.y+(doc.y+zoomRemainderY-old.y)*factor-point.y;
+        // Change extent and origin together. Scrolling the old pixels first
+        // would force intermediate paints at the wrong origin on Windows.
+        canvas->SetScrollbars(1,1,extent.x,extent.y,std::max(0,wxRound(x)),std::max(0,wxRound(y)),true);
+        auto scroll=canvas->GetViewStart();
+        zoomRemainderX=std::abs(x-scroll.x)<=.5?x-scroll.x:0;
+        zoomRemainderY=std::abs(y-scroll.y)<=.5?y-scroll.y:0;
+        canvas->Refresh(false);
     }
     void arrangePages(){
-        if(!canvas)return;sheets.clear();double y=20;int width=std::max(80,canvas->GetClientSize().x);
+        if(!canvas)return;
+        canvas->SetVirtualSize(layoutSheets());canvas->Refresh(false);
+    }
+    wxSize layoutSheets(){
+        sheets.clear();double y=20;int width=std::max(80,canvas->GetClientSize().x);
         double w=std::max(40,width-44)*zoomPercent/100.;
         for(auto& p:pages){
             double k=w/p.width,h=p.height*k;
@@ -1740,7 +1777,7 @@ private:
                 layoutDeletions(deletions.at(sheets.size()-1),p,sheets.back());
             y+=h+sheets.back().extra+18;
         }
-        canvas->SetVirtualSize(int(std::ceil(w))+44,std::max(1,int(y+2)));canvas->Refresh(false);
+        return {int(std::ceil(w))+44,std::max(1,int(y+2))};
     }
     // Before the first page: where it will be, a blank sheet that says what is going on.
     void paintWaiting(wxDC& dc){
@@ -1797,10 +1834,25 @@ private:
         // ~6 ms a sheet --, else drawn by the graphics context)
         const double density=canvas->GetContentScaleFactor();
         std::vector<char> blitted(sheets.size(),0);
-        if(density==1)for(size_t n=0;n<sheets.size();++n){
+        // Like the web preview, reuse the last page during a pinch. A new scale
+        // only needs a sharp raster once the stream of wheel/gesture events stops.
+        const bool zooming=zoomTimer.IsRunning();
+        if(density==1||zooming)for(size_t n=0;n<sheets.size();++n){
             const auto& box=sheets[n];
             if(!shown(box)||box.x!=std::round(box.x)||box.y!=std::round(box.y))continue;
-            if(auto* image=painter->sheet(pages[n],project->mirror,pageKeys[n],box.scale,n)){dc.DrawBitmap(*image,int(box.x),int(box.y));blitted[n]=1;}
+            if(zooming){
+                auto* image=painter->cachedSheet(pageKeys[n]);
+                if(!image)image=painter->sheet(pages[n],project->mirror,pageKeys[n],box.scale*100/zoomPercent,n);
+                if(image){
+                    wxMemoryDC src;
+                    src.SelectObjectAsSource(*image);
+                    blitted[n]=dc.StretchBlit(int(box.x),int(box.y),wxRound(box.w),wxRound(box.h),
+                                              &src,0,0,image->GetWidth(),image->GetHeight());
+                }
+            }
+            if(!blitted[n]&&density==1)if(auto* image=painter->sheet(pages[n],project->mirror,pageKeys[n],box.scale,n)){
+                dc.DrawBitmap(*image,int(box.x),int(box.y));blitted[n]=1;
+            }
         }
         std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));if(!gc)return;
         for(size_t n=0;n<sheets.size();++n){
@@ -1887,7 +1939,7 @@ private:
             // Find its next printed letter across pages, falling back to the last.
             std::map<int,std::pair<size_t,const Item*>> glyphs;
             for(size_t n=0;n<pages.size();++n)for(auto& item:pages[n].items)
-                if((item.kind=='c'||item.kind=='C')&&item.source.file==path)
+                if(item.character()&&item.source.file==path)
                     glyphs.emplace(item.source.offset,std::make_pair(n,&item));
             for(auto& d:diff.deleted){
                 if(glyphs.empty()){
@@ -1977,7 +2029,7 @@ private:
         };
         for(size_t index=0;index<page.items.size();++index){
             const auto& i=page.items[index];
-            if(i.source.file.empty()||(i.kind!='c'&&i.kind!='C'))continue;
+            if(i.source.file.empty()||!i.character())continue;
             auto f=page.fonts.find(i.font);if(f==page.fonts.end())continue;
             double size=f->second.size;int off=liveSpan(i.source,pageChanges[n]).offset;
             auto m=marks.find(i.source.file);
@@ -2459,7 +2511,7 @@ void closePicker(){
         int from=e.body<e.endBody?e.body:e.start,to=e.body<e.endBody?e.endBody:std::max(e.end,e.start+1);
         double x0=1e20,y0=1e20,x1=-1e20,y1=-1e20;
         for(const auto& i:page.items){
-            if(i.kind!='c'&&i.kind!='C'&&i.kind!='R')continue;
+            if(!i.character()&&i.kind!='R')continue;
             if(i.source.file.empty()||i.source.file.lexically_normal()!=file)continue;
             auto at=liveSpan(i.source,pageChanges[n]).offset;
             if(at<from||at>=to)continue;
@@ -2791,7 +2843,19 @@ void closePicker(){
     }
     const Stop* stopAt(int p) const {
         auto it=std::lower_bound(stops.begin(),stops.end(),p,[](const Stop& s,int off){return s.offset<off;});
-        return it!=stops.end()&&it->offset==p?&*it:nullptr;
+        if(it==stops.end()||it->offset!=p)return nullptr;
+        // As in preview.js, a running head or repeated text may display one
+        // source offset several times. Stay with the copy the user is editing.
+        auto best=it;
+        if(caretLocation){
+            const auto& at=*caretLocation;
+            auto distance=[&](const Stop& s){
+                return std::make_pair(std::abs(double(s.page)-at.page),4*std::abs(s.y-at.y)+std::abs(s.x-at.x));
+            };
+            for(++it;it!=stops.end()&&it->offset==p;++it)
+                if(distance(*it)<distance(*best))best=it;
+        }
+        return &*best;
     }
     void selectOnPage(int fixed,int moving){
         // wxTextEntry::SetSelection sets ordered bounds, which collapses a
@@ -2801,6 +2865,7 @@ void closePicker(){
         source->SetCurrentPos(moving);
     }
     void revealStop(const Stop& stop,const Element* preview=nullptr){
+        caretLocation=stop;
         const auto& box=sheets.at(stop.page);
         int x=int(box.x+stop.x*box.scale),y=int(box.y+stop.y*box.scale);
         int left=canvas->GetViewStart().x,width=canvas->GetClientSize().x;
@@ -2891,8 +2956,30 @@ void closePicker(){
         if(horizontal){
             auto it=std::lower_bound(stops.begin(),stops.end(),pos+int(forward),
                 [](const Stop& s,int p){return s.offset<p;});
-            if(forward&&it!=stops.end())next=&*it;
-            if(!forward&&it!=stops.begin())next=&*std::prev(it);
+            // A formatting command or a brace can put two distinct source
+            // boundaries at the same printed gap. Cross both in one keypress
+            // without discarding either insertion point for clicks or edits.
+            auto sameGap=[](const Stop& a,const Stop& b){
+                constexpr double tolerance=.3*65536*pixel;
+                return a.page==b.page&&std::abs(a.x-b.x)<=tolerance&&std::abs(a.y-b.y)<=tolerance;
+            };
+            while(forward?it!=stops.end():it!=stops.begin()){
+                int offset=forward?it->offset:std::prev(it)->offset;
+                do{if(forward)++it;else --it;}
+                while(forward?(it!=stops.end()&&it->offset==offset):(it!=stops.begin()&&std::prev(it)->offset==offset));
+                const auto* candidate=stopAt(offset);
+                if(here&&sameGap(*here,*candidate)&&!edgeElement(offset,forward))continue;
+                // Left and Right land at the same source boundary inside
+                // formatted text, even when a closing brace shares the gap.
+                if(!forward)while(it!=stops.begin()&&!edgeElement(candidate->offset,false)){
+                    auto prior=stopAt(std::prev(it)->offset);
+                    if(!sameGap(*prior,*candidate)||edgeElement(prior->offset,true))break;
+                    candidate=prior;
+                    do{--it;}while(it!=stops.begin()&&std::prev(it)->offset==candidate->offset);
+                }
+                next=candidate;
+                break;
+            }
             if(auto inside=elementAt(elements,pos);inside&&pos>inside->start){
                 next=stopAt(forward?inside->end:inside->start);
             }else if(next){
@@ -3033,7 +3120,7 @@ void closePicker(){
             const auto& page=pages[n];
             std::optional<PageBox> found;double baseline=0;
             for(const auto& item:page.items){
-                if(item.source.file!=file||(item.kind!='c'&&item.kind!='C'))continue;
+                if(item.source.file!=file||!item.character())continue;
                 auto font=page.fonts.find(item.font);if(font==page.fonts.end())continue;
                 auto span=liveSpan(item.source,pageChanges[n]);
                 int s=span.offset,e=span.offset+std::max(1,span.length);
@@ -3154,6 +3241,14 @@ void closePicker(){
         normalizeLetter(letters,i->glyph.offset,i->glyph.length);
         hit=i->glyph;
         int p=word?std::clamp(hit.offset,0,source->GetTextLength()):clickOffset(*i);
+        caretLocation.reset();
+        for(size_t n=0;n<sheets.size();++n){
+            const auto& box=sheets[n];
+            if(pt.y>=box.y&&pt.y<=box.y+box.h){
+                caretLocation=Stop{p,n,(pt.x-box.x)/box.scale,(pt.y-box.y)/box.scale,0};
+                break;
+            }
+        }
         auto label=generatedLabel(str(source->GetText()),hit.offset);
         generated=!label.empty();
         if(generated){p=hit.offset;generatedName=utf(label);}
@@ -3518,8 +3613,14 @@ public:
             if(!hit||hit->glyph.file!=file)return;
             selectOnPage(anchor,clickOffset(*hit));canvas->Refresh(false);
         });
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){updateZoomChoice();canvas->Refresh(false);},zoomTimer.GetId());
+        canvas->EnableTouchEvents(wxTOUCH_ZOOM_GESTURE);
+        canvas->Bind(wxEVT_GESTURE_ZOOM,[this](wxZoomGestureEvent& e){
+            if(e.IsGestureStart())gestureStart=zoomPercent;
+            if(e.GetZoomFactor()>0)zoomAt(gestureStart*e.GetZoomFactor(),e.GetPosition(),true);
+        });
         canvas->Bind(wxEVT_MOUSEWHEEL,[this](wxMouseEvent& e){
-            if(e.ControlDown())zoomAt(zoomPercent+(e.GetWheelRotation()>0?25:-25),e.GetPosition());
+            if(e.ControlDown())zoomAt(zoomPercent+25.*e.GetWheelRotation()/std::max(1,e.GetWheelDelta()),e.GetPosition(),true);
             else if(e.ShiftDown()||e.GetWheelAxis()==wxMOUSE_WHEEL_HORIZONTAL)
                 canvas->Scroll(std::max(0,canvas->GetViewStart().x-e.GetWheelRotation()/3),-1);
             else canvas->Scroll(-1,std::max(0,canvas->GetViewStart().y-e.GetWheelRotation()/3));
