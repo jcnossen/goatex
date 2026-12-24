@@ -251,43 +251,78 @@ static std::vector<Token> tokens(const std::string& s) {
         v.push_back({int(a),int(n),std::string_view(s).substr(a,n-a)});
     } return v;
 }
-// Align equal tokens on either side of edits. Remove common ends first; use
-// a bounded LCS table for the changed middle so large rewrites stay bounded.
-static std::vector<int> align(const std::vector<Token>& a,const std::vector<Token>& b) {
-    std::vector<int> map(a.size(),-1);
-    int start=0,ae=a.size(),be=b.size();
-    while(start<ae&&start<be&&a[start].text==b[start].text) {map[start]=start;++start;}
-    while(ae>start&&be>start&&a[ae-1].text==b[be-1].text) {--ae;map[ae]=--be;}
-    int n=ae-start,m=be-start;
-    if(!n||!m) return map;
-    if(size_t(n)*m>4000000) {
-        std::unordered_map<std::string_view,std::vector<int>> locations;
-        for(int j=start;j<be;++j) locations[b[j].text].push_back(j);
-        int next=start;
-        for(int i=start;i<ae;++i) {
-            auto& at=locations[a[i].text];auto it=std::lower_bound(at.begin(),at.end(),next);
-            if(it!=at.end()){map[i]=*it;next=*it+1;}
+// Myers' shortest edit path, as in the web preview. Bound the trace for
+// wholesale rewrites. A gap with no path in budget stays unmatched.
+static void matchRun(const std::vector<Token>& a,int i,int ae,const std::vector<Token>& b,int j,int be,
+                     std::vector<int>& matches) {
+    while(i<ae&&j<be&&a[i].text==b[j].text)matches[i++]=j++;
+    while(i<ae&&j<be&&a[ae-1].text==b[be-1].text)matches[--ae]=--be;
+    const int n=ae-i,m=be-j,limit=std::min(n+m,1024);
+    if(!n||!m||std::abs(n-m)>limit)return;
+    const int mid=limit+1;
+    std::vector<int> v(2*limit+3);
+    std::vector<std::vector<int>> trace;
+    for(int d=0;d<=limit;++d){
+        trace.emplace_back(v.begin()+mid-d-1,v.begin()+mid+d+2);
+        for(int k=-d;k<=d;k+=2){
+            const int z=mid+k;
+            int x=k==-d||(k!=d&&v[z-1]<v[z+1])?v[z+1]:v[z-1]+1;
+            int y=x-k;
+            while(x<n&&y<m&&a[i+x].text==b[j+y].text){++x;++y;}
+            v[z]=x;
+            if(x<n||y<m)continue;
+            for(int step=d;step>0;--step){
+                const auto& prev=trace[step];
+                int diag=x-y,at=step+1+diag;
+                bool down=diag==-step||(diag!=step&&prev[at-1]<prev[at+1]);
+                int px=prev[at+(down?1:-1)],py=px-(diag+(down?1:-1));
+                while(x>px&&y>py)matches[i+--x]=j+--y;
+                x=px;y=py;
+            }
+            return;
         }
-        return map;
     }
-    std::vector<int> d(size_t(n+1)*(m+1));
-    auto at=[&](int i,int j)->int&{return d[size_t(i)*(m+1)+j];};
-    for(int i=n-1;i>=0;--i)for(int j=m-1;j>=0;--j)
-        at(i,j)=a[start+i].text==b[start+j].text?1+at(i+1,j+1):std::max(at(i+1,j),at(i,j+1));
-    for(int i=0,j=0;i<n&&j<m;) {
-        if(a[start+i].text==b[start+j].text){map[start+i]=start+j;++i;++j;}
-        else if(at(i+1,j)>=at(i,j+1)) ++i; else ++j;
+}
+
+// Use unchanged source lines as anchors on long manuscripts. This keeps
+// distant edits independent and avoids a document-sized token diff on each key.
+static std::vector<Token> lineSpans(const std::vector<Token>& words,const std::string& text){
+    std::vector<Token> lines;
+    for(int i=0;i<int(words.size());){
+        int first=i++;
+        while(i<int(words.size())&&std::string_view(text).substr(words[i-1].end,
+              words[i].start-words[i-1].end).find('\n')==std::string_view::npos)++i;
+        lines.push_back({first,i,std::string_view(text).substr(words[first].start,
+                         words[i-1].end-words[first].start)});
     }
+    return lines;
+}
+static std::vector<int> align(const std::vector<Token>& a,const std::string& before,
+                              const std::vector<Token>& b,const std::string& after) {
+    std::vector<int> map(a.size(),-1);
+    int i=0,j=0;
+    if(size_t(a.size())*b.size()>4000000){
+        auto left=lineSpans(a,before),right=lineSpans(b,after);
+        std::vector<int> lines(left.size(),-1);
+        matchRun(left,0,int(left.size()),right,0,int(right.size()),lines);
+        for(size_t n=0;n<lines.size();++n)if(lines[n]>=0){
+            auto& x=left[n];auto& y=right[lines[n]];
+            matchRun(a,i,x.start,b,j,y.start,map);
+            i=x.start;j=y.start;
+            while(i<x.end)map[i++]=j++;
+        }
+    }
+    matchRun(a,i,int(a.size()),b,j,int(b.size()),map);
     return map;
 }
 Marks compareText(const std::string& before,const std::string& after,const std::string& working) {
     auto a=tokens(before),b=tokens(after);
-    auto matches=align(a,b);
+    auto matches=align(a,before,b,after);
     // The usual comparison is directly against the working tree. Only a
     // historical range needs a second alignment to today's page positions.
     const bool range=&after!=&working;
     auto c=range?tokens(working):std::vector<Token>{};
-    auto live=range?align(b,c):std::vector<int>{};
+    auto live=range?align(b,after,c,working):std::vector<int>{};
     auto position=[&](int j){return range?live[j]:j;};
     const auto& current=range?c:b;
     std::vector<bool> same(b.size(),false);

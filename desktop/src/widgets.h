@@ -119,12 +119,43 @@ struct Row {
 class List:public wxVListBox {
     bool gitList;
     std::function<void(int,bool)> pick;
+    int dragging=-1,drop=-1;
+    int textLeft()const{return 20+std::min(74,14*(lanes-1));}
+    int endpoint(bool end)const{
+        if(dragging==int(end)&&drop>=0)return drop;
+        return end?to:from;
+    }
+    wxRect badge(const wxRect& r,int row,bool end)const{
+        if(row!=endpoint(end))return {};
+        int left=r.x+textLeft();
+        if(end&&row==endpoint(false))left+=47;
+        return {left,r.y+23,end?29:43,19};
+    }
+    int handleAt(wxPoint p)const{
+        int i=VirtualHitTest(p.y);
+        if(i==wxNOT_FOUND)return -1;
+        auto r=GetItemRect(i);
+        for(int end:{0,1})if(badge(r,i,end).Contains(p))return end;
+        return -1;
+    }
+    void cancelDrag(){
+        if(dragging<0)return;
+        dragging=drop=-1;
+        if(HasCapture())ReleaseMouse();
+        SetCursor(wxNullCursor);Refresh();
+    }
+    wxColour background(int n)const{
+        if(!gitList)return selected==n?select:paper;
+        if(n==endpoint(false))return select;
+        if(n==endpoint(true))return wxColour(dark?"#17443f":"#d9f4ed");
+        return rows[n].bold?wxColour(dark?"#222f43":"#eff4fc"):paper;
+    }
     static wxColour laneColour(int lane){
         static const wxColour light[]={"#2866ce","#078473","#9951bf","#bf5a20","#bc4167","#587925"};
         static const wxColour night[]={"#80b3ff","#50d6be","#cf9cff","#ffad78","#ff91b3","#b2d880"};
         return (dark?night:light)[lane%6];
     }
-    int drawGraph(wxDC& dc,const wxRect& r,const Row& row,bool highlighted)const{
+    int drawGraph(wxDC& dc,const wxRect& r,const Row& row,const wxColour& bg)const{
         const auto& g=row.graph;
         const double pitch=std::min(14.,74./std::max(1,lanes-1));
         auto x=[&](int lane){return r.x+9+pitch*lane;};
@@ -144,10 +175,10 @@ class List:public wxVListBox {
             for(int i:g.outgoing)edge(i,bottom,mid,cx);
             auto colour=laneColour(g.lane);
             gc->SetPen(wxPen(colour,2));
-            gc->SetBrush(wxBrush(row.dot?colour:highlighted?select:paper));
+            gc->SetBrush(wxBrush(row.dot?colour:bg));
             gc->DrawEllipse(cx-4,mid-4,8,8);
         }
-        return int(x(lanes-1))+11;
+        return r.x+textLeft();
     }
     void OnDrawItem(wxDC& dc,const wxRect& r,size_t n) const override {
         const auto& row=rows[n];
@@ -172,7 +203,7 @@ class List:public wxVListBox {
         }
         int left=x;
         if(row.graph.lane>=0){
-            left=x=drawGraph(dc,r,row,selected==int(n)||otherSelected==int(n));
+            left=x=drawGraph(dc,r,row,background(int(n)));
             if(!row.branches.empty()){
                 dc.SetFont(font(12,true));
                 dc.SetTextForeground(laneColour(row.graph.lane));
@@ -180,28 +211,51 @@ class List:public wxVListBox {
                 dc.DrawText(name,x,y+1);
                 x+=dc.GetTextExtent(name).x+7;
             }
-            dc.SetFont(font(13));dc.SetTextForeground(ink);
+            dc.SetFont(font(13,row.bold||int(n)==drop));dc.SetTextForeground(ink);
         }
         dc.DrawText(wxControl::Ellipsize(row.title,dc,wxELLIPSIZE_END,std::max(5,r.GetRight()-x-4)),x,y);
         if(gitList) {
+            const int ruleStart=left;
+            for(bool end:{false,true}){
+                auto box=badge(r,int(n),end);
+                if(box.IsEmpty())continue;
+                dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush(endpointColor(end)));
+                dc.DrawRoundedRectangle(box,4);
+                dc.SetTextForeground(dark?paper:*wxWHITE);dc.SetFont(font(12,true));
+                dc.DrawLabel(end?"To":"From",box,wxALIGN_CENTER);
+                left=box.GetRight()+7;
+            }
             dc.SetFont(font(12));dc.SetTextForeground(muted);dc.DrawText(wxControl::Ellipsize(row.sub,dc,wxELLIPSIZE_END,std::max(5,r.GetRight()-left-4)),left,y+19);
-            dc.SetPen(wxPen(line));dc.DrawLine(left,r.GetBottom(),r.GetRight(),r.GetBottom());
+            dc.SetPen(wxPen(line));dc.DrawLine(ruleStart,r.GetBottom(),r.GetRight(),r.GetBottom());
         }
     }
     wxCoord OnMeasureItem(size_t n) const override{return gitList?50:rows[n].heading?31:27;}
     void OnDrawBackground(wxDC& dc,const wxRect& r,size_t n)const override{
-        dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush((selected==int(n)||otherSelected==int(n))?select:paper));dc.DrawRoundedRectangle(r,5);
+        dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush(background(int(n))));
+        if(gitList)dc.DrawRectangle(r);else dc.DrawRoundedRectangle(r,5);
     }
 public:
     std::vector<Row> rows;
-    int selected=-1,otherSelected=-1,lanes=0;
+    static wxColour endpointColor(bool end){
+        return end?wxColour(dark?"#62d9c2":"#087566"):wxColour(dark?"#90bbff":"#245ec7");
+    }
+    std::function<void(int,bool)> moveEndpoint;
+    int selected=-1,from=-1,to=-1,lanes=0;
     List(wxWindow* p,bool commits,std::function<void(int,bool)> cb):wxVListBox(p,wxID_ANY,wxDefaultPosition,wxDefaultSize,wxBORDER_NONE),
         gitList(commits),pick(std::move(cb)){
         SetBackgroundColour(paper);SetName(commits?"Commits":"Project files");
         if(gitList)Bind(wxEVT_MOTION,[this](wxMouseEvent& e){
+            if(dragging>=0){
+                int i=GetClientRect().Contains(e.GetPosition())?VirtualHitTest(e.GetY()):-1;
+                if(i!=drop){drop=i;Refresh();}
+                return;
+            }
             int i=VirtualHitTest(e.GetY());
             wxString tip;
-            if(i!=wxNOT_FOUND&&rows[i].graph.lane>=0){
+            int handle=handleAt(e.GetPosition());
+            SetCursor(handle>=0?wxCursor(wxCURSOR_SIZENS):wxNullCursor);
+            if(handle>=0)tip=handle?"Drag to change the end commit":"Drag to change the start commit";
+            else if(i!=wxNOT_FOUND&&rows[i].graph.lane>=0){
                 const auto& row=rows[i];
                 if(!row.branches.empty())tip=row.branches+"\n";
                 tip+=row.title+"\n"+row.sub+(row.dot?" · Local":" · Pushed");
@@ -209,7 +263,28 @@ public:
             if(tip!=GetToolTipText())SetToolTip(tip);
             e.Skip();
         });
-        Bind(wxEVT_LEFT_DOWN,[this](wxMouseEvent& e){int i=VirtualHitTest(e.GetY());if(i!=wxNOT_FOUND&&!rows[i].heading&&!rows[i].disabled){SetFocus();pick(i,e.ShiftDown());}});
+        Bind(wxEVT_LEFT_DOWN,[this](wxMouseEvent& e){
+            int i=VirtualHitTest(e.GetY());
+            if(i==wxNOT_FOUND||rows[i].heading||rows[i].disabled)return;
+            SetFocus();
+            if(gitList&&moveEndpoint&&(dragging=handleAt(e.GetPosition()))>=0){
+                SetToolTip("");CaptureMouse();return;
+            }
+            pick(i,e.ShiftDown());
+        });
+        if(gitList){
+            Bind(wxEVT_LEFT_UP,[this](wxMouseEvent& e){
+                if(dragging<0)return;
+                bool end=dragging==1;
+                int i=GetClientRect().Contains(e.GetPosition())?VirtualHitTest(e.GetY()):-1;
+                cancelDrag();
+                if(i>=0&&i!=(end?to:from))moveEndpoint(i,end);
+            });
+            Bind(wxEVT_MOUSE_CAPTURE_LOST,[this](wxMouseCaptureLostEvent&){cancelDrag();});
+            Bind(wxEVT_CHAR_HOOK,[this](wxKeyEvent& e){
+                if(dragging>=0&&e.GetKeyCode()==WXK_ESCAPE)cancelDrag();else e.Skip();
+            });
+        }
         Bind(wxEVT_KEY_DOWN,[this](wxKeyEvent& e){
             int dir=e.GetKeyCode()==WXK_DOWN?1:e.GetKeyCode()==WXK_UP?-1:0;
             if(!dir){e.Skip();return;}
@@ -217,6 +292,6 @@ public:
                 if(!rows[i].heading&&!rows[i].disabled){pick(i,e.ShiftDown());ScrollToRow(i);break;}
         });
     }
-    void update(std::vector<Row> data,int sel){rows=std::move(data);selected=sel;SetItemCount(rows.size());Refresh();}
+    void update(std::vector<Row> data,int sel){cancelDrag();rows=std::move(data);selected=sel;SetItemCount(rows.size());Refresh();}
 };
 }

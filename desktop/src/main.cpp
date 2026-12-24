@@ -280,7 +280,7 @@ private:
     Button *latexButton,*docButton,*splitButton,*marksButton,*gitButton,*commitButton,*branchButton,*push,*pull,*pdf,*baseButton,*figureButton;
     Button* referenceButton;
     Button *compareFrom,*compareTo,*resetComparison;
-    wxStaticText* compareHint;
+    wxStaticText *compareHint,*fromLabel,*toLabel;
     wxBoxSizer* body;
     wxWindow* rightRule;
     std::vector<wxString> names;
@@ -384,13 +384,26 @@ private:
         auto endpoints=new wxBoxSizer(wxHORIZONTAL);
         compareFrom=new Button(right,"HEAD",94,[this]{safely([&]{chooseRevision(false);});});
         compareTo=new Button(right,"Working copy",119,[this]{safely([&]{chooseRevision(true);});});
-        endpoints->Add(compareFrom,1);
-        endpoints->Add(text(right,utf("→"),15,true,muted),0,wxALIGN_CENTER_VERTICAL|wxLEFT|wxRIGHT,6);
-        endpoints->Add(compareTo,0);
+        auto endpoint=[&](Button* button,bool end){
+            auto column=new wxBoxSizer(wxVERTICAL);
+            auto label=text(right,end?"To":"From",12,true,List::endpointColor(end));
+            column->Add(label,0,wxBOTTOM,3);
+            column->Add(button,0,wxEXPAND);
+            endpoints->Add(column,end?0:1);
+            return label;
+        };
+        fromLabel=endpoint(compareFrom,false);
+        endpoints->Add(text(right,utf("→"),15,true,muted),0,wxALIGN_BOTTOM|wxLEFT|wxRIGHT|wxBOTTOM,6);
+        toLabel=endpoint(compareTo,true);
         s->Add(endpoints,0,wxEXPAND|wxLEFT|wxRIGHT,12);
         compareHint=text(right,"",12,false,muted);
         s->Add(compareHint,0,wxALL,10);
         history=new List(right,true,[this](int n,bool range){safely([&]{pickCommit(n,range);});});
+        history->moveEndpoint=[this](int n,bool end){safely([&]{
+            if(!project||size_t(n)>=project->history.graph.size())return;
+            auto hash=project->history.graph[n].hash;
+            selectComparison(end?baseRev:hash,end?hash:endRev);
+        });};
         history->Bind(wxEVT_CONTEXT_MENU,[this](wxContextMenuEvent& e){safely([&]{commitMenu(e);});});
         s->Add(history,1,wxEXPAND|wxLEFT|wxRIGHT,12);
     }
@@ -398,6 +411,8 @@ private:
         bool next=theme=="Night"||theme=="Dark"||(theme=="System"&&systemDark());
         if(!force&&next==ui::dark)return;
         themeWindow(this,next);
+        fromLabel->SetForegroundColour(List::endpointColor(false));
+        toLabel->SetForegroundColour(List::endpointColor(true));
         styleSource();
         if(commentCard){commentCard->refresh();markSource();}
         Refresh();
@@ -645,22 +660,33 @@ private:
         commitButton->Enable(!h.changes.empty());push->Enable(h.remote);pull->Enable(h.remote);
         showComparisonStatus();
         std::vector<Row> rows;
-        int from=-1,to=-1;
-        const auto start=baseRev.empty()?head():baseRev;
-        GitGraph graph;
         const auto checkedOut=head();
+        const auto start=baseRev.empty()?checkedOut:baseRev;
+        const auto finish=endRev.empty()?checkedOut:endRev;
+        // Git emits children before their parents. Propagate both endpoints
+        // backwards so unrelated branches and shared ancestors stay unmarked.
+        std::map<std::string,int> ancestry;
+        ancestry[start]|=1;ancestry[finish]|=2;
+        auto visible=[&](const std::string& id){
+            return std::any_of(h.graph.begin(),h.graph.end(),[&](const Commit& c){return c.hash==id;});
+        };
+        bool range=visible(start)&&visible(finish);
+        GitGraph graph;
+        int from=-1,to=-1;
         for(const auto& c:h.graph){
-            std::string role;
-            if(c.hash==start){from=int(rows.size());role="From · ";}
-            if(c.hash==endRev){to=int(rows.size());role=from==to?"From / To · ":"To · ";}
-            if(c.hash==checkedOut)role+="HEAD · ";
-            rows.push_back({utf(c.subject),utf(role+c.shortId+" · "+c.author+" · "+c.age),false,true,false,c.local});
+            int sides=ancestry[c.hash];
+            for(const auto& parent:c.parents)ancestry[parent]|=sides;
+            if(c.hash==start)from=int(rows.size());
+            if(c.hash==endRev)to=int(rows.size());
+            bool marked=c.hash==start||c.hash==endRev||(range&&(sides==1||sides==2));
+            auto info=(c.hash==checkedOut?"HEAD · ":"")+c.shortId+" · "+c.author+" · "+c.age;
+            rows.push_back({utf(c.subject),utf(info),false,marked,false,c.local});
             rows.back().graph=graph.add(c.hash,c.parents);
             rows.back().branches=utf(c.branches);
         }
         history->lanes=graph.width();
         if(rows.empty())rows.push_back({"No commits yet.","",false,false,true});
-        history->otherSelected=to>=0?from:-1;
+        history->from=from;history->to=to;
         history->update(std::move(rows),to>=0?to:from);right->Layout();root->Layout();
     }
     std::string oldFile(const std::string& rev,const fs::path& f){
@@ -687,7 +713,7 @@ private:
         compareFrom->on(!baseRev.empty());compareTo->on(!endRev.empty());
         resetComparison->Enable(customComparison());
         compareHint->SetLabel(!showMarks?"Highlights off":!available?"No commits to compare":
-                              "Click to set start. Shift-click to set end.");
+                              "Drag From or To. Shift-click sets To.");
         if(banner){baseButton->SetLabel(utf(from+" → "+to+"  ×"));baseButton->on(true);}
     }
     void chooseRevision(bool end){

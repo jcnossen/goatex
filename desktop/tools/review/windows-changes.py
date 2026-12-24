@@ -35,6 +35,14 @@ def timeline_menu(ed, commits, row, action):
     until(lambda: not u.IsWindowVisible(menu))
 
 
+def drag_badge(commits, start, end, x=32):
+    down = (50*start+32) << 16 | x
+    up = (50*end+32) << 16 | x
+    u.SendMessageW(commits, 0x201, 1, down)
+    u.SendMessageW(commits, 0x200, 1, up)
+    u.SendMessageW(commits, 0x202, 0, up)
+
+
 def check_graph():
     with gui.opened(git_project=True, preferences="theme=Light\n") as ed:
         until(lambda: all(endpoints(ed, "HEAD", "Working copy")))
@@ -82,14 +90,14 @@ def check_graph():
         print("PASS merge lines, remote branch, cross-branch comparison and unchanged checkout", flush=True)
 
 
-def choose_endpoint(ed, button, shortcut, expected):
+def choose_endpoint(ed, button, shortcut, expected, minimum=5):
     # Let the native popup run its own event loop.
     assert u.PostMessageW(button, 0x202, 0, (5 << 16) | 5)
     menu = until(lambda: next((h for h, cls, _ in windows(desk=gui.desktop)
                                if cls == "#32768" and u.IsWindowVisible(h)), None))
     handle = u.SendMessageW(menu, 0x01E1, 0, 0)
     labels = views.menu_labels(handle)
-    assert labels[0] == expected and len(labels) >= 5, labels
+    assert labels[0] == expected and len(labels) >= minimum, labels
     views.choose(menu, shortcut)
     until(lambda: not u.IsWindowVisible(menu))
 
@@ -134,6 +142,28 @@ def deleted(ed, sample):
     return background > 45 and strike > 12
 
 
+def check_long_document():
+    # Repeated words and distant edits used to send the greedy token matcher
+    # past the unchanged middle. Keep the fixture on two visible pages.
+    padding = "\\iffalse\n" + "old word and repeated text.\n"*900 + "\\fi\n"
+    body = "The old tree.\\par\nUnchanged measurements.\\par\n" + padding + "The east bank."
+    work = gui.document(body.replace("old tree", "green tree").replace("east bank", "west bank"))
+    with gui.opened(body, git_project=True, working_files={"main.tex": work}) as ed:
+        commits = max((h for h, _, title in windows(parent=ed.frame) if title == "wxVListBox"),
+                      key=lambda h: dimensions(h)[0])
+        head = git(ed, "rev-parse", "HEAD")[:7]
+        with latency.capture(ed) as sample:
+            until(lambda: green(ed, sample, "green"))
+            timeline_menu(ed, commits, 0, "from")
+            until(lambda: all(endpoints(ed, head, "Working copy")))
+            choose_endpoint(ed, endpoints(ed, head, "Working copy")[1], "w", "Working copy", 3)
+            assert green(ed, sample, "green") and green(ed, sample, "west")
+            for word in ("tree", "Unchanged", "measurements", "bank"):
+                assert not green(ed, sample, word), word
+            grab(ed.frame, gui.output / "long-comparison.png")
+        print("PASS distant edits and top commit vs working copy", flush=True)
+
+
 def check_changes():
     body = r"Meadow near the old willow.\par \input{notes}"
     work = gui.document(body.replace("old willow", "green hills"))
@@ -175,6 +205,16 @@ def check_changes():
             assert green(ed, sample, "reeds")
             timeline_menu(ed, commits, 0, None)
             assert all(endpoints(ed, a, b)) and green(ed, sample, "reeds")
+            drag_badge(commits, 1, 0)
+            until(lambda: all(endpoints(ed, a, c)) and green(ed, sample, "green"))
+            grab(ed.frame, gui.output / "marked-range.png")
+            drag_badge(commits, 2, 1)
+            until(lambda: all(endpoints(ed, b, c)) and not green(ed, sample, "reeds"))
+            drag_badge(commits, 1, 0)
+            until(lambda: all(endpoints(ed, c, c)) and not green(ed, sample, "green"))
+            drag_badge(commits, 0, 1, x=76)
+            until(lambda: all(endpoints(ed, c, b)) and deleted(ed, sample))
+            print("PASS dragging From and To, including coincident and reversed endpoints", flush=True)
             click(views.named(ed, "Reset"))
             until(lambda: all(endpoints(ed, "HEAD", "Working copy")) and not green(ed, sample, "reeds"))
             print("PASS timeline right-click in either order, highlights, cancel and reset", flush=True)
@@ -297,6 +337,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("build/review"))
     args = parser.parse_args()
     gui.initialize(args.bin, args.out)
+    gui.case = "long"
+    check_long_document()
     gui.case = "graph"
     check_graph()
     gui.case = "virtual-font"
