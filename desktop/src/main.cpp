@@ -86,7 +86,7 @@ struct NaturalLess {
 enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, DiskTimer, CaretTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment,
     ResidentExit, ResidentLine,
     CmdClone, CmdExport, CmdClose, CmdUpdates, CmdWebsite, CmdLatexView, CmdDocView, CmdSplitView, CmdShowComments, CmdShowGit, CmdShowChanges,
-    CmdShowDeleted, CmdThemeSystem, CmdThemeLight, CmdThemeDark, CmdJumpToDocument, CmdSelectWord, CmdSelectParagraph,
+    CmdShowDeleted, CmdThemeSystem, CmdThemeLight, CmdThemeDark, CmdThemeNight, CmdJumpToDocument, CmdSelectWord, CmdSelectParagraph,
     IdleTimer, CmdRecent=wxID_HIGHEST+500 };
 #ifndef GOATEX_VERSION
 #define GOATEX_VERSION "dev"
@@ -127,6 +127,10 @@ class Frame:public wxFrame {
     // An in-flight run may have replaced only the first few sheets. Each
     // page needs to know which queued source edits it already incorporates.
     std::vector<size_t> pageChanges;
+    struct Prediction {size_t n;unsigned revision;Page page;wxRect2DDouble damage;};
+    std::optional<Prediction> predicted;
+    bool predicting(size_t n) const {return predicted&&predicted->revision==revision&&predicted->n==n;}
+    const Page& displayPage(size_t n) const {return predicting(n)?predicted->page:pages[n];}
     size_t published=0;
     wxTimer pageTimer{this};
     std::vector<Sheet> sheets;
@@ -144,7 +148,7 @@ class Frame:public wxFrame {
     // The edit the next preview pass answers first (the resident engine sends its paragraph's lines
     // as soon as TeX broke them, and keeps a checkpoint at the paragraph's start): its file, the
     // first byte changed, the paragraph's start (paraHint). file empty: none.
-    struct ParaEdit{fs::path file;size_t at=0,hint=0;long id=0;} paraEdit;
+    struct ParaEdit{fs::path file;size_t at=0,hint=0;unsigned id=0;} paraEdit;
     bool flushQueued=false;
     // The resident engine's last preview pass, to start the next one as it (startPass)
     struct LastResident{fs::path entry;std::vector<wxString> args;wxExecuteEnv env;bool fastPass;};
@@ -168,6 +172,7 @@ private:
     double ratio=.5;
     double zoomPercent=100,gestureStart=100;
     double zoomRemainderX=0,zoomRemainderY=0;
+    int wheelRemainderX=0,wheelRemainderY=0;
     wxTimer zoomTimer{this};
     wxChoice* zoomChoice;
     unsigned revision=0,runRevision=0;
@@ -339,7 +344,7 @@ private:
         commentsButton=new Button(ribbon,"Comments",118,[this]{showComments(!commentsShown);});
         commentsButton->SetToolTip("Show comments. Ctrl+Alt+M adds a comment to the selection.");
         auto themes=new Button(ribbon,"Theme",62,[this]{chooseTheme();});
-        themes->SetToolTip("Colours: Auto (as the system), Light or Dark");
+        themes->SetToolTip("Choose Auto, Light, Dark or Night (dark pages)");
         gitButton=new Button(ribbon,"Git",40,[this]{
             gitShown=!gitShown;settings.Write("git",gitShown);layout();
         });
@@ -370,7 +375,7 @@ private:
         s->Add(history,1,wxEXPAND|wxLEFT|wxRIGHT,12);
     }
     void applyTheme(bool force=false){
-        bool next=theme=="Dark"||(theme=="System"&&systemDark());
+        bool next=theme=="Night"||theme=="Dark"||(theme=="System"&&systemDark());
         if(!force&&next==ui::dark)return;
         themeWindow(this,next);
         styleSource();
@@ -380,11 +385,11 @@ private:
     void chooseTheme(){
         wxMenu menu;
         // "System" is the stored name of Auto.
-        const wxString modes[]={"System","Light","Dark"},names[]={"Auto (as the system)","Light","Dark"};
-        for(int i=0;i<3;++i)menu.AppendRadioItem(2000+i,names[i])->Check(theme==modes[i]);
+        const wxString modes[]={"System","Light","Dark","Night"},names[]={"Auto (as the system)","Light","Dark","Night (dark pages)"};
+        for(int i=0;i<4;++i)menu.AppendRadioItem(2000+i,names[i])->Check(theme==modes[i]);
         int id=GetPopupMenuSelectionFromUser(menu);
-        if(id<2000||id>=2003)return;
-        theme=modes[id-2000];settings.Write("theme",theme);settings.Flush();applyTheme(true);
+        if(id<2000||id>=2004)return;
+        setTheme(modes[id-2000]);
     }
     void styleSource(){
         auto f=font(13,false,true);
@@ -807,13 +812,13 @@ private:
     // Page n's comments: each line of commented text, and the markers beside them (sheet pixels).
     std::vector<PagePin> pageComments(size_t n,double k,double width,std::vector<CommentMark>* lines=nullptr){
         std::vector<CommentMark> marks;
-        const auto& page=pages[n];
+        const auto& page=displayPage(n);
         auto add=[&](const std::string& id,int a,int b,bool active,bool resolved,bool draft,int count){
             CommentMark m{id,{},active,resolved,draft,count};
             std::map<int,PageBox> rows;
             for(const auto& i:page.items){
                 if(i.source.file!=file||!i.character())continue;
-                auto span=liveSpan(i.source,pageChanges[n]);
+                auto span=predicting(n)?i.source:liveSpan(i.source,pageChanges[n]);
                 int s=span.offset,e=s+std::max(1,span.length);
                 if(b>a?(e<=a||s>=b):(s>a||e<a))continue;
                 auto font=page.fonts.find(i.font);if(font==page.fonts.end())continue;
@@ -833,6 +838,7 @@ private:
                 if(t.file==file)add(t.id,t.from,t.to,t.id==commentCard->activeId(),t.resolved,false,1+int(t.replies.size()));
             if(commentCard->composing()&&commentCard->draft()->file==file)add({},commentCard->draft()->from,commentCard->draft()->to,true,false,true,0);
         }
+        if(marks.empty())return {};
         double right=0;
         for(const auto& i:page.items)if(i.kind=='c'||i.kind=='C')right=std::max(right,i.x+painter->advance(page,i));
         double left=std::min(width-26,std::max(4.,right*k+8));
@@ -1203,6 +1209,7 @@ private:
         viewMenu->AppendSeparator();
         auto themes=new wxMenu;
         themes->AppendRadioItem(CmdThemeSystem,"&System");themes->AppendRadioItem(CmdThemeLight,"&Light");themes->AppendRadioItem(CmdThemeDark,"&Dark");
+        themes->AppendRadioItem(CmdThemeNight,"&Night (dark pages)");
         viewMenu->AppendSubMenu(themes,"&Theme");
         bar->Append(viewMenu,"&View");
         auto preferencesMenu=new wxMenu;
@@ -1238,6 +1245,7 @@ private:
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("System");},CmdThemeSystem);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Light");},CmdThemeLight);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Dark");},CmdThemeDark);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Night");},CmdThemeNight);
         Bind(wxEVT_MENU,[this](wxCommandEvent& e){
             settings.Write("latexDoubleClick",e.GetId()==CmdSelectWord?"word":e.GetId()==CmdSelectParagraph?"paragraph":"document");
             settings.Flush();
@@ -1261,7 +1269,7 @@ private:
         bar->Enable(CmdShowChanges,hasGit&&pv);bar->Check(CmdShowChanges,showMarks);
         bar->Enable(CmdShowDeleted,hasGit&&pv);bar->Check(CmdShowDeleted,showDeleted&&showMarks);
         bar->Enable(CmdShowGit,hasGit);bar->Check(CmdShowGit,gitShown&&!commentsShown);
-        bar->Check(theme=="Dark"?CmdThemeDark:theme=="Light"?CmdThemeLight:CmdThemeSystem,true);
+        bar->Check(theme=="Night"?CmdThemeNight:theme=="Dark"?CmdThemeDark:theme=="Light"?CmdThemeLight:CmdThemeSystem,true);
     }
     void about(){
         wxDialog dialog(this,wxID_ANY,"About GOATeX");
@@ -1309,7 +1317,7 @@ private:
         stopPreamble();stopResident();mirrorEntry={};
         opening=false;
         previewPass={};exportPass={};
-        pendingChanges.clear();
+        pendingChanges.clear();predicted.reset();
         releaseDocuments();figures.clear();editedSources.clear();deletions.clear();
         project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();queuedSources.clear();formatMemo.ok=false;caret.reset();painter=std::make_unique<Painter>();
         baseRev=endRev=rangeAnchor="";dirty=false;valid=false;pageFocus=false;++revision;message->reset();note("");report("");
@@ -1634,18 +1642,28 @@ private:
         }
         mapPrintedAccents(result);
         size_t count=published+result.size();
+        bool geometry=count>pages.size(),onScreen=false;
+        const int viewTop=canvas->GetViewStart().y,viewBottom=viewTop+canvas->GetClientSize().y;
         if(count>pages.size()){
             pages.resize(count);pageKeys.resize(count);pageChanges.resize(count);
         }
         pageLines.resize(pages.size());
         for(size_t i=0;i<result.size();++i,++published){
+            if(published>=sheets.size()||(!kept[i]&&(pages[published].width!=result[i].width||
+               pages[published].height!=result[i].height)))geometry=true;
+            else if((!kept[i]||currentPredictionForPass(published))&&sheets[published].y<viewBottom&&
+                    sheets[published].y+sheets[published].h>viewTop)onScreen=true;
+            if(currentPredictionForPass(published))predicted.reset();
             if(!kept[i])pages[published]=std::move(result[i]);
             pageKeys[published]=std::move(keys[i]);pageLines[published]=std::move(texts[i]);
             pageChanges[published]=runChangeCount;
         }
-        stopsReady=false;
+        if(loaded||geometry)stopsReady=false;
         // (on screen now: the rest of the pass -- its other pages, its end -- comes after)
-        if(!final){arrangePages();if(loaded&&residentPass)canvas->Update();}
+        if(!final&&(geometry||onScreen)){
+            if(geometry)arrangePages();else canvas->Refresh(false);
+            if(loaded&&residentPass)canvas->Update();
+        }
         // (the formula's card or editor follows the formula as the new page shows it)
         if(activeElement&&elementInk()){
             if(elementHint->IsShown())elementHint->Move(elementBoxAt(elementHint->GetSize(),elementHint->GetPosition()));
@@ -1800,8 +1818,39 @@ private:
         dc.SetFont(font(16,true));dc.SetTextForeground(muted);
         dc.DrawLabel(what+wxString::FromUTF8("\u2026"),wxRect(sheet.x,sheet.y+h/12,w,2*row+20),wxALIGN_CENTER);
     }
+    // Keep an input frame local to the changed lines. In particular, avoid a
+    // buffered copy of the entire viewport on each WM_CHAR. A scroll, expose
+    // or other pending invalidation still takes the ordinary paint path.
+    bool echoing=false;
+    wxRect echoRect() const {
+        const auto& box=sheets[predicted->n];
+        auto rect=Painter::bandRect(predicted->page,predicted->damage,box.scale);
+        rect.Offset(int(box.x),int(box.y));
+        rect.Offset(-canvas->GetViewStart());
+        return rect;
+    }
+    bool paintEcho(){
+        const auto rect=echoRect();
+        if(!rect.Contains(canvas->GetUpdateRegion().GetBox()))return false;
+        const auto n=predicted->n;
+        const auto scale=sheets[n].scale;
+        auto band=painter->predictionBitmap(predicted->page,predicted->damage,scale);
+        if(!band.IsOk())return false;
+        wxMemoryDC mem(band);
+        std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(mem));
+        if(!gc)return false;
+        auto origin=Painter::bandRect(predicted->page,predicted->damage,scale);
+        gc->Translate(-origin.x,-origin.y);
+        gc->Scale(scale,scale);
+        drawMarks(*gc,n,scale);
+        gc.reset();
+        wxPaintDC dc(canvas);
+        dc.Blit(rect.x,rect.y,rect.width,rect.height,&mem,0,0);
+        return true;
+    }
     void paint(wxPaintEvent&){
         caretTimer.Stop();
+        if(echoing&&predicted&&predicting(predicted->n)&&paintEcho())return;
         pins.clear();commentBoxes.clear();
         wxAutoBufferedPaintDC dc(canvas);dc.SetBackground(wxBrush(desk));dc.Clear();
         if(pages.empty()){
@@ -1812,7 +1861,7 @@ private:
         canvas->PrepareDC(dc);
         wxStopWatch painting;
         if(!painter)return;
-        if(pageFocus && valid)prepareStops();
+        painter->setNight(theme=="Night");
         int top=canvas->GetViewStart().y,bottom=top+canvas->GetClientSize().y;
         auto shown=[&](const Sheet& box){return !(box.y+box.h+box.extra<top||box.y>bottom);};
         // The shadows (rings round each sheet, as the three stacked page-sized fills they were:
@@ -1836,6 +1885,7 @@ private:
         std::vector<char> blitted(sheets.size(),0);
         // Like the web preview, reuse the last page during a pinch. A new scale
         // only needs a sharp raster once the stream of wheel/gesture events stops.
+        bool echoed=false;
         const bool zooming=zoomTimer.IsRunning();
         if(density==1||zooming)for(size_t n=0;n<sheets.size();++n){
             const auto& box=sheets[n];
@@ -1852,15 +1902,23 @@ private:
             }
             if(!blitted[n]&&density==1)if(auto* image=painter->sheet(pages[n],project->mirror,pageKeys[n],box.scale,n)){
                 dc.DrawBitmap(*image,int(box.x),int(box.y));blitted[n]=1;
+                if(predicting(n)){
+                    auto band=painter->predictionBitmap(predicted->page,predicted->damage,box.scale);
+                    if(band.IsOk()){
+                        auto b=Painter::bandRect(predicted->page,predicted->damage,box.scale);
+                        dc.DrawBitmap(band,int(box.x)+b.x,int(box.y)+b.y);echoed=true;
+                    }
+                }
             }
         }
         std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));if(!gc)return;
         for(size_t n=0;n<sheets.size();++n){
             auto& box=sheets[n];if(!shown(box))continue;
-            if(!blitted[n]){gc->SetPen(*wxTRANSPARENT_PEN);gc->SetBrush(*wxWHITE_BRUSH);gc->DrawRectangle(box.x,box.y,box.w,box.h);}
+            if(!blitted[n]){gc->SetPen(*wxTRANSPARENT_PEN);gc->SetBrush(wxBrush(Painter::paperColor(theme=="Night")));gc->DrawRectangle(box.x,box.y,box.w,box.h);}
             gc->PushState();gc->Translate(box.x,box.y);
             if(!blitted[n])painter->drawSheet(*gc,pages[n],project->mirror,pageKeys[n],box.scale,density,n);
             gc->Scale(box.scale,box.scale);
+            if(!echoed&&predicting(n))painter->drawPrediction(*gc,predicted->page,project->mirror,predicted->damage);
             drawComments(*gc,n,box);
             drawMarks(*gc,n,box.scale);
             if(int(n)==elementPage)if(auto ink=elementInk()){
@@ -1869,7 +1927,7 @@ private:
                 gc->DrawRoundedRectangle(ink->m_x-d,ink->m_y-d,ink->m_width+2*d,ink->m_height+2*d,4/box.scale);
             }
             drawFlash(*gc,n,box.scale);
-            if(pageFocus && valid && !editingElement && source->GetSelectionStart()==source->GetSelectionEnd()){
+            if(pageFocus && stopsReady && !editingElement && source->GetSelectionStart()==source->GetSelectionEnd()){
                 const auto* stop=generatedPosition?&*generatedPosition:stopAt(source->GetCurrentPos());
                 if(stop&&stop->page==n)drawCaret(*gc,stop->x,stop->y,stop->height,box.scale);
             }
@@ -1922,7 +1980,7 @@ private:
     }
     void drawCaret(wxGraphicsContext& gc,double x,double baseline,double height,double k){
         const double width=1.3/k;
-        gc.SetPen(*wxTRANSPARENT_PEN);gc.SetBrush(*wxBLACK_BRUSH);
+        gc.SetPen(*wxTRANSPARENT_PEN);gc.SetBrush(theme=="Night"?*wxWHITE_BRUSH:*wxBLACK_BRUSH);
         gc.DrawRectangle(x-width/2,baseline-height*.8,width,height);
     }
     struct DeletedNote {
@@ -1999,25 +2057,28 @@ private:
     void drawDeletions(wxGraphicsContext& gc,size_t n,double k){
         auto found=deletions.find(n);if(found==deletions.end())return;
         gc.PushState();gc.Scale(1/k,1/k);
-        gc.SetFont(font(12),wxColour("#873938"));gc.SetPen(*wxTRANSPARENT_PEN);
+        const bool night=theme=="Night";
+        gc.SetFont(font(12),wxColour(night?"#ffc3c1":"#873938"));gc.SetPen(*wxTRANSPARENT_PEN);
         for(auto& note:found->second){
             gc.SetBrush(wxBrush(wxColour("#c46059")));
             gc.DrawRectangle(note.x*k-1,(note.y-note.size*.8)*k,2,note.size*k);
             for(auto& [pt,line]:note.lines){
                 double w,h;gc.GetTextExtent(line,&w,&h);
-                gc.SetBrush(wxBrush(wxColour("#fce5e4")));
+                gc.SetBrush(wxBrush(wxColour(night?"#502e35":"#fce5e4")));
                 gc.DrawRoundedRectangle(pt.x-2,pt.y,w+4,h,2);
                 gc.DrawText(line,pt.x,pt.y);
-                gc.SetBrush(wxBrush(wxColour("#aa4641")));
+                gc.SetBrush(wxBrush(wxColour(night?"#ff9895":"#aa4641")));
                 gc.DrawRectangle(pt.x,pt.y+std::round(h*.56),w,1);
             }
         }
         gc.PopState();
     }
     void drawMarks(wxGraphicsContext& gc,size_t n,double k){
-        const auto& page=pages[n];
+        const auto& page=displayPage(n);
         bool hasCaret=caret&&pageFocus;int pos=source->GetCurrentPos(),a=source->GetSelectionStart(),b=source->GetSelectionEnd();
-        if((!hasCaret||(a==b&&valid))&&(!showMarks||marks.empty()))return;
+        if((!hasCaret||(a==b&&stopsReady))&&(!showMarks||marks.empty()))return;
+        const bool locate=hasCaret&&!stopsReady&&!editingElement&&a==b;
+        std::optional<Stop> cursor;
         gc.SetPen(*wxTRANSPARENT_PEN);
         double left=0,right=0,base=0,height=0;
         auto fill=[&]{
@@ -2027,25 +2088,34 @@ private:
             }
             left=right=0;
         };
+        auto m=marks.end();
+        const auto active=showMarks?marks.find(file):marks.end();
         for(size_t index=0;index<page.items.size();++index){
             const auto& i=page.items[index];
             if(i.source.file.empty()||!i.character())continue;
             auto f=page.fonts.find(i.font);if(f==page.fonts.end())continue;
-            double size=f->second.size;int off=liveSpan(i.source,pageChanges[n]).offset;
-            auto m=marks.find(i.source.file);
+            double size=f->second.size;int off=predicting(n)||pageChanges[n]==pendingChanges.size()?
+                i.source.offset:liveSpan(i.source,pageChanges[n]).offset;
+            const bool local=i.source.file.native()==file.native();
+            if(local)m=active;
+            else if(showMarks&&(m==marks.end()||m->first.native()!=i.source.file.native()))m=marks.find(i.source.file);
             if(showMarks&&m!=marks.end()&&m->second.addition(off)){
                 if(i.y!=base||size!=height||i.x<left||i.x>right+size*.7)fill();
                 if(right==left){left=i.x;base=i.y;height=size;}
                 right=std::max(right,i.x+painter->advance(page,i));
             }else fill();
-            if(hasCaret&&i.source.file==file){
+            if(hasCaret&&local){
                 if(a<b&&off>=a&&off<b){
                     auto [left,right]=painter->caretEdges(page,index);
                     gc.SetBrush(wxBrush(wxColour(47,111,235,65)));gc.DrawRectangle(left,i.y-size*.8,right-left,size);
-                }else if(a==b&&off==pos&&!valid)drawCaret(gc,painter->caretEdges(page,index).first,i.y,size,k);
+                }else if(locate&&(!cursor||cursor->offset!=pos)){
+                    if(off==pos)cursor=Stop{pos,n,painter->caretEdges(page,index).first,i.y,size};
+                    else if(off+i.source.length==pos)cursor=Stop{off,n,painter->caretEdges(page,index).second,i.y,size};
+                }
             }
         }
         fill();
+        if(cursor)drawCaret(gc,cursor->x,cursor->y,cursor->height,k);
         if(showMarks&&showDeleted)drawDeletions(gc,n,k);
     }
     std::optional<PageHit> mapped(const wxPoint& pt){
@@ -2053,8 +2123,8 @@ private:
         for(size_t n=0;n<sheets.size();++n){
             auto& b=sheets[n];
             if(y<b.y||y>b.y+b.h||x<b.x||x>b.x+b.w)continue;
-            auto hit=painter->hit(pages[n],(x-b.x)/b.scale,(y-b.y)/b.scale);
-            if(hit)hit->glyph=liveSpan(hit->glyph,pageChanges[n]);
+            auto hit=painter->hit(displayPage(n),(x-b.x)/b.scale,(y-b.y)/b.scale);
+            if(hit&&!predicting(n))hit->glyph=liveSpan(hit->glyph,pageChanges[n]);
             return hit;
         }
         return {};
@@ -2592,7 +2662,7 @@ void closePicker(){
     }
     // A box's card: rounded, a soft shadow; the editor's border in the accent colour.
     void paintCard(wxAutoBufferedPaintDC& dc,wxSize s,bool focused){
-        dc.SetBackground(*wxWHITE_BRUSH);dc.Clear();   // (the page under its corners)
+        dc.SetBackground(wxBrush(Painter::paperColor(theme=="Night")));dc.Clear();
         std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));if(!gc)return;
         gc->SetBrush(*wxTRANSPARENT_BRUSH);
         for(int d=3;d>=1;--d){gc->SetPen(wxPen(wxColour(0,0,0,10*(4-d))));gc->DrawRoundedRectangle(d-.5,d+.5,s.x-2.*d,s.y-2.*d,7);}
@@ -2614,7 +2684,7 @@ void closePicker(){
     // a reference's search, a formula's editor).
     void paintInputFrame(){
         wxAutoBufferedPaintDC dc(inputClip);auto s=inputClip->GetClientSize();
-        if(s.x<8||s.y<8){dc.SetBackground(*wxWHITE_BRUSH);dc.Clear();return;}
+        if(s.x<8||s.y<8){dc.SetBackground(wxBrush(Painter::paperColor(theme=="Night")));dc.Clear();return;}
         paintCard(dc,s,editingElement&&!refs.search->IsShown());
     }
     void layoutFormulaEditor(bool place){
@@ -2690,6 +2760,7 @@ void closePicker(){
         endGesture();source->GotoPos(target);hideElement();ime->SetFocus();canvas->Refresh(false);
     }
     void typeOnPage(const wxString& value){
+        trace("type");
         if(generated){generatedFeedback();return;}
         undoList.reset();
         hideElement();
@@ -2717,15 +2788,57 @@ void closePicker(){
         }
         applyEdit(edit);
     }
+    bool currentPredictionForPass(size_t n) const{
+        return predicting(n)&&revision==runRevision;
+    }
+    bool predictEdit(const Edit& edit){
+        if(!pageFocus||!painter||pages.empty()||edit.b-edit.a>1||edit.insert.size()>32||
+           edit.caret!=edit.a+int(edit.insert.size())||
+           (edit.insert.empty()&&edit.a==edit.b))return false;
+        if(!std::all_of(edit.insert.begin(),edit.insert.end(),[](unsigned char c){
+            return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
+                std::string_view(" ,.!?:;()-/").find(c)!=std::string_view::npos;
+        }))return false;
+        if(predicted&&predicted->revision==revision)
+            return painter->predict(predicted->page,file,edit.a,edit.b,edit.insert,predicted->damage);
+        const int top=canvas->GetViewStart().y,bottom=top+canvas->GetClientSize().y;
+        for(size_t n=0;n<sheets.size();++n){
+            const auto& sheet=sheets[n];
+            if(sheet.y>bottom||sheet.y+sheet.h<top||pageChanges[n]!=pendingChanges.size())continue;
+            Page page=pages[n];
+            wxRect2DDouble damage(0,0,0,0);
+            if(!painter->predict(page,file,edit.a,edit.b,edit.insert,damage))continue;
+            predicted=Prediction{n,revision,std::move(page),damage};
+            return true;
+        }
+        return false;
+    }
     void applyEdit(const std::optional<Edit>& edit){
         if(!edit)return;
+        bool echo=predictEdit(*edit);
         if(edit->a!=edit->b||!edit->insert.empty()){
             source->SetTargetStart(edit->a);source->SetTargetEnd(edit->b);
             source->ReplaceTarget(utf(edit->insert));
         }
         source->GotoPos(edit->caret);anchor=edit->caret;
-        // (an edit: its page comes from the resident engine in a few ms, see caretTimer)
-        if((edit->a!=edit->b||!edit->insert.empty())&&residentUsable())caretTimer.StartOnce(60);
+        if(echo){
+            predicted->revision=revision;
+            // Show the local run before starting a pass or touching disk.
+            auto n=predicted->n;
+            if(showMarks&&endRev.empty()){
+                auto base=blobs.find({baseRev.empty()?head():baseRev,file});
+                if(base!=blobs.end()){
+                    auto value=str(source->GetText());
+                    marks[file]=compareText(base->second,value,value);
+                }
+            }
+            echoing=n<sheets.size()&&!flash&&!zoomTimer.IsRunning()&&canvas->GetContentScaleFactor()==1&&
+                (!commentsShown||(comments.threads().empty()&&!commentCard->composing()))&&
+                sheets[n].x==std::round(sheets[n].x)&&sheets[n].y==std::round(sheets[n].y);
+            if(echoing)canvas->RefreshRect(echoRect(),false);
+            else canvas->Refresh(false);
+            canvas->Update();echoing=false;trace("predicted");
+        }else if((edit->a!=edit->b||!edit->insert.empty())&&residentUsable())caretTimer.StartOnce(60);
         else canvas->Refresh(false);
     }
     void replaceElement(){
@@ -2756,46 +2869,60 @@ void closePicker(){
         layoutFormulaEditor(false);
     }
     std::vector<int> wordStarts;
-    std::map<int,double> lineMargins;
+    std::vector<double> lineMargins,baselines;
     std::map<int,Element> visibleElements;
     std::map<int,int> letters;
     void prepareStops(){
-        if(stopsReady||!valid)return;
+        if(stopsReady)return;
         const auto content=str(source->GetText());
         int length=int(content.size());
         elements=findElements(content,&bodyBounds);
-        stops.clear();wordStarts.clear();lineMargins.clear();visibleElements.clear();
+        stops.clear();wordStarts.clear();visibleElements.clear();
+        lineMargins.assign(1,0);baselines.assign(1,0);
         letters=encodedLetters(content);
         struct Ends {Stop first,last;};
         std::map<int,Ends> edges;
         int line=0;
         for(size_t n=0;n<pages.size();++n){
-            auto& page=pages[n];
-            double baselineY=-1,previousX=0,previousEnd=0,band=0;
+            const auto& page=displayPage(n);
+            double baselineY=-1,lineStart=0,em=0;
+            const int pageStart=line+1;
             int columnStart=line+1;
             double margin=page.width;
             auto finishColumn=[&]{
+                // Single-column pages keep absolute x, including across page breaks.
+                lineMargins.resize(line+1);
                 for(int i=columnStart;i<=line;++i)lineMargins[i]=margin;
                 columnStart=line+1; margin=page.width;
             };
             for(size_t index=0;index<page.items.size();++index){
                 const auto& glyph=page.items[index];
+                if(!glyph.character()||glyph.source.file.native()!=file.native())continue;
                 const auto& span=glyph.source;
-                if(span.file!=file||span.offset<0||span.offset>=length)continue;
-                if(content[span.offset]=='\\'&&!generatedLabel(content,span.offset).empty())continue;
+                int offset=span.offset,spanLength=span.length;
+                if(!valid&&!predicting(n)&&pageChanges[n]!=pendingChanges.size()){
+                    auto adjusted=liveSpan(span,pageChanges[n]);
+                    offset=adjusted.offset;spanLength=adjusted.length;
+                }
+                if(offset<0||offset>=length||spanLength<=0)continue;
+                if(content[offset]=='\\'&&!generatedLabel(content,offset).empty())continue;
                 const double size=page.fonts.at(glyph.font).size;
                 // TeX ships columns in reading order. A return to an earlier
                 // baseline well to the right starts a new column on this page.
-                bool column=baselineY>=0&&glyph.y<=baselineY+band&&
-                    glyph.x-previousX>page.width*.2&&glyph.x>previousEnd+size*.4;
+                // A justified space, a citation or a superscript in the
+                // middle of a line is neither a gutter nor a new line.
+                double height=std::max(size,em);
+                bool column=baselineY>=0&&glyph.y<baselineY-height*.68&&
+                    glyph.x-lineStart>page.width*.2;
                 if(column)finishColumn();
-                if(column||baselineY<0||std::abs(glyph.y-baselineY)>std::max(band,size*.48)){
-                    ++line;baselineY=glyph.y;band=size*.48;previousX=glyph.x;
+                if(column||baselineY<0||std::abs(glyph.y-baselineY)>height*.68){
+                    ++line;baselineY=glyph.y;em=size;lineStart=glyph.x;
+                    baselines.push_back(baselineY);
+                }else if(size>em){
+                    baselines[line]=baselineY=glyph.y;em=size;
                 }
                 margin=std::min(margin,glyph.x);
                 auto [left,right]=painter->caretEdges(page,index);
-                previousEnd=right;
-                int offset=span.offset,spanLength=span.length;
                 normalizeLetter(letters,offset,spanLength);
                 Stop a{offset,n,left,glyph.y,size,line};
                 Stop b{std::min(length,offset+spanLength),n,right,glyph.y,size,line};
@@ -2819,6 +2946,7 @@ void closePicker(){
                 }
                 stops.push_back(b);
             }
+            if(columnStart==pageStart)margin=0;
             finishColumn();
         }
         for(const auto& e:elements){
@@ -2933,21 +3061,8 @@ void closePicker(){
             if(valid)if(auto stop=stopAt(edge))revealStop(*stop);
             canvas->Refresh(false);return true;
         }
-        if(!valid){
-            if(!horizontal)return false;
-            const auto text=str(source->GetText());
-            elements=findElements(text,&bodyBounds);letters=encodedLetters(text);
-            if(auto dest=letterEdge(pos,forward)){
-                selectOnPage(extend?fixed:*dest,*dest);
-                canvas->Refresh(false);return true;
-            }
-            auto e=edgeElement(pos,forward);
-            if(!e)return false;
-            int dest=forward?e->end:e->start;
-            selectOnPage(extend||e->body!=e->start?fixed:dest,dest);
-            if(!extend)peekElement(*e,inputClip->GetPosition());
-            canvas->Refresh(false);return true;
-        }
+        // Even while TeX is busy, navigate the displayed letters. Moving
+        // through raw source bytes here can put the next edit inside a macro.
         prepareStops();
         if(stops.empty())return true;
         const Stop* next=nullptr;
@@ -3005,6 +3120,7 @@ void closePicker(){
                 if(vertical?distance<=0:distance!=0)continue;
                 if(vertical&&selected&&s.offset>=a&&s.offset<=b)continue;
                 double dx=vertical?std::abs(s.x-lineMargins.at(s.line)-*preferredX):(forward?-s.x:s.x);
+                if(vertical&&std::abs(s.y-baselines.at(s.line))>.3*65536*pixel)dx+=3*65781.76*pixel;
                 if(distance<bestLine||(distance==bestLine&&
                    (dx<bestX-.01||(std::abs(dx-bestX)<.01&&next&&(forward?s.offset>next->offset:s.offset<next->offset))))){
                     bestLine=distance;bestX=dx;next=&s;
@@ -3328,11 +3444,11 @@ void closePicker(){
             else if(key=='S')flush();
             else{e.Skip();return;}
         }else if(key==WXK_BACK||key==WXK_DELETE){
+            trace("delete");
             groupGesture(Gesture::Deleting);
             int a=source->GetSelectionStart(),b=source->GetSelectionEnd();
             auto text=str(source->GetText());
-            if(!valid){elements=findElements(text,&bodyBounds);letters=encodedLetters(text);}
-            else prepareStops();
+            if(!stopsReady){elements=findElements(text,&bodyBounds);letters=encodedLetters(text);}
             if(a==b){
                 bool forward=key==WXK_DELETE;
                 if(auto atom=edgeElement(a,forward)){a=atom->start;b=atom->end;}
@@ -3546,7 +3662,14 @@ public:
             // produces frames, without starting a native process for every key.
             // With the resident engine at once (a newer key stops its pass: no process per key)
             // (posted: ahead of the page's repaint for the caret, a timer would come after it)
-            if(residentUsable()){if(!flushQueued){flushQueued=true;CallAfter([this]{flushQueued=false;safely([&]{flush(true);});});}}
+            if(residentUsable()){if(!flushQueued){flushQueued=true;CallAfter([this]{
+                flushQueued=false;
+                // Give a run of locally echoed keys a chance to coalesce. A
+                // sustained burst still reaches TeX and autosave regularly.
+                if(dirty&&predicted&&predicted->revision==revision&&typingBurst.Time()<240)
+                    saveTimer.StartOnce(65);
+                else safely([&]{flush(true);});
+            });}}
             else saveTimer.StartOnce(std::clamp(90-int(typingBurst.Time()),1,24));
             // (the caret on the page: with the resident engine its new page is due in a few ms, and
             // painting the old one first only holds it up; drawn then, or after 60 ms)
@@ -3621,9 +3744,17 @@ public:
         });
         canvas->Bind(wxEVT_MOUSEWHEEL,[this](wxMouseEvent& e){
             if(e.ControlDown())zoomAt(zoomPercent+25.*e.GetWheelRotation()/std::max(1,e.GetWheelDelta()),e.GetPosition(),true);
-            else if(e.ShiftDown()||e.GetWheelAxis()==wxMOUSE_WHEEL_HORIZONTAL)
-                canvas->Scroll(std::max(0,canvas->GetViewStart().x-e.GetWheelRotation()/3),-1);
-            else canvas->Scroll(-1,std::max(0,canvas->GetViewStart().y-e.GetWheelRotation()/3));
+            else{
+                const bool horizontal=e.GetWheelAxis()==wxMOUSE_WHEEL_HORIZONTAL;
+                const bool pan=horizontal||e.ShiftDown();
+                auto& remainder=pan?wheelRemainderX:wheelRemainderY;
+                // WM_MOUSEHWHEEL is positive to the right. A shifted vertical
+                // wheel still uses the conventional positive-to-the-left sign.
+                remainder+=horizontal?e.GetWheelRotation():-e.GetWheelRotation();
+                int step=remainder/3;remainder%=3;
+                if(step&&pan)canvas->Scroll(std::max(0,canvas->GetViewStart().x+step),-1);
+                else if(step)canvas->Scroll(-1,std::max(0,canvas->GetViewStart().y+step));
+            }
         });
         canvas->Bind(wxEVT_CONTEXT_MENU,[this](wxContextMenuEvent& e){safely([&]{pageMenu(e);});});
         canvas->Bind(wxEVT_LEAVE_WINDOW,[this](wxMouseEvent& e){hoverComment({},Where::Page);e.Skip();});
@@ -3688,7 +3819,7 @@ public:
             try{publishPages(false);}
             catch(const std::exception&){pageTimer.Stop();} // retry at process exit
         },pageTimer.GetId());
-        Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{flush();});},SaveTimer);
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{flush(residentUsable());});},SaveTimer);
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{writeDisk();});},DiskTimer);
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){canvas->Refresh(false);},CaretTimer);
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{

@@ -7,6 +7,9 @@ runs in the page: each edit is typeset again from the paragraph you changed, and
 in a fraction of a second. You can type straight into the typeset pages, or into the source beside
 them.
 
+Choose Night in the theme selector to darken both the editor and the typeset
+pages. Dark keeps the paper white. Neither setting changes the exported PDF.
+
 This is the open-source GOATeX: the editor and its TeX engine, for your own computer. Your projects
 are kept in your browser. The hosted version, with accounts, GitHub and GitLab repositories and
 the Claude connector, is at [goatex.app](https://goatex.app).

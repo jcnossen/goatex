@@ -88,11 +88,12 @@ def native_copy(project):
 
 
 @contextmanager
-def capture(ed):
+def capture(ed, *, canvas_only=False):
     """Render the real window into a persistent DIB without PNG compression."""
     x, y, w, h = dimensions(ed.canvas)
-    fx, fy, width, height = dimensions(ed.frame)
-    dc = u.GetDC(ed.frame)
+    window = ed.canvas if canvas_only else ed.frame
+    fx, fy, width, height = dimensions(window)
+    dc = u.GetDC(window)
     mem = g.CreateCompatibleDC(dc)
     info = C.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0))
     bits = C.c_void_p()
@@ -101,7 +102,7 @@ def capture(ed):
     old = g.SelectObject(mem, bmp)
     def sample(left=45, top=90, right=w-45, bottom=h-50):
         assert 0 <= left < right <= w and 0 <= top < bottom <= h
-        assert u.PrintWindow(ed.frame, mem, 3)
+        assert u.PrintWindow(window, mem, 3)
         g.GdiFlush()
         start = bits.value + 4 * ((y - fy + top) * width + x - fx + left)
         return b"".join(C.string_at(start + 4 * i * width, (right - left) * 4) for i in range(bottom - top))
@@ -111,7 +112,7 @@ def capture(ed):
         g.SelectObject(mem, old)
         g.DeleteObject(bmp)
         g.DeleteDC(mem)
-        u.ReleaseDC(ed.frame, dc)
+        u.ReleaseDC(window, dc)
 
 
 def redraw(canvas):

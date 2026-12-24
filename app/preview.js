@@ -1014,6 +1014,32 @@ function visible(p) {
   return a.bottom > b.top - 800 && a.top < b.bottom + 800;
 }
 
+// Only the preview palette changes. Leave TeX's display lists, exported PDFs
+// and embedded images alone. These colours match Painter on the desktop.
+function nightPaper() { return document.documentElement.hasAttribute('data-night'); }
+function paperColor() { return nightPaper() ? '#20232a' : '#fff'; }
+function nightInk(color) {
+  if (!color || color === '#000') return '#e6e8ed';
+  const rgb = color.slice(4, -1).split(',').map(Number);
+  if (rgb.length !== 3 || !rgb.every(Number.isFinite)) return color;
+  const lo = Math.min(...rgb), hi = Math.max(...rgb);
+  const channel = (c, ink, paper) => Math.round((ink * (255-hi) + paper * lo) / 255 + .48 * (hi-lo) + .5 * (c-lo));
+  return 'rgb(' + [channel(rgb[0],230,32), channel(rgb[1],232,35), channel(rgb[2],237,42)].join(',') + ')';
+}
+document.addEventListener('gtxpaperchange', () => {
+  for (let p = 1; p <= PV.pages; p++) {
+    const el = pgEl(p);
+    if (!el || !PV.drawn[p]) continue;
+    PV.drawn[p] = null;
+    if (visible(p)) drawPage(p, true);
+    else {
+      el.querySelector('canvas').width = 0;
+      el.querySelector('.gapcv')?.remove();
+      if (PV.obs) { PV.obs.unobserve(el); PV.obs.observe(el); }
+    }
+  }
+});
+
 // draw page p from its display list
 // band {y0, y1, x0?, x1?} (sp): only that part changed (a predicted paragraph), redraw just it
 async function drawPage(p, force, band) {
@@ -1041,17 +1067,19 @@ async function drawPage(p, force, band) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.save();
   const hasX = !!(band && band.x0 !== undefined && band.x1 !== undefined);
+  const night = nightPaper();
+  ctx.fillStyle = paperColor();
   if (band) {
     const x0 = hasX ? Math.max(0, Math.floor(band.x0 * s)) : 0;
     const x1 = hasX ? Math.min(W, Math.ceil(band.x1 * s)) : W;
     const y0 = Math.max(0, Math.floor(band.y0 * s)), y1 = Math.min(H, Math.ceil(band.y1 * s));
     ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
-    ctx.fillStyle = '#fff'; ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
-  } else { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); }
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  } else ctx.fillRect(0, 0, W, H);
   const lo = band ? band.y0 - 30 * 65536 : -Infinity, hi = band ? band.y1 + 30 * 65536 : Infinity;
   const xlo = hasX ? band.x0 - 30 * 65536 : -Infinity, xhi = hasX ? band.x1 + 30 * 65536 : Infinity;
   let col = null, isId = true;
-  let lastF = -1, lastCol = null, lastBucket = null, lastSk = 0, lastGen = -1;
+  let lastF = -1, lastCol = null, lastInk, lastBucket = null, lastSk = 0, lastGen = -1;
   const base = (m) => { isId = false; m ? ctx.setTransform(s * m[0], s * m[1], s * m[2], s * m[3], s * m[4], s * m[5]) : ctx.setTransform(s, 0, 0, s, 0, 0); };
   for (const op of pg.ops) {
     if (op.t === 'x') continue;   // a glyph a predicted page replaced
@@ -1063,13 +1091,14 @@ async function drawPage(p, force, band) {
         if (op.f !== lastF || op.col !== lastCol || lastGen !== GLYPH_ATLAS.gen) {
           lastF = op.f; lastCol = op.col; lastGen = GLYPH_ATLAS.gen;
           lastSk = s * fd.size * fd.font.m;
-          lastBucket = atlasBucket(fd, lastSk, op.col, subN);
+          lastInk = night ? nightInk(op.col) : op.col;
+          lastBucket = atlasBucket(fd, lastSk, lastInk, subN);
         }
         const px = op.h * s;
         let phase = 0, dx0;
         if (subN === 2) { const q = Math.round(px * 2); phase = q & 1; dx0 = (q - phase) >> 1; }
         else dx0 = Math.round(px);
-        const sp = glyphSprite(lastBucket, fd, op.c, lastSk, op.col, phase, subN);
+        const sp = glyphSprite(lastBucket, fd, op.c, lastSk, lastInk, phase, subN);
         if (sp) {
           if (!isId) { ctx.setTransform(1, 0, 0, 1, 0, 0); isId = true; }
           ctx.drawImage(sp.cv, sp.sx, sp.sy, sp.sw, sp.sh, dx0 + sp.ox, Math.round(op.v * s) + sp.oy, sp.sw, sp.sh);
@@ -1077,7 +1106,7 @@ async function drawPage(p, force, band) {
         }
         if (sp === false) continue;
       }
-      if (op.col !== col) { col = op.col; ctx.fillStyle = col; }
+      if (op.col !== col) { col = op.col; ctx.fillStyle = night ? nightInk(col) : col; }
       const path = path2d(fd, op.c); if (!path) continue;
       const k = fd.size * fd.font.m;
       isId = false;
@@ -1085,14 +1114,14 @@ async function drawPage(p, force, band) {
       else ctx.setTransform(s * k * fd.xs, 0, s * k * fd.slant, -s * k, op.h * s, op.v * s);
       ctx.fill(path);
     } else if (op.t === 'r') {
-      if (op.col !== col) { col = op.col; ctx.fillStyle = col; }
+      if (op.col !== col) { col = op.col; ctx.fillStyle = night ? nightInk(col) : col; }
       base(op.m);
       ctx.fillRect(op.h, op.v - op.ht, Math.max(op.w, 0.6 / s), Math.max(op.ht, 0.6 / s));
     } else if (op.t === 'i') {
       base(op.m);
       const img = image(op);
       if (img && img.complete && img.naturalWidth) ctx.drawImage(img, op.h, op.v - op.ht, op.w, op.ht);
-      else { ctx.fillStyle = '#f2f2f2'; ctx.fillRect(op.h, op.v - op.ht, op.w, op.ht); col = null; }
+      else { ctx.fillStyle = night ? '#292d36' : '#f2f2f2'; ctx.fillRect(op.h, op.v - op.ht, op.w, op.ht); col = null; }
     }
   }
   ctx.restore();
@@ -6132,7 +6161,7 @@ function paintGap() {
   ctx.clearRect(0, 0, ov.width, ov.height);
   const bottom = Math.min(cv.height, Math.floor(G.bottom * s));
   if (X1 > X0 && Y < bottom) {
-    ctx.fillStyle = '#fff'; ctx.fillRect(X0, Y, X1 - X0, bottom - Y);
+    ctx.fillStyle = paperColor(); ctx.fillRect(X0, Y, X1 - X0, bottom - Y);
     const hh = bottom - Y - DY;
     if (hh > 0) ctx.drawImage(cv, X0, Y, X1 - X0, hh, X0, Y + DY, X1 - X0, hh);
   }

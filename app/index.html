@@ -9,13 +9,17 @@
 <link rel="manifest" href="/static/site.webmanifest">
 <meta name="theme-color" content="#d9c7a3">
 <script>
-// the colour scheme -- Auto (the system's), Light or Dark: localStorage gtxTheme -- as data-theme on
+// the colour scheme -- Auto, Light, Dark or Night (also dark paper) -- as data-theme on
 // <html>, set before anything is drawn (no light flash on a dark screen)
 (function () {
   const mq = matchMedia('(prefers-color-scheme: dark)');
   const apply = () => {
     const t = localStorage.getItem('gtxTheme');
-    document.documentElement.dataset.theme = t === 'light' || t === 'dark' ? t : (mq.matches ? 'dark' : 'light');
+    const root = document.documentElement, night = t === 'night';
+    const changed = root.hasAttribute('data-night') !== night;
+    root.dataset.theme = night ? 'dark' : t === 'light' || t === 'dark' ? t : (mq.matches ? 'dark' : 'light');
+    root.toggleAttribute('data-night', night);
+    if (changed) document.dispatchEvent(new Event('gtxpaperchange'));
   };
   apply();
   window.gtxTheme = {apply};
@@ -180,6 +184,19 @@
         font-size:16px; z-index:-1; pointer-events:none; caret-color:transparent; }
   .caret { position:absolute; width:2px; margin-left:-1px; background:#111; display:none; pointer-events:none; animation: blink 1.05s steps(1) infinite; }
   #pages:not(:focus-within) .caret { background:#888; animation:none; }
+  :root[data-night] .pg { background:#20232a; box-shadow:0 1px 7px #0006; }
+  :root[data-night] .pg .caret { background:#fff; }
+  :root[data-night] .pg .echo { color:var(--fg); background:#584b29; }
+  :root[data-night] .pg .sel > div:not(.selh) { background:rgba(95,150,255,.4); }
+  :root[data-night] .pg .fbox { color-scheme:dark; color:var(--fg); background:var(--card); border-color:var(--accent); }
+  :root[data-night] .pg .fbox:not(.editing):not(.cbox) { background:var(--hover); }
+  :root[data-night] .pg .fbox :is(textarea,input,.fview,.ci,.citechoices,button,strong,small),
+  :root[data-night] .pg .citeresults[aria-label="Online papers"]:not(:empty)::before { color:var(--fg); }
+  :root[data-night] .pg .fbox :is(.fhint,.cw),
+  :root[data-night] .pg .fbox input::placeholder { color:var(--muted); }
+  :root[data-night] .pg .citechoices :is(input,button) { background:var(--card); border-color:var(--line); }
+  :root[data-night] .pg .cbox .ci.on,
+  :root[data-night] .pg .citeresults button:is(:hover,:focus-visible,.on) { background:var(--sel); }
   /* a touch screen: a thin I-beam, as thin on the screen under a pinch zoom (--vz: the zoom) */
   @media (pointer: coarse) {
     .caret { --cw:calc(1.2px / var(--vz, 1)); width:var(--cw); margin-left:calc(var(--cw) / -2); }
@@ -654,17 +671,19 @@ const ICON_DOC = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" str
 const ICON_FILES = `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 8a2 2 0 0 1 2-2h7l3 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
 const narrow = () => window.matchMedia('(max-width: 700px)').matches;
 
-// ---------- the colour scheme: the header's button goes Auto -> Light -> Dark ----------
+// ---------- the colour scheme: the header's button goes Auto -> Light -> Dark -> Night ----------
 const THEME_ICONS = {
   auto: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor"/></svg>',
   light: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3" fill="currentColor"/><g stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M8 1v1.6M8 13.4V15M1 8h1.6M13.4 8H15M3 3l1.1 1.1M11.9 11.9 13 13M3 13l1.1-1.1M11.9 4.1 13 3"/></g></svg>',
   dark: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 10.2A6 6 0 0 1 5.8 2.5a6 6 0 1 0 7.7 7.7z" fill="currentColor"/></svg>',
+  night: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M14 11A7 7 0 0 1 5 2a6.7 6.7 0 1 0 9 9zM11 0l.8 2.4L14 3.2l-2.2.8L11 6.5 10.2 4 8 3.2l2.2-.8zM14 5.4l.5 1.4 1.5.5-1.5.5-.5 1.4-.5-1.4-1.4-.5 1.4-.5z"/></svg>',
 };
-const THEME_NEXT = {auto: 'light', light: 'dark', dark: 'auto'};
-const THEME_NAME = {auto: 'Auto (as the system)', light: 'Light', dark: 'Dark'};
+const THEME_NEXT = {auto: 'light', light: 'dark', dark: 'night', night: 'auto'};
+const THEME_NAME = {auto: 'Auto (as the system)', light: 'Light', dark: 'Dark', night: 'Night (dark pages)'};
 function themeButton() {
   const b = document.getElementById('themebtn'); if (!b) return;
-  const t = ['light', 'dark'].includes(localStorage.getItem('gtxTheme')) ? localStorage.getItem('gtxTheme') : 'auto';
+  const saved = localStorage.getItem('gtxTheme');
+  const t = ['light', 'dark', 'night'].includes(saved) ? saved : 'auto';
   b.innerHTML = THEME_ICONS[t];
   b.title = `Colours: ${THEME_NAME[t]}. Click for ${THEME_NAME[THEME_NEXT[t]]}`;
   b.setAttribute('aria-label', b.title);

@@ -27,7 +27,7 @@ def colors(path):
 def check(mode, dark):
     pref = "" if mode=="System" else "theme=" + mode + "\n"
     with gui.opened(git_project=True, preferences=pref) as ed:
-        def capture(name, is_dark):
+        def capture(name, is_dark, night=False):
             path = gui.output / (name + ".png")
             grab(ed.frame, path)
             color = colors(path)
@@ -35,24 +35,38 @@ def check(mode, dark):
             x, y, w, h = dimensions(ed.canvas)
             assert (max(color(23, height-55)) < 100) == is_dark, color(23, height-55)
             assert (max(color(x-fx+4, y-fy+5)) < 100) == is_dark
-            assert min(color(x-fx+40, y-fy+41)) > 240, "Paper changed color"
+            paper = color(x-fx+40, y-fy+41)
+            assert paper == ((32,35,42) if night else (255,255,255)), paper
+            if night:
+                # Check that actual typeset letters survive on dark paper.
+                positions = [(x-fx+gx,y-fy+gy) for _, gx, gy in ed.glyphs() if 8<gy<h-8]
+                assert sum(any(min(color(px+i,py+j))>160 for i in range(-2,6)
+                               for j in range(-4,5)) for px,py in positions)>15
             assert (max(color(330, height-65)) < 100) == is_dark
-        capture(mode, dark)
+        capture(mode, dark, mode=="Night")
         click(next(h for h,_,t in windows(parent=ed.frame) if t=="Comments"))
         time.sleep(.2)
-        capture(mode+"-comments", dark)
+        capture(mode+"-comments", dark, mode=="Night")
+        if mode=="Night":
+            views = importlib.import_module("windows-views")
+            views.view(ed, "Document")
+            ed.click_text("meadow")
+            gui.type_text(ed.tid, "X")
+            until(lambda: "Xmeadow" in "".join(c for c,_,_ in ed.glyphs()))
+            capture("night-document", True, True)
+            views.view(ed, "Split")
         if mode=="Light":
             # Post the click so the nested Windows popup can read the keys.
             theme = next(h for h,_,t in windows(parent=ed.frame) if t=="Theme")
-            assert u.PostMessageW(theme, 0x202, 0, 5 << 16 | 5)
-            popup = until(lambda: next((h for h, cls, _ in windows(desk=gui.desktop)
-                                        if cls=="#32768" and u.IsWindowVisible(h)),None))
-            # The native popup tracks characters on the owning thread.
-            assert u.PostMessageW(popup, 0x102, ord("d"), 1)
-            until(lambda: not u.IsWindowVisible(popup))
-            time.sleep(.35)
-            capture("switch-dark", True)
-            assert "theme=Dark" in (ed.folder.parent / "review.ini").read_text()
+            for name in ("Dark", "Night", "Dark"):
+                assert u.PostMessageW(theme, 0x202, 0, 5 << 16 | 5)
+                popup = until(lambda: next((h for h, cls, _ in windows(desk=gui.desktop)
+                                            if cls=="#32768" and u.IsWindowVisible(h)),None))
+                assert u.PostMessageW(popup, 0x102, ord(name[0].lower()), 1)
+                until(lambda: not u.IsWindowVisible(popup))
+                time.sleep(.35)
+                capture("switch-"+name.lower(), True, name=="Night")
+                assert "theme="+name in (ed.folder.parent / "review.ini").read_text()
         print("PASS", mode, "dark" if dark else "light", flush=True)
 
 
@@ -66,6 +80,6 @@ try:
         dark = not winreg.QueryValueEx(key, "AppsUseLightTheme")[0]
 except OSError:
     dark = False
-for mode, expected in [("System", dark), ("Dark", True), ("Light", False)]:
+for mode, expected in [("Night", True), ("System", dark), ("Dark", True), ("Light", False)]:
     gui.case = mode
     check(mode, expected)

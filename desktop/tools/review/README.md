@@ -2,6 +2,10 @@
 
 ## Reproduce the headless checks
 
+On Windows, `--suite flow` checks vertical movement through short lines, wide gaps and citations, rapid edits around formatting, and horizontal scrolling. It types a phrase in a narrow column and checks that every key produces a preview without changing pixels in the other column. Its timing runs from the input handler to completion of the local paint request. It excludes keyboard delivery and monitor refresh.
+
+The `themes` suite checks light and dark paper, live theme changes and typing in Night mode. For the web preview, run `node tests/night_render.cjs` from the repository root with `@napi-rs/canvas` installed. The browser test `node tests/night_mode.cjs` needs Playwright and a local editor at `GOATEX_URL` (default `http://localhost:8000`).
+
 Run the appropriate command from the repository root with Python 3 and Git on PATH. Use a fresh output directory to keep screenshots and test logs for each build.
 
 ~~~powershell

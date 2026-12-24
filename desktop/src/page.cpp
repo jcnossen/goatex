@@ -134,7 +134,7 @@ Page Page::parse(const std::string& manifest, std::string_view data) {
     std::vector<GraphicsState> graphics(1);
     int font = -1;
     std::vector<Font::Component>* components=nullptr;
-    double origin=0;
+    double origin=0,baseline=0;
     auto* source=&sources[-1]; // std::map keeps references stable across N records.
     std::string_view lines(data);
     while (!lines.empty()) {
@@ -160,9 +160,9 @@ Page Page::parse(const std::string& manifest, std::string_view data) {
             if(op=='t'){
                 auto [it,fresh]=p.fonts.at(item.font).components.try_emplace(item.code);
                 components=fresh?&it->second:nullptr;
-                origin=item.x;
+                origin=item.x;baseline=item.y;
             }else if(op=='C'&&components){
-                components->push_back({item.font,item.code,item.x-origin});
+                components->push_back({item.font,item.code,item.x-origin,item.y-baseline});
             }else if(op=='c')components=nullptr;
             if (rectangle) {
                 item.w=row.number<double>()*pixel;
@@ -291,7 +291,7 @@ std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, 
                 // by the same number --; or a virtual font, whose characters' own glyphs the message lacks)
                 if (path.empty() || path == "-") {
                     auto o = shown.fonts.find(id);
-                    if (o == shown.fonts.end() || o->second.file.empty() || o->second.file == "-" ||
+                    if (o == shown.fonts.end() || ((o->second.file.empty() || o->second.file == "-") && o->second.components.empty()) ||
                         std::abs(o->second.size - size * pixel) > 1e-9) return no("a font the page does not show");
                     continue;
                 }
@@ -336,7 +336,7 @@ std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, 
         for (size_t k = 1; k < lines.size(); ++k) if (!lines[k].chars.empty()) minH = std::min(minH, lines[k].chars.front().h);
         double minX = 1e30;
         for (const auto& i : shown.items) {
-            if ((i.kind != 'c' && i.kind != 'C') || i.source.file.native() != path.native() || i.y < oldStart->y + 3) continue;
+            if (!i.character() || i.source.file.native() != path.native() || i.y < oldStart->y + 3) continue;
             const int at = live(i.source);
             if (at >= first->offset && at <= last->offset) minX = std::min(minX, i.x);
         }
@@ -380,7 +380,17 @@ std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, 
             item.kind = 'c'; item.font = c.font; item.code = c.code;
             item.x = double(leftSp + c.h) * pixel; item.y = double(baseSp + l.dv + c.dv) * pixel;
             if (c.offset >= 0 && files.count(c.file)) item.source = {files.at(c.file), c.offset, c.extra + 1};
-            page.items.push_back(std::move(item));
+            const auto& parts=page.fonts.at(c.font).components;
+            if(parts.empty())page.items.push_back(std::move(item));
+            else{
+                auto it=parts.find(c.code);
+                if(it==parts.end()||it->second.empty())return no("unknown virtual character");
+                item.kind='t';page.items.push_back(item);
+                for(const auto& part:it->second){
+                    auto real=item;real.kind='C';real.source={};real.font=part.font;real.code=part.code;
+                    real.x+=part.dx;real.y+=part.dy;page.items.push_back(std::move(real));
+                }
+            }
         }
         for (const auto& r : l.rules) {
             Item item;
@@ -425,6 +435,7 @@ struct Face {
     ~Face() { if (ft) FT_Done_Face(ft); }
 };
 struct Painter::Impl {
+    bool night=false;
     // A sheet's ink, item by item, to see what a new page of the same sheet changed: where it is
     // and what it draws (not its source). x0..y1: where it inks, in page pixels.
     struct Ink {
@@ -457,6 +468,12 @@ struct Painter::Impl {
     using Key = std::tuple<fs::path,fs::path,double,double,double,int>;
     std::map<Key, wxGraphicsPath> paths;
     std::map<Key, wxRect2DDouble> boxes;   // (each path's bounds)
+    struct Mask { int x,y,w,h; std::vector<unsigned char> coverage; };
+    std::map<std::pair<const wxGraphicsPath*,int>,Mask> masks;
+    double maskScale=0;
+    // Render a text band into one bitmap, avoiding a graphics context state
+    // change and a vector path fill for every letter on every keystroke.
+    wxBitmap textBand(const Page&,const std::vector<size_t>&,double,const wxRect&);
     const wxGraphicsPath* glyphPath(const Page& page, const Item& i);
     std::vector<Ink> inks(const Page& page);
     std::map<Key,Font::Metrics> metrics;
@@ -545,6 +562,86 @@ std::vector<Painter::Impl::Ink> Painter::Impl::inks(const Page& page) {
 }
 
 Painter::Painter() : impl(std::make_unique<Impl>()) {}
+void Painter::setNight(bool enabled){
+    if(impl->night==enabled)return;
+    impl->night=enabled;
+    impl->sheets.clear();
+    impl->cachedPixels=0;
+}
+wxColour Painter::paperColor(bool night){
+    return night?wxColour(32,35,42):wxColour(255,255,255);
+}
+// Match preview.js. Replace the black and white components with paper ink
+// and background, retaining the hue of coloured links and mathematical rules.
+static wxColour nightInk(int r,int g,int b){
+    int lo=std::min({r,g,b}),hi=std::max({r,g,b});
+    auto channel=[&](int c,int ink,int paper){
+        return wxRound((ink*(255-hi)+paper*lo)/255.+.48*(hi-lo)+.5*(c-lo));
+    };
+    return wxColour(channel(r,230,32),channel(g,232,35),channel(b,237,42));
+}
+wxBitmap Painter::Impl::textBand(const Page& page,const std::vector<size_t>& visible,double scale,const wxRect& rect){
+    if(rect.IsEmpty()||double(rect.width)*rect.height>4000000)return {};
+    for(auto j:visible)if(page.items[j].kind=='I'||page.items[j].kind=='R')return {};
+    if(scale!=maskScale||masks.size()>4096){masks.clear();maskScale=scale;}
+    wxImage image(rect.width,rect.height,false);
+    if(!image.IsOk())return {};
+    const auto paper=Painter::paperColor(night);
+    image.SetRGB(wxRect(0,0,rect.width,rect.height),paper.Red(),paper.Green(),paper.Blue());
+    auto pixels=image.GetData();
+    std::map<std::pair<int,int>,const wxGraphicsPath*> pathsHere;
+    for(auto j:visible){
+        const auto& i=page.items[j];
+        if(i.kind=='t')continue;
+        auto [p,fresh]=pathsHere.try_emplace({i.font,i.code},nullptr);
+        if(fresh)p->second=glyphPath(page,i);
+        if(!p->second)return {};
+        // Quarter-pixel phases keep the same apparent kerning as vector
+        // rendering. The underlying outline uniquely identifies face and size.
+        const int px=wxRound(4*i.x*scale),py=wxRound(4*i.y*scale);
+        const int fx=(px%4+4)%4,fy=(py%4+4)%4;
+        const auto key=std::make_pair(p->second,4*fy+fx);
+        auto found=masks.find(key);
+        if(found==masks.end()){
+            const auto& font=page.fonts.at(i.font);
+            auto face=glyph(font,i.code);
+            if(!face||!face->units_per_EM)return {};
+            auto& outline=face->glyph->outline;
+            const double k=font.size*scale*64/face->units_per_EM;
+            for(int n=0;n<outline.n_points;++n){
+                auto& v=outline.points[n];
+                v.x=std::lround((v.x*font.extend+v.y*font.slant)*k)+16*fx;
+                v.y=std::lround(v.y*k)-16*fy;
+            }
+            FT_BBox box;FT_Outline_Get_CBox(&outline,&box);
+            const int x=std::floor(box.xMin/64.),y=std::ceil(box.yMax/64.);
+            const int w=int(std::ceil(box.xMax/64.))-x,h=y-int(std::floor(box.yMin/64.));
+            if(w>256||h>256||w<=0||h<=0)return {};
+            Mask m{x,-y,w,h,std::vector<unsigned char>(w*h)};
+            FT_Outline_Translate(&outline,-64*x,64*(h-y));
+            FT_Bitmap bitmap{};
+            bitmap.width=w;bitmap.rows=h;bitmap.pitch=w;bitmap.buffer=m.coverage.data();
+            bitmap.pixel_mode=FT_PIXEL_MODE_GRAY;bitmap.num_grays=256;
+            if(FT_Outline_Get_Bitmap(library,&outline,&bitmap))return {};
+            found=masks.emplace(key,std::move(m)).first;
+        }
+        const auto& m=found->second;
+        int x=(px-fx)/4+m.x-rect.x,y=(py-fy)/4+m.y-rect.y;
+        int first=std::max(0,-x),last=std::min(m.w,rect.width-x);
+        if(first>=last)continue;
+        const auto color=night?nightInk(i.red,i.green,i.blue):wxColour(i.red,i.green,i.blue);
+        const int ink[]={color.Red(),color.Green(),color.Blue()};
+        for(int v=std::max(0,-y);v<std::min(m.h,rect.height-y);++v){
+            auto dest=pixels+3*((v+y)*rect.width+x+first);
+            auto src=m.coverage.data()+v*m.w+first;
+            for(int u=first;u<last;++u,++src,dest+=3){
+                if(!*src)continue;
+                for(int c=0;c<3;++c)dest[c]=(dest[c]*(255-*src)+ink[c]*(*src)+127)/255;
+            }
+        }
+    }
+    return wxBitmap(image);
+}
 Painter::~Painter() = default;
 
 // Cache static ink at device resolution. The canvas draws selections, the
@@ -577,10 +674,17 @@ const wxBitmap* Painter::sheet(const Page& page,const fs::path& project,const st
         const size_t pixels=size_t(w)*h;
         Impl::Raster made{hash,factor,pixels,{},{},slot,{},page.fonts};
         if(w>0 && h>0 && pixels<=budget && w<=8192 && h<=8192){
+            // Use identical masks for the typeset sheet and the local echo.
+            // Keep the vector renderer for mixed graphics and oversized sheets.
+            std::vector<size_t> visible;
+            visible.reserve(page.items.size());
+            for(size_t j=0;j<page.items.size();++j)if(page.items[j].kind!='t')visible.push_back(j);
+            wxBitmap image=impl->textBand(page,visible,factor,wxRect(0,0,w,h));
+            if(!image.IsOk()){
             made.inks=impl->inks(page);
             // The sheet as it was (the last raster of this slot at this scale and size), if most of it holds
             auto before=slot==size_t(-1)?sheets.end():std::find_if(sheets.begin(),sheets.end(),[&](const Impl::Raster& row){
-                return row.slot==slot && row.scale==factor && row.image.IsOk() && row.image.GetWidth()==w && row.image.GetHeight()==h;
+                return !row.inks.empty() && row.slot==slot && row.scale==factor && row.image.IsOk() && row.image.GetWidth()==w && row.image.GetHeight()==h;
             });
             std::vector<wxRect2DDouble> dirty;
             bool whole=before==sheets.end();
@@ -615,7 +719,6 @@ const wxBitmap* Painter::sheet(const Page& page,const fs::path& project,const st
                 }
                 if(area>page.width*page.height*.5)whole=true;
             }
-            wxBitmap image;
             if(!whole){
                 // the changed boxes as bands: those whose rows overlap as one (a paragraph's lines: one
                 // band), each cleared and drawn again
@@ -646,7 +749,7 @@ const wxBitmap* Painter::sheet(const Page& page,const fs::path& project,const st
                             }
                             tile->PushState();
                             tile->Clip(b.m_x,b.m_y,b.m_width,b.m_height);
-                            tile->SetPen(*wxTRANSPARENT_PEN);tile->SetBrush(*wxWHITE_BRUSH);
+                            tile->SetPen(*wxTRANSPARENT_PEN);tile->SetBrush(wxBrush(paperColor(impl->night)));
                             tile->DrawRectangle(b.m_x,b.m_y,b.m_width,b.m_height);
                             draw(*tile,page,project,&only);
                             tile->PopState();
@@ -660,7 +763,7 @@ const wxBitmap* Painter::sheet(const Page& page,const fs::path& project,const st
                 image=wxBitmap(w,h);
                 if(image.IsOk()){
                     wxMemoryDC mem(image);
-                    mem.SetBackground(*wxWHITE_BRUSH);
+                    mem.SetBackground(wxBrush(paperColor(impl->night)));
                     mem.Clear();
                     std::unique_ptr<wxGraphicsContext> tile(wxGraphicsContext::Create(mem));
                     if(tile){
@@ -670,6 +773,7 @@ const wxBitmap* Painter::sheet(const Page& page,const fs::path& project,const st
                     }
                     mem.SelectObject(wxNullBitmap);
                 }
+            }
             }
             if(image.IsOk()){
                 while(!sheets.empty() && impl->cachedPixels+pixels>budget){
@@ -688,7 +792,7 @@ const wxBitmap* Painter::sheet(const Page& page,const fs::path& project,const st
 }
 
 void Painter::draw(wxGraphicsContext& gc,const Page& page,const fs::path& project,const std::vector<size_t>* only) {
-    gc.SetBrush(*wxBLACK_BRUSH); gc.SetPen(*wxTRANSPARENT_PEN);
+    gc.SetBrush(impl->night?wxBrush(nightInk(0,0,0)):*wxBLACK_BRUSH); gc.SetPen(*wxTRANSPARENT_PEN);
     unsigned current=0;
     // Font IDs are local to the display list. Resolve the full font paths
     // once per distinct glyph, even on a cold rasterization.
@@ -699,7 +803,7 @@ void Painter::draw(wxGraphicsContext& gc,const Page& page,const fs::path& projec
         const auto& i = page.items[index];
         unsigned fill=(unsigned(i.red)<<16)|(unsigned(i.green)<<8)|i.blue;
         if(fill!=current){
-            gc.SetBrush(wxBrush(wxColour(i.red,i.green,i.blue)));
+            gc.SetBrush(wxBrush(impl->night?nightInk(i.red,i.green,i.blue):wxColour(i.red,i.green,i.blue)));
             current=fill;
         }
         if (i.kind == 'R') { gc.DrawRectangle(i.x,i.y-i.h,i.w,i.h); continue; }
@@ -784,17 +888,224 @@ const Font::Metrics& Painter::metrics(const Page& page,const Item& item){
 }
 
 double Painter::advance(const Page& page,const Item& item){
+    if(item.character()&&item.code==' '&&item.w>0)return item.w;
     return metrics(page,item).advance;
+}
+
+// Carry whole words down the existing text column. Retain TeX's glyph spacing,
+// baselines, superscripts and virtual glyph components within each run. TeX
+// will supply exact justification, hyphenation and page breaks shortly.
+void Painter::wrapPrediction(Page& page,size_t at,double base,double em,wxRect2DDouble& damage){
+    auto& items=page.items;
+    struct Row {size_t start,end;double x,y,right;};
+    std::vector<Row> rows;
+    size_t current=0;
+    for(size_t j=0;j<items.size();++j){
+        const auto& i=items[j];
+        if(!i.character())continue;
+        if(rows.empty()||std::abs(i.y-rows.back().y)>.68*em||i.x<rows.back().x-em){
+            rows.push_back({j,j,i.x,i.y,i.x});
+        }
+        auto& row=rows.back();
+        if(i.x>row.right+3*em)rows.push_back({j,j,i.x,i.y,i.x});
+        auto& line=rows.back();
+        line.end=j+1;
+        while(line.end<items.size()&&items[line.end].kind=='C')++line.end;
+        line.right=std::max(line.right,i.x+advance(page,i));
+        if(j<=at)current=rows.size()-1;
+    }
+    if(rows.empty()||std::abs(rows[current].y-base)>.68*em)return;
+    const auto& here=rows[current];
+    double left=here.x,limit=0,step=1.2*em;
+    for(const auto& row:rows){
+        double dy=std::abs(row.y-base);
+        if(dy<.7*em||dy>9*em||std::abs(row.x-here.x)>3*em)continue;
+        left=std::min(left,row.x);
+        limit=std::max(limit,row.right);
+        if(dy<1.6*em)step=dy;
+    }
+    if(limit-left<.55*(here.right-left))limit=page.width-std::min(left,3*em);
+    limit=std::min(limit,page.width-em);
+    // Keep an adjacent column out of the repaint, including its antialiased edge.
+    for(const auto& row:rows)if(row.x>limit&&row.x<damage.GetRight()+em){
+        damage.m_width=std::min(damage.m_width,(limit+row.x)*.5-damage.m_x);
+    }
+    for(size_t r=current;r<rows.size();++r){
+        auto row=rows[r];
+        if(row.right<=limit+.25*em)break;
+        size_t cut=row.end;
+        double prev=row.x;
+        for(size_t j=row.start;j<row.end;++j){
+            const auto& i=items[j];
+            if(!i.character())continue;
+            if(i.x-prev>.12*em||i.code==' ')cut=j+(i.code==' ');
+            prev=i.x+advance(page,i);
+            if(prev>limit)break;
+        }
+        if(cut<=row.start||cut>=row.end)break;
+        const double x=items[cut].x;
+        double target=row.y+step;
+        if(r+1<rows.size()&&rows[r+1].y>row.y&&std::abs(rows[r+1].x-left)<3*em){
+            auto& next=rows[r+1];
+            if(next.start!=row.end||std::abs(next.x-left)>.6*em||
+               next.y-row.y<.8*em||next.y-row.y>1.6*em)break;
+            target=next.y;
+            size_t last=row.end-1;
+            while(last>cut&&items[last].kind=='C')--last;
+            // An automatic discretionary hyphen has no source. If that
+            // break goes away, rejoin the two pieces without a word space.
+            const bool hyphen=items[last].code=='-'&&items[last].source.file.empty();
+            const double tail=hyphen?items[last].x:row.right+.28*em;
+            if(hyphen)for(size_t j=last;j<row.end;++j)items[j].kind='x';
+            const double shift=left+tail-x-next.x;
+            for(size_t j=next.start;j<next.end;++j)items[j].x+=shift;
+            next.start=cut;next.x=left;next.right+=shift;
+        }else if(target>page.height-em)break;
+        for(size_t j=cut;j<row.end;++j){
+            items[j].x+=left-x;items[j].y+=target-row.y;
+        }
+        wxRect2DDouble band(left-.25*em,row.y-1.1*em,limit-left+.5*em,target-row.y+1.6*em);
+        wxRect2DDouble combined;wxRect2DDouble::Union(damage,band,&combined);damage=combined;
+    }
+}
+
+bool Painter::predict(Page& page,const fs::path& file,int start,int end,std::string_view text,wxRect2DDouble& damage){
+    // Only extrapolate a plain text run. A command, ligature replacement or
+    // structural edit must be laid out by TeX. Never modify the engine page.
+    auto& items=page.items;
+    size_t index=items.size(),previous=items.size();
+    for(size_t j=0;j<items.size();++j){
+        const auto& i=items[j];
+        if(!i.character()||i.source.file.native()!=file.native())continue;
+        if(i.source.offset==start){index=j;break;}
+        if(i.source.offset+i.source.length==start)previous=j;
+    }
+    bool append=index==items.size();
+    if(append&&(previous==items.size()||end!=start))return false;
+    Item model=items[append?previous:index];
+    if(!model.source.length||model.source.length!=1||model.code<32||model.code>126)return false;
+    if(append){
+        index=previous+1;
+        while(index<items.size()&&items[index].kind=='C')++index;
+        model.x+=advance(page,model);
+    }
+    const auto& font=page.fonts.at(model.font);
+    size_t after=index;
+    double removed=0;
+    if(end!=start){
+        if(end!=start+1)return false;
+        removed=advance(page,model);
+        ++after;while(after<items.size()&&items[after].kind=='C')++after;
+        if(after<items.size()&&items[after].character()&&items[after].y==model.y&&
+           items[after].source.offset==end)removed=items[after].x-model.x;
+    }
+    std::vector<Item> added;
+    double width=0;
+    for(size_t j=0;j<text.size();++j){
+        Item i=model;i.code=static_cast<unsigned char>(text[j]);i.x+=width;
+        i.source={file,start+int(j),1};
+        if(i.code==' '){
+            // An invisible logical glyph keeps the caret and the next
+            // insertion addressable even when typing at the end of a word.
+            i.kind='t';i.w=font.size*.28;width+=i.w;added.push_back(i);continue;
+        }
+        if(model.code==' '&&model.w>0&&font.components.empty())i.kind='c';
+        i.w=0;
+        if(i.kind=='t'){
+            auto glyph=font.components.find(i.code);
+            if(glyph==font.components.end()||glyph->second.empty()){
+                // A previously unseen ASCII letter in a virtual text font:
+                // use its physical face only when its ASCII mapping is direct.
+                auto sample=font.components.find(model.code);
+                if(sample==font.components.end()||sample->second.size()!=1||
+                   sample->second.front().code!=model.code)return false;
+                i.kind='c';i.font=sample->second.front().font;
+            }else{
+                added.push_back(i);
+                for(const auto& part:glyph->second){
+                    auto real=i;real.kind='C';real.source={};real.font=part.font;real.code=part.code;
+                    real.x+=part.dx;real.y+=part.dy;added.push_back(std::move(real));
+                }
+            }
+        }
+        if(i.kind=='c')added.push_back(i);
+        width+=advance(page,i);
+    }
+    // Follow this baseline only. Stop at a new line or a column gutter.
+    double right=model.x+removed;
+    for(size_t j=after;j<items.size();++j){
+        auto& i=items[j];
+        if(i.kind=='I'||std::abs(i.y-model.y)>.68*font.size||i.x<model.x-font.size*.2||i.x>right+2*font.size)break;
+        right=std::max(right,i.x);i.x+=width-removed;
+    }
+    for(auto& i:items)if(i.source.offset>=end&&i.source.file.native()==file.native())
+        i.source.offset+=int(text.size())-(end-start);
+    if(!page.imageTransforms.empty()){
+        decltype(page.imageTransforms) moved;
+        for(const auto& [j,m]:page.imageTransforms)moved.emplace(j<after?j:j-(after-index)+added.size(),m);
+        page.imageTransforms=std::move(moved);
+    }
+    items.erase(items.begin()+index,items.begin()+after);
+    items.insert(items.begin()+index,added.begin(),added.end());
+    wxRect2DDouble band(model.x-.3*font.size,model.y-1.08*font.size,
+                        right-model.x+width+1.9*font.size,1.46*font.size);
+    if(damage.m_width<=0)damage=band;
+    else {wxRect2DDouble combined;wxRect2DDouble::Union(damage,band,&combined);damage=combined;}
+    if(width>removed)wrapPrediction(page,index,model.y,font.size,damage);
+    return true;
+}
+
+static std::vector<size_t> predictionItems(const Page& page,const wxRect2DDouble& damage){
+    // Keep the last typeset bitmap intact. Only the affected strip needs to
+    // be painted over it while a new TeX pass is in progress.
+    std::vector<size_t> visible;
+    for(size_t j=0;j<page.items.size();++j){
+        const auto& i=page.items[j];
+        if(i.kind=='t'||i.kind=='x')continue;
+        if(i.kind=='R'||i.kind=='I'){
+            if(!page.imageTransforms.count(j)&&(i.x>damage.GetRight()||i.y<damage.m_y||
+               i.x+i.w<damage.m_x||i.y-i.h>damage.GetBottom()))continue;
+        }else{
+            double em=page.fonts.at(i.font).size;
+            if(i.x-2*em>damage.GetRight()||i.x+2*em<damage.m_x||
+               i.y+em<damage.m_y||i.y-2*em>damage.GetBottom())continue;
+        }
+        visible.push_back(j);
+    }
+    return visible;
+}
+
+wxRect Painter::bandRect(const Page& page,const wxRect2DDouble& damage,double scale){
+    const int x=std::max(0,int(std::floor(damage.m_x*scale))),y=std::max(0,int(std::floor(damage.m_y*scale)));
+    const int w=int(std::ceil(std::min(page.width,damage.GetRight())*scale))-x;
+    const int h=int(std::ceil(std::min(page.height,damage.GetBottom())*scale))-y;
+    return wxRect(x,y,w,h);
+}
+
+wxBitmap Painter::predictionBitmap(const Page& page,const wxRect2DDouble& damage,double scale){
+    return impl->textBand(page,predictionItems(page,damage),scale,bandRect(page,damage,scale));
+}
+
+void Painter::drawPrediction(wxGraphicsContext& gc,const Page& page,const fs::path& project,const wxRect2DDouble& damage){
+    auto visible=predictionItems(page,damage);
+    gc.PushState();
+    gc.Clip(damage.m_x,damage.m_y,std::min(damage.m_width,page.width-damage.m_x),
+            std::min(damage.m_height,page.height-damage.m_y));
+    gc.SetPen(*wxTRANSPARENT_PEN);gc.SetBrush(wxBrush(paperColor(impl->night)));
+    gc.DrawRectangle(damage.m_x-1,damage.m_y-1,damage.m_width+2,damage.m_height+2);
+    draw(gc,page,project,&visible);
+    gc.PopState();
 }
 
 std::pair<double,double> Painter::caretEdges(const Page& page,size_t index){
     const auto& item=page.items[index];
+    if(item.code==' '&&item.w>0)return {item.x,item.x+item.w};
     const auto& m=metrics(page,item);
     double left=item.x+std::min(0.,m.left),right=item.x+std::max(m.advance,m.right);
     // Both glyphs must give the same insertion point. TeX can kern their origins,
     // and a font's advance need not split the white space evenly.
     auto join=[&](const Item& a,const Item& b,double& edge){
-        if(a.source.file!=b.source.file||a.source.offset+a.source.length>b.source.offset||
+        if(a.source.file.native()!=b.source.file.native()||a.source.offset+a.source.length>b.source.offset||
            a.y!=b.y||a.x>=b.x||!a.source.length||!b.source.length)return;
         const auto& first=metrics(page,a);
         const double gap=b.x-(a.x+first.advance),em=page.fonts.at(a.font).size;

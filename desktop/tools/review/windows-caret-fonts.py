@@ -41,7 +41,9 @@ def run(name, m):
         rows = list(caret.lines(ed, samples + words))
         assert len(rows) == len(samples + words)
         results = []
-        with caret.latency.capture(ed) as sample:
+        # Thousands of probes need just the document. Capturing the ribbon,
+        # file tree and other controls on every arrow dominates this sweep.
+        with caret.latency.capture(ed, canvas_only=True) as sample:
             bounds = caret.ink_bounds(sample, rows[:len(samples)])
             for row in rows[len(samples):]:
                 results.extend(caret.measure(ed, sample, bounds, *row, traverse=True))

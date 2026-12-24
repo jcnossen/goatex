@@ -169,7 +169,7 @@
     // The edited paragraph's lines (TeX broke them; its page is still to come): on the page that
     // shows that paragraph, in place of the lines it shows, at once (the web's texParaPage).
     void spliceParagraph(long id,std::string text){
-        if(id!=runRevision)return;
+        if(id!=runRevision||revision!=runRevision)return;
         if(text.empty()){   // (an engine that writes it to a file instead)
             std::ifstream in(project->state/"para",std::ios::binary|std::ios::ate);
             const auto size=in.tellg();if(size<=0)return;
@@ -197,6 +197,8 @@
             auto page=::spliceParagraph(pages[n],text,root,live,&why);
             if(!page){if(why!="not on this page")reason=why;continue;}
             pages[n]=std::move(*page);
+            if(currentPredictionForPass(n))predicted.reset();
+            stopsReady=false;
             // (its positions are this pass's text's now: the edits since, for clicks and the next splice)
             pageChanges[n]=runChangeCount;
             // (its own raster, drawn from the last; and not the page TeX ships next, whatever its line)

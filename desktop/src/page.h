@@ -36,7 +36,7 @@ struct Font {
     double size{}, slant{}, extend{1};
     struct Metrics { double advance, left, right; }; // horizontal ink bounds relative to the origin
     mutable std::map<int,Metrics> metrics;
-    struct Component { int font,code; double dx; };
+    struct Component { int font,code; double dx,dy; };
     std::map<int,std::vector<Component>> components;
 };
 struct Page {
@@ -59,9 +59,12 @@ class Painter {
     struct Impl;
     std::unique_ptr<Impl> impl;
     const Font::Metrics& metrics(const Page& page,const Item& item);
+    void wrapPrediction(Page& page,size_t at,double base,double em,wxRect2DDouble& damage);
 public:
     Painter();
     ~Painter();
+    void setNight(bool enabled);
+    static wxColour paperColor(bool night);
     // slot: the sheet's place in the document. A page new to it is drawn as the one it showed
     // before with what changed drawn again (a keystroke's page: its paragraph's lines).
     void drawSheet(wxGraphicsContext& gc, const Page& page, const fs::path& project,
@@ -75,6 +78,11 @@ public:
     void draw(wxGraphicsContext& gc, const Page& page, const fs::path& project,
               const std::vector<size_t>* only = nullptr);
     double advance(const Page& page,const Item& item);
+    // Predict an ordinary text edit until TeX supplies the real line breaks.
+    bool predict(Page& page,const fs::path& file,int start,int end,std::string_view text,wxRect2DDouble& damage);
+    static wxRect bandRect(const Page& page,const wxRect2DDouble& damage,double scale);
+    wxBitmap predictionBitmap(const Page& page,const wxRect2DDouble& damage,double scale);
+    void drawPrediction(wxGraphicsContext& gc,const Page& page,const fs::path& project,const wxRect2DDouble& damage);
     std::pair<double,double> caretEdges(const Page& page,size_t index);
     std::optional<PageHit> hit(const Page& page, double x, double y);
 };
