@@ -143,7 +143,9 @@ class Frame:public wxFrame {
     struct Flash {PageBox box;wxLongLong start;};
     std::optional<Flash> flash;
     wxTimer flashTimer{this};
-    std::string baseline,baseRev,endRev,rangeAnchor;
+    // Empty endpoints follow HEAD and the working copy respectively. Explicit
+    // selections pin full commit IDs, independent of the order in the log.
+    std::string baseline,baseRev,endRev;
     std::map<fs::path,std::string> queuedSources;
     // The edit the next preview pass answers first (the resident engine sends its paragraph's lines
     // as soon as TeX broke them, and keeps a checkpoint at the paragraph's start): its file, the
@@ -276,6 +278,8 @@ private:
     wxStaticText *filename,*stat,*saveStat,*changeTitle,*changeFiles,*gitNote;
     Button *latexButton,*docButton,*splitButton,*marksButton,*gitButton,*commitButton,*branchButton,*push,*pull,*pdf,*baseButton,*figureButton;
     Button* referenceButton;
+    Button *compareFrom,*compareTo,*resetComparison;
+    wxStaticText* compareHint;
     wxBoxSizer* body;
     wxWindow* rightRule;
     std::vector<wxString> names;
@@ -332,14 +336,15 @@ private:
         });
         row->Add(zoomChoice,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);
         auto sep=panel(ribbon,line);sep->SetMinSize({1,50});row->Add(sep,0,wxALIGN_CENTER_VERTICAL|wxLEFT|wxRIGHT,8);
-        baseButton=new Button(ribbon,"",215,[this]{baseRev=endRev=rangeAnchor="";compare();drawHistory();});
+        baseButton=new Button(ribbon,"",165,[this]{safely([&]{selectComparison({},{});});});
+        baseButton->SetToolTip("Reset highlights to HEAD vs working copy");
         row->Add(baseButton,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,8);baseButton->Hide();
         stat=text(ribbon,"",13,false,muted);row->Add(stat,0,wxALIGN_CENTER_VERTICAL|wxLEFT,4);
         saveStat=new wxStaticText(ribbon,wxID_ANY,"",wxDefaultPosition,wxDefaultSize,wxST_ELLIPSIZE_END|wxALIGN_RIGHT|wxST_NO_AUTORESIZE);
         saveStat->SetMinSize({0,22});saveStat->SetFont(font(13));saveStat->SetForegroundColour(muted);
         row->Add(saveStat,1,wxALIGN_CENTER_VERTICAL|wxRIGHT,8);
         marksButton=new Button(ribbon,"Changes",73,[this]{setChanges(!showMarks);});
-        marksButton->SetToolTip("Highlight changes since the checked-out commit or the selected revision");
+        marksButton->SetToolTip("Toggle document highlights. Choose the comparison in the Git panel.");
         pdf=new Button(ribbon,"PDF",46,[this]{safely([&]{exportPdf();});});
         commentsButton=new Button(ribbon,"Comments",118,[this]{showComments(!commentsShown);});
         commentsButton->SetToolTip("Show comments. Ctrl+Alt+M adds a comment to the selection.");
@@ -370,7 +375,20 @@ private:
         s->Add(buttons,0,wxLEFT,12);gitNote=text(right,"",12,false,muted);s->Add(gitNote,0,wxEXPAND|wxLEFT|wxRIGHT,12);gitNote->Hide();
         s->AddSpacer(12);auto title=new wxBoxSizer(wxHORIZONTAL); title->Add(text(right,"COMMITS",12,true,muted),0,wxALIGN_CENTER_VERTICAL|wxRIGHT,6);
         branchButton=new Button(right,"main",78,[this]{safely([&]{branches();});});title->Add(branchButton);
-        s->Add(title,0,wxLEFT,12);s->AddSpacer(4);
+        title->AddStretchSpacer();
+        resetComparison=new Button(right,"Reset",55,[this]{safely([&]{selectComparison({},{});});});
+        resetComparison->SetToolTip("Compare HEAD with the working copy");
+        title->Add(resetComparison);
+        s->Add(title,0,wxEXPAND|wxLEFT|wxRIGHT,12);s->AddSpacer(8);
+        auto endpoints=new wxBoxSizer(wxHORIZONTAL);
+        compareFrom=new Button(right,"HEAD",94,[this]{safely([&]{chooseRevision(false);});});
+        compareTo=new Button(right,"Working copy",119,[this]{safely([&]{chooseRevision(true);});});
+        endpoints->Add(compareFrom,1);
+        endpoints->Add(text(right,utf("→"),15,true,muted),0,wxALIGN_CENTER_VERTICAL|wxLEFT|wxRIGHT,6);
+        endpoints->Add(compareTo,0);
+        s->Add(endpoints,0,wxEXPAND|wxLEFT|wxRIGHT,12);
+        compareHint=text(right,"",12,false,muted);
+        s->Add(compareHint,0,wxALL,10);
         history=new List(right,true,[this](int n,bool range){safely([&]{pickCommit(n,range);});});
         s->Add(history,1,wxEXPAND|wxLEFT|wxRIGHT,12);
     }
@@ -556,6 +574,7 @@ private:
         figureButton->Show(pv);
         zoomChoice->Show(pg);
         referenceButton->Show(pv||label(file.extension()).Lower()==".bib");
+        showComparisonStatus();
         marksButton->on(showMarks);pdf->Show(pv);pdf->Enable(pv&&!exporter);ribbon->Layout();root->Layout();sizeMiddle();arrangePages();
         updateMenus();
         if(commentCard)CallAfter([this]{placeCard();});
@@ -622,16 +641,20 @@ private:
         if(paths.empty())paths="No uncommitted changes.";else paths.Trim();
         changeFiles->SetLabel(paths);changeFiles->SetFont(font(13,false,!h.changes.empty()));
         commitButton->Enable(!h.changes.empty());push->Enable(h.remote);pull->Enable(h.remote);
-        std::vector<Row> rows;int n=0,selected=-1;
-        for(auto& c:h.commits){if(c.hash==baseRev||c.hash==endRev)selected=n;rows.push_back({utf(c.subject),utf(c.shortId+" · "+c.author+" · "+c.age),false,true,false,c.local});++n;}
-        if(rows.empty())rows.push_back({"No commits yet.","",false,false,true});
-        history->rangeStart=history->rangeEnd=-1;
-        if(!endRev.empty()){
-            int first=-1,last=-1;for(int i=0;i<int(h.commits.size());++i){
-                if(h.commits[i].hash==baseRev)first=i;if(h.commits[i].hash==endRev)last=i;}
-            if(first>=0&&last>=0){history->rangeStart=std::min(first,last);history->rangeEnd=std::max(first,last);}
+        showComparisonStatus();
+        std::vector<Row> rows;
+        int from=-1,to=-1;
+        const auto start=baseRev.empty()?head():baseRev;
+        for(const auto& c:h.commits){
+            std::string role;
+            if(c.hash==start){from=int(rows.size());role="From · ";}
+            if(c.hash==endRev){to=int(rows.size());role=from==to?"From / To · ":"To · ";}
+            if(rows.empty())role+="HEAD · ";
+            rows.push_back({utf(c.subject),utf(role+c.shortId+" · "+c.author+" · "+c.age),false,true,false,c.local});
         }
-        history->update(std::move(rows),selected);right->Layout();root->Layout();
+        if(rows.empty())rows.push_back({"No commits yet.","",false,false,true});
+        history->otherSelected=to>=0?from:-1;
+        history->update(std::move(rows),to>=0?to:from);right->Layout();root->Layout();
     }
     std::string oldFile(const std::string& rev,const fs::path& f){
         auto key=std::make_pair(rev,f);auto it=blobs.find(key);if(it!=blobs.end())return it->second;
@@ -640,54 +663,88 @@ private:
     }
     void setChanges(bool enabled){
         showMarks=enabled;settings.Write("changes",enabled);settings.Flush();
-        marksButton->on(enabled);updateMenus();arrangePages();
+        marksButton->on(enabled);showComparisonStatus();right->Layout();updateMenus();arrangePages();
+    }
+    bool customComparison() const {return !baseRev.empty()||!endRev.empty();}
+    void showComparisonStatus(){
+        const bool banner=customComparison()&&!gitShown&&showingDoc();
+        stat->Show(!banner&&showingDoc());baseButton->Show(banner);
+        if(!project||!project->history.repository)return;
+        const bool available=!project->history.commits.empty();
+        auto from=baseRev.empty()?(available?"HEAD":"Empty tree"):baseRev.substr(0,7);
+        auto to=endRev.empty()?"Working copy":endRev.substr(0,7);
+        compareFrom->SetLabel(utf(from+"  ▾"));compareTo->SetLabel(utf(to+"  ▾"));
+        compareFrom->SetToolTip(utf(baseRev.empty()?"Start at the checked-out commit":"Start at "+baseRev));
+        compareTo->SetToolTip(utf(endRev.empty()?"Include staged and unstaged edits":"End at "+endRev));
+        compareFrom->Enable(available);compareTo->Enable(available);
+        compareFrom->on(!baseRev.empty());compareTo->on(!endRev.empty());
+        resetComparison->Enable(customComparison());
+        compareHint->SetLabel(!showMarks?"Highlights off":!available?"No commits to compare":
+                              "Click to set start. Shift-click to set end.");
+        if(banner){baseButton->SetLabel(utf(from+" → "+to+"  ×"));baseButton->on(true);}
+    }
+    void chooseRevision(bool end){
+        if(!project)return;
+        // A popup runs a nested event loop. Keep the IDs that were shown
+        // even if the Git watcher refreshes the log before the user chooses.
+        const auto commits=project->history.commits;
+        const auto& current=end?endRev:baseRev;
+        wxMenu menu;
+        constexpr int first=4000;
+        menu.AppendCheckItem(first,end?"Working copy":"HEAD (checked-out commit)")->Check(current.empty());
+        menu.AppendSeparator();
+        for(size_t n=0;n<commits.size();++n){
+            const auto& c=commits[n];
+            wxString title=utf(c.subject);
+            if(title.size()>64)title=title.Left(63)+utf("…");
+            title.Replace("&","&&");title.Replace("\t"," ");
+            menu.AppendCheckItem(first+1+int(n),utf(c.shortId)+"   "+title)->Check(c.hash==current);
+        }
+        auto button=end?compareTo:compareFrom;
+        int choice=button->GetPopupMenuSelectionFromUser(menu,{0,button->GetSize().y});
+        if(choice<first||choice>first+int(commits.size()))return;
+        auto rev=choice==first?std::string{}:commits[choice-first-1].hash;
+        selectComparison(end?baseRev:rev,end?rev:endRev);
     }
     void compare(bool currentOnly=false){
         if(!currentOnly)marks.clear();
-        stat->Show(baseRev.empty()&&showingDoc());baseButton->Show(!baseRev.empty()&&showingDoc());
-        std::string from=baseRev.empty()?head():baseRev, to=endRev;
-        if(!baseRev.empty()){
-            std::string caption="Changes since "+baseRev.substr(0,7);
-            const auto& commits=project->history.commits;
-            auto hit=std::find_if(commits.begin(),commits.end(),[&](const Commit& c){return c.hash==baseRev;});
-            if(hit!=commits.end())caption+="  "+hit->subject.substr(0,42)+"  ·  "+hit->age;
-            if(!endRev.empty()){
-                auto& v=project->history.commits;
-                auto pos=[&](auto& h){return std::find_if(v.begin(),v.end(),[&](auto& c){return c.hash==h;});};
-                auto a=pos(baseRev),b=pos(endRev);if(a!=v.end()&&b!=v.end()){
-                    from=std::max(a,b)->hash+"^";to=std::min(a,b)->hash;
-                    caption="Changes in "+std::to_string(std::abs(a-b)+1)+" commits, "+from.substr(0,7)+" ... "+to.substr(0,7)+"  ·  added / deleted";
-                }
-
-            }
-            auto fullCaption=utf(caption)+wxString::FromUTF8("   \xc3\x97");
-            baseButton->SetLabel(fullCaption);
-            baseButton->SetMinSize({baseButton->GetTextExtent(fullCaption).x+baseButton->FromDIP(48),28});baseButton->on(true);stat->Show(false);
-        }
+        const auto from=baseRev.empty()?head():baseRev;
         if(project->history.repository&&project->history.loaded){
             std::set<fs::path> paths{file};
             if(!currentOnly){
                 paths.insert(editedSources.begin(),editedSources.end());
                 for(auto& change:project->history.changes)paths.insert(change.file);
-                if(!baseRev.empty())for(auto& page:pages)for(auto& item:page.items)
+                if(customComparison())for(auto& page:pages)for(auto& item:page.items)
                     if(!item.source.file.empty())paths.insert(item.source.file.lexically_normal());
             }
             for(auto& path:paths){
                 if(!isTex(path)||std::find(project->files.begin(),project->files.end(),path)==project->files.end())continue;
                 auto work=textOf(path);
                 auto before=from.empty()?std::string{}:oldFile(from,path);
-                marks[path]=to.empty()?compareText(before,work,work):compareText(before,oldFile(to,path),work);
+                marks[path]=endRev.empty()?compareText(before,work,work):compareText(before,oldFile(endRev,path),work);
             }
             placeDeletions();
         }
         ribbon->Layout();canvas->Refresh();
     }
-    void pickCommit(int n,bool range){
+    // Keep both a live comparison and an A -> B comparison aligned with the
+    // editable document while TeX catches up. Never invoke Git on a keystroke.
+    void updateLiveMarks(const std::string& work){
+        auto base=blobs.find({baseRev.empty()?head():baseRev,file});
+        if(base==blobs.end())return;
+        if(endRev.empty())marks[file]=compareText(base->second,work,work);
+        else if(auto end=blobs.find({endRev,file});end!=blobs.end())
+            marks[file]=compareText(base->second,end->second,work);
+    }
+    void selectComparison(std::string from,std::string to){
+        baseRev=std::move(from);endRev=std::move(to);
+        showMarks=true;marksButton->on(true);updateMenus();drawHistory();compare();
+    }
+    void pickCommit(int n,bool end){
         if(!project||size_t(n)>=project->history.commits.size())return;
         auto h=project->history.commits[n].hash;
-        if(range&&!rangeAnchor.empty()){baseRev=rangeAnchor;endRev=h;}
-        else{baseRev=h==baseRev&&endRev.empty()?"":h;rangeAnchor=baseRev;endRev.clear();}
-        showMarks=true;marksButton->on(true);updateMenus();compare();drawHistory();
+        if(end)selectComparison(baseRev,h==endRev?"":h);
+        else selectComparison(h==baseRev&&endRev.empty()?"":h,{});
     }
     std::string head() const {
         return project->history.commits.empty()?std::string{}:project->history.commits.front().hash;
@@ -1047,10 +1104,7 @@ private:
             // A progressive pass can put the edited paragraph on screen well
             // before the last page arrives. Mark it from the in-memory text
             // against the cached checkout, without waiting for disk or Git.
-            if(showMarks&&endRev.empty()){
-                auto base=blobs.find({baseRev.empty()?head():baseRev,file});
-                if(base!=blobs.end())marks[file]=compareText(base->second,content,content);
-            }
+            if(showMarks)updateLiveMarks(content);
             if(!project->entry.empty()){
                 size_t at=0;const size_t n=std::min(baseline.size(),content.size());
                 while(at<n&&baseline[at]==content[at])++at;
@@ -1328,7 +1382,7 @@ private:
         pendingChanges.clear();predicted.reset();
         releaseDocuments();figures.clear();editedSources.clear();deletions.clear();
         project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();queuedSources.clear();formatMemo.ok=false;caret.reset();painter=std::make_unique<Painter>();
-        baseRev=endRev=rangeAnchor="";dirty=false;valid=false;pageFocus=false;++revision;message->reset();note("");report("");
+        baseRev.clear();endRev.clear();dirty=false;valid=false;pageFocus=false;++revision;message->reset();note("");report("");
         commentCard->fold();
         loadFolders();trace("folders");
         safely([&]{comments.open(project->folder,head());});
@@ -2840,13 +2894,7 @@ void closePicker(){
             predicted->revision=revision;
             // Show the local run before starting a pass or touching disk.
             auto n=predicted->n;
-            if(showMarks&&endRev.empty()){
-                auto base=blobs.find({baseRev.empty()?head():baseRev,file});
-                if(base!=blobs.end()){
-                    auto value=str(source->GetText());
-                    marks[file]=compareText(base->second,value,value);
-                }
-            }
+            if(showMarks&&!blobs.empty())updateLiveMarks(str(source->GetText()));
             echoing=n<sheets.size()&&!flash&&!zoomTimer.IsRunning()&&canvas->GetContentScaleFactor()==1&&
                 (!commentsShown||(comments.threads().empty()&&!commentCard->composing()))&&
                 sheets[n].x==std::round(sheets[n].x)&&sheets[n].y==std::round(sheets[n].y);

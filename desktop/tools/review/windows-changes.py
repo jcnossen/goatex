@@ -14,8 +14,25 @@ undo = importlib.import_module("windows-undo")
 
 
 def git(ed, *args):
-    subprocess.run(["git", "-C", str(ed.folder), "-c", "user.name=Review",
-                    "-c", "user.email=review@example.invalid", *args], check=True, capture_output=True)
+    return subprocess.run(["git", "-C", str(ed.folder), "-c", "user.name=Review",
+                           "-c", "user.email=review@example.invalid", *args],
+                          check=True, capture_output=True).stdout.decode().strip()
+
+
+def endpoints(ed, start, end):
+    return (views.named(ed, start+"  ▾"), views.named(ed, end+"  ▾"))
+
+
+def choose_endpoint(ed, button, shortcut, expected):
+    # Let the native popup run its own event loop.
+    assert u.PostMessageW(button, 0x202, 0, (5 << 16) | 5)
+    menu = until(lambda: next((h for h, cls, _ in windows(desk=gui.desktop)
+                               if cls == "#32768" and u.IsWindowVisible(h)), None))
+    handle = u.SendMessageW(menu, 0x01E1, 0, 0)
+    labels = views.menu_labels(handle)
+    assert labels[0] == expected and len(labels) >= 5, labels
+    views.choose(menu, shortcut)
+    until(lambda: not u.IsWindowVisible(menu))
 
 
 def command(ed, label, checked):
@@ -74,6 +91,7 @@ def check_changes():
                 "Showing the deleted words added a caret-like mark to the replacement")
             grab(ed.frame, gui.output / "working-copy.png")
             command(ed, "Highlight changes", False)
+            assert views.named(ed, "Highlights off")
             assert not deleted(ed, sample) and not green(ed, sample, "green")
             command(ed, "Highlight changes", True)
             assert deleted(ed, sample) and green(ed, sample, "reeds")
@@ -87,16 +105,55 @@ def check_changes():
             assert not deleted(ed, sample)
             commits = max((h for h, _, title in windows(parent=ed.frame) if title == "wxVListBox"),
                           key=lambda h: dimensions(h)[0])
+            c, b, a = [rev[:7] for rev in git(ed, "log", "-3", "--format=%H").splitlines()]
+            assert all(endpoints(ed, "HEAD", "Working copy"))
+            grab(ed.frame, gui.output / "head-working.png")
             click(commits, 40, 120)  # Original commit, two below HEAD.
             until(lambda: green(ed, sample, "green") and green(ed, sample, "reeds"))
-            click(commits, 40, 120)
-            until(lambda: not green(ed, sample, "green") and not green(ed, sample, "reeds"))
+            assert all(endpoints(ed, a, "Working copy"))
+            # A -> B excludes the later main-file change in C.
+            click(commits, 40, 70, shift=True)
+            until(lambda: all(endpoints(ed, a, b)) and not green(ed, sample, "green"))
+            assert green(ed, sample, "reeds")
+            grab(ed.frame, gui.output / "a-to-b.png")
+            choose_endpoint(ed, endpoints(ed, a, b)[1], "w", "Working copy")
+            until(lambda: green(ed, sample, "green") and green(ed, sample, "reeds"))
+            assert all(endpoints(ed, a, "Working copy"))
+            # B -> C must not include the change already committed in B.
+            click(commits, 40, 70)
+            click(commits, 40, 20, shift=True)
+            until(lambda: all(endpoints(ed, b, c)) and green(ed, sample, "green"))
+            assert not green(ed, sample, "reeds")
+            # A new edit stays outside the pinned snapshots, even after reflow.
+            before = ed.pages()
+            ed.click_text("Meadow", twice=True)
+            gui.type_text(ed.tid, "Woodland")
+            undo.check(ed, work.replace("Meadow", "Woodland"), changed=before)
+            assert not green(ed, sample, "Woodland") and green(ed, sample, "green")
+            undo.shortcut(ed)
+            undo.check(ed, work, before)
             click(commits, 40, 20)
             click(commits, 40, 70, shift=True)
-            until(lambda: green(ed, sample, "green") and green(ed, sample, "reeds"))
-            banner = next(h for h, _, title in windows(parent=ed.frame) if title.startswith("Changes in 2 commits"))
-            click(banner)
+            until(lambda: all(endpoints(ed, c, b)) and not green(ed, sample, "green"))
+            assert not green(ed, sample, "reeds") and deleted(ed, sample)
+            click(views.named(ed, "Reset"))
+            until(lambda: all(endpoints(ed, "HEAD", "Working copy")) and not deleted(ed, sample))
+            click(commits, 40, 120)
+            choose_endpoint(ed, endpoints(ed, a, "Working copy")[0], "h", "HEAD (checked-out commit)")
             until(lambda: not green(ed, sample, "green") and not green(ed, sample, "reeds"))
+            assert all(endpoints(ed, "HEAD", "Working copy"))
+            # The compact status is still accessible when the log is closed.
+            click(commits, 40, 120)
+            click(commits, 40, 70, shift=True)
+            click(views.named(ed, "Git"))
+            banner = until(lambda: views.named(ed, f"{a} → {b}  ×"))
+            grab(ed.frame, gui.output / "comparison-banner.png")
+            click(banner)
+            until(lambda: not u.IsWindowVisible(banner))
+            click(views.named(ed, "Git"))
+            until(lambda: all(endpoints(ed, "HEAD", "Working copy")))
+            assert git(ed, "rev-parse", "HEAD")[:7] == c and not git(ed, "status", "--porcelain")
+            print("PASS exact snapshots in both directions, pinned edits, endpoint menus and reset", flush=True)
             (ed.folder / "notes.tex").write_bytes(gui.NOTES.encode())
             until(lambda: "stones" in "".join(c for c, _, _ in ed.glyphs()) and green(ed, sample, "stones"))
             (ed.folder / "notes.tex").write_bytes(notes.encode())

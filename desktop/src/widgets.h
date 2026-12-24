@@ -146,11 +146,11 @@ class List:public wxVListBox {
     }
     wxCoord OnMeasureItem(size_t n) const override{return gitList?50:rows[n].heading?31:27;}
     void OnDrawBackground(wxDC& dc,const wxRect& r,size_t n)const override{
-        dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush((selected==int(n)||(int(n)>=rangeStart&&int(n)<=rangeEnd))?select:paper));dc.DrawRoundedRectangle(r,5);
+        dc.SetPen(*wxTRANSPARENT_PEN);dc.SetBrush(wxBrush((selected==int(n)||otherSelected==int(n))?select:paper));dc.DrawRoundedRectangle(r,5);
     }
 public:
     std::vector<Row> rows;
-    int selected=-1, rangeStart=-1, rangeEnd=-1;
+    int selected=-1,otherSelected=-1;
     List(wxWindow* p,bool commits,std::function<void(int,bool)> cb):wxVListBox(p,wxID_ANY,wxDefaultPosition,wxDefaultSize,wxBORDER_NONE),
         gitList(commits),pick(std::move(cb)){
         SetBackgroundColour(paper);SetName(commits?"Commits":"Project files");
