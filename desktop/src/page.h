@@ -59,7 +59,7 @@ class Painter {
     struct Impl;
     std::unique_ptr<Impl> impl;
     const Font::Metrics& metrics(const Page& page,const Item& item);
-    void wrapPrediction(Page& page,size_t at,double base,double em,wxRect2DDouble& damage);
+    void wrapPrediction(Page& page,size_t at,double base,double em,double growth,wxRect2DDouble& damage);
 public:
     Painter();
     ~Painter();

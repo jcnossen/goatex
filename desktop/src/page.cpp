@@ -944,7 +944,7 @@ double Painter::advance(const Page& page,const Item& item){
 // Carry whole words down the existing text column. Retain TeX's glyph spacing,
 // baselines, superscripts and virtual glyph components within each run. TeX
 // will supply exact justification, hyphenation and page breaks shortly.
-void Painter::wrapPrediction(Page& page,size_t at,double base,double em,wxRect2DDouble& damage){
+void Painter::wrapPrediction(Page& page,size_t at,double base,double em,double growth,wxRect2DDouble& damage){
     auto& items=page.items;
     struct Row {size_t start,end;double x,y,right;};
     std::vector<Row> rows;
@@ -972,6 +972,18 @@ void Painter::wrapPrediction(Page& page,size_t at,double base,double em,wxRect2D
         left=std::min(left,row.x);
         limit=std::max(limit,row.right);
         if(dy<1.6*em)step=dy;
+    }
+    // Nearby short paragraphs can all be narrower than the unedited line.
+    // Their ends cannot be its column edge. Wrapping there both moves the
+    // caret into the next paragraph and clips the old ink out of the repaint.
+    if(here.right-growth>limit+.25*em&&current+1<rows.size()){
+        size_t last=here.end-1;
+        while(last>here.start&&items[last].kind=='C')--last;
+        const auto& a=items[last].source;
+        const auto& b=items[rows[current+1].start].source;
+        // A normal continuation may still need wrapping at a narrow column
+        // edge. Only reject the estimate across a gap in the source markup.
+        if(!a.file.empty()&&a.file==b.file&&b.offset>a.offset+a.length+2)return;
     }
     if(limit-left<.55*(here.right-left))limit=page.width-std::min(left,3*em);
     limit=std::min(limit,page.width-em);
@@ -1118,7 +1130,7 @@ bool Painter::predict(Page& page,const fs::path& file,int start,std::string_view
                         right-model.x+width+1.9*font.size,1.46*font.size);
     if(damage.m_width<=0)damage=band;
     else {wxRect2DDouble combined;wxRect2DDouble::Union(damage,band,&combined);damage=combined;}
-    if(width>removed)wrapPrediction(page,index,model.y,font.size,damage);
+    if(width>removed)wrapPrediction(page,index,model.y,font.size,width-removed,damage);
     return true;
 }
 

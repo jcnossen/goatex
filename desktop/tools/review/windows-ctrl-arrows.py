@@ -206,6 +206,9 @@ def pending():
     trace = gui.output/"pending.trace"
     with patch.dict(os.environ, GOATEX_RESIDENT="0", GOATEX_TRACE=str(trace)), gui.opened(body) as ed:
         views.view(ed, "Document")
+        glyphs = ed.glyphs()
+        text = "".join(g[0] for g in glyphs)
+        _, bold_x, bold_y = glyphs[text.index("bold")]
         ed.click_text("quiet", 2)
         flow.input_burst(ed, [ord("J")])
         keys = [RIGHT]*8 + [LEFT]*6 + [DOWN]*2 + [UP]*2 + [RIGHT]*4
@@ -215,6 +218,9 @@ def pending():
         assert "up to date" not in log[log.rindex(" edit\n", 0, log.rindex(" edit\n")):]
         assert all(a != b for a, b in zip(points, points[1:])), ("stalled", points)
         assert points[1] == points[13] and points[2] == points[-1], points
+        # A short paragraph below this line cannot dictate its wrap width.
+        x, y = points[2]
+        assert abs(bold_x-x) < 12 and abs(bold_y-y) < 10, ("spurious wrap", points)
         expected = body.replace("quiet", "qujiet").replace("{bold}", "{kbold}")
         views.wait_text(ed.folder/"main.tex", lambda s: s == gui.document(expected), "Insertion during TeX")
         print("PASS", len(keys), "Ctrl+Arrows and exact insertion while typesetting", flush=True)
