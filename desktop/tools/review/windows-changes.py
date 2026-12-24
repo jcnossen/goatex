@@ -24,6 +24,17 @@ def endpoints(ed, start, end):
     return (views.named(ed, start+"  ▾"), views.named(ed, end+"  ▾"))
 
 
+def timeline_menu(ed, commits, row, action):
+    menu, items = views.popup(ed, 40, 50*row+16, commits)
+    assert [s.replace("&", "") for s in items] == [
+        "Display changes from here", "Display changes until here"], items
+    if action is None:
+        assert u.PostMessageW(menu, 0x100, 0x1B, 0)  # Escape
+    else:
+        views.choose(menu, {"from": "f", "until": "u"}[action])
+    until(lambda: not u.IsWindowVisible(menu))
+
+
 def check_graph():
     with gui.opened(git_project=True, preferences="theme=Light\n") as ed:
         until(lambda: all(endpoints(ed, "HEAD", "Working copy")))
@@ -49,8 +60,9 @@ def check_graph():
                 return all(bytes((115, 132, 7)) in pixels[i:i+8] for i in range(0, len(pixels), 8))
             until(lambda: any(connected(y) for y in range(50, 201, 50)))
         grab(ed.frame, gui.output / "branch-graph.png")
-        click(commits, 10, 50*order.index(draft)+16)
-        click(commits, 10, 50*order.index(side)+16, shift=True)
+        timeline_menu(ed, commits, order.index(side), "until")
+        until(lambda: all(endpoints(ed, "HEAD", side[:7])))
+        timeline_menu(ed, commits, order.index(draft), "from")
         until(lambda: all(endpoints(ed, draft[:7], side[:7])))
         grab(ed.frame, gui.output / "branch-comparison.png")
         # Move only a remote ref. Its tip must now precede HEAD, without
@@ -155,6 +167,17 @@ def check_changes():
             c, b, a = [rev[:7] for rev in git(ed, "log", "-3", "--format=%H").splitlines()]
             assert all(endpoints(ed, "HEAD", "Working copy"))
             grab(ed.frame, gui.output / "head-working.png")
+            command(ed, "Highlight changes", False)
+            timeline_menu(ed, commits, 2, "from")
+            until(lambda: all(endpoints(ed, a, "Working copy")) and green(ed, sample, "green"))
+            timeline_menu(ed, commits, 1, "until")
+            until(lambda: all(endpoints(ed, a, b)) and not green(ed, sample, "green"))
+            assert green(ed, sample, "reeds")
+            timeline_menu(ed, commits, 0, None)
+            assert all(endpoints(ed, a, b)) and green(ed, sample, "reeds")
+            click(views.named(ed, "Reset"))
+            until(lambda: all(endpoints(ed, "HEAD", "Working copy")) and not green(ed, sample, "reeds"))
+            print("PASS timeline right-click in either order, highlights, cancel and reset", flush=True)
             click(commits, 40, 120)  # Original commit, two below HEAD.
             until(lambda: green(ed, sample, "green") and green(ed, sample, "reeds"))
             assert all(endpoints(ed, a, "Working copy"))

@@ -390,6 +390,7 @@ private:
         compareHint=text(right,"",12,false,muted);
         s->Add(compareHint,0,wxALL,10);
         history=new List(right,true,[this](int n,bool range){safely([&]{pickCommit(n,range);});});
+        history->Bind(wxEVT_CONTEXT_MENU,[this](wxContextMenuEvent& e){safely([&]{commitMenu(e);});});
         s->Add(history,1,wxEXPAND|wxLEFT|wxRIGHT,12);
     }
     void applyTheme(bool force=false){
@@ -751,6 +752,23 @@ private:
         auto h=project->history.graph[n].hash;
         if(end)selectComparison(baseRev,h==endRev?"":h);
         else selectComparison(h==baseRev&&endRev.empty()?"":h,{});
+    }
+    void commitMenu(wxContextMenuEvent& e){
+        const bool keyboard=e.GetPosition()==wxDefaultPosition;
+        auto pt=keyboard?wxDefaultPosition:history->ScreenToClient(e.GetPosition());
+        int n=keyboard?history->selected:history->VirtualHitTest(pt.y);
+        if(!project||size_t(n)>=project->history.graph.size())return;
+        if(keyboard)pt=history->GetItemRect(n).GetBottomLeft();
+        // The log can refresh while the native menu is open.
+        const auto hash=project->history.graph[n].hash;
+        enum {FromHere=3300,UntilHere};
+        wxMenu menu;
+        menu.Append(FromHere,"Display changes &from here");
+        menu.Append(UntilHere,"Display changes &until here");
+        switch(history->GetPopupMenuSelectionFromUser(menu,pt)){
+        case FromHere:selectComparison(hash,endRev);break;
+        case UntilHere:selectComparison(baseRev,hash);break;
+        }
     }
     std::string head() const {
         return project->history.commits.empty()?std::string{}:project->history.commits.front().hash;
