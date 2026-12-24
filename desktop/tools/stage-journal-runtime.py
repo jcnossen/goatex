@@ -5,9 +5,12 @@ latex-recommended, latex-extra, fonts-recommended and plain-generic.
 Pass --dist for an unpacked texmf-dist overlay on the system distribution.
 """
 import argparse
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import tempfile
 
 
 PACKAGES = (
@@ -21,6 +24,46 @@ PACKAGES = (
     *(f"fonts/{kind}/{family}" for kind in ("tfm/adobe", "vf/adobe", "type1/urw")
       for family in ("times", "helvetic", "courier")),
 )
+
+
+def stage_bold_greek(target):
+    """Supply the eleven missing OT1 capitals in PSNFSS Times Bold."""
+    vf = target / "fonts/vf/adobe/times/ptmb7t.vf"
+    tfm = target / "fonts/tfm/adobe/times/ptmb7t.tfm"
+    # The original virtual font draws a solid rule and emits a warning.
+    # Use the shipped Computer Modern Bold outlines *and* their metrics so
+    # scripts, caret positions, the preview and exported PDF agree.
+    env = dict(os.environ, TFMFONTS=str(target / "fonts/tfm") + "//")
+    vpl = subprocess.check_output(["vftovp", "-charcode-format=octal", vf, tfm],
+                                  env=env, text=True)
+    if "missing glyph `Sigma'" not in vpl:
+        return
+    cm = subprocess.check_output(["tftopl", "-charcode-format=octal",
+                                  target / "fonts/tfm/public/cm/cmbx10.tfm"], text=True)
+    if vpl.count("(MAPFONT ") != 1 or "(MAPFONT D 0" not in vpl or "(LIGTABLE" not in vpl:
+        raise ValueError("Unexpected Times Bold virtual font layout")
+    # TFM has only 15 nonzero heights. Reuse the nearest Times height to
+    # prevent vptovf from rounding metrics of unrelated letters.
+    heights = re.findall(r"\(CHARHT R ([\d.]+)\)", vpl)
+    vpl = vpl.replace("(LIGTABLE", "(MAPFONT D 1 (FONTNAME cmbx10))\n(LIGTABLE", 1)
+    names = "Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega".split()
+    for code, name in enumerate(names):
+        block = rf"(?ms)^\(CHARACTER O {code:o}\n(.*?)^   \)$"
+        original, fallback = re.search(block, vpl), re.search(block, cm)
+        if not original or not fallback or f"missing glyph `{name}'" not in original[0]:
+            raise ValueError(f"Unexpected OT1 glyph for {name}")
+        width = re.search(r"\(CHARWD R ([\d.]+)\)", fallback[1])[1]
+        desired = float(re.search(r"\(CHARHT R ([\d.]+)\)", fallback[1])[1])
+        height = min(heights, key=lambda h: abs(float(h) - desired))
+        packet = (f"(CHARACTER O {code:o}\n   (CHARWD R {width})\n   (CHARHT R {height})\n"
+                  f"   (MAP (SELECTFONT D 1) (SETCHAR O {code:o}))\n   )")
+        vpl = vpl[:original.start()] + packet + vpl[original.end():]
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work)
+        (path / "bold.vpl").write_text(vpl, encoding="ascii")
+        subprocess.run(["vptovf", "bold.vpl", "bold.vf", "bold.tfm"], cwd=path, check=True)
+        shutil.copyfile(path / "bold.vf", vf)
+        shutil.copyfile(path / "bold.tfm", tfm)
 
 
 def stage(runtime, roots):
@@ -44,6 +87,7 @@ def stage(runtime, roots):
         for line in script.read_text(encoding="latin-1").splitlines():
             if line.startswith("rsfs") and line.split()[0] not in present:
                 output.write("\n" + line + "\n")
+    stage_bold_greek(target)
     subprocess.run(["mktexlsr", str(target)], check=True)
     print(f"Staged {len(PACKAGES)} journal dependencies in {target}", flush=True)
 

@@ -29,6 +29,7 @@ def main():
                    "caret-fonts": "windows-caret-fonts", "caret-navigation": "windows-caret-navigation",
                    "zoom": "windows-zoom", "flow": "windows-flow", "backspace": "windows-backspace",
                    "undo": "windows-undo", "changes": "windows-changes",
+                   "sigma": "windows-sigma",
                    "themes": "windows-themes", "views": "windows-views", "comments": "windows-comments",
                    "starters": "windows-starters", "remote": "windows-remote",
                    "references": "windows-references", "import": "windows-import", "paper": "windows-paper"}

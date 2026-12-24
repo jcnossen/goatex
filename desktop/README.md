@@ -60,6 +60,8 @@ python3 tools/stage-template-runtime.py build/ui/runtime
 python3 tools/stage-journal-runtime.py build/ui/runtime
 ```
 
+Journal staging uses TeX Live’s `vftovp`, `tftopl` and `vptovf` to fill 11 missing Greek capitals in the Times Bold virtual font with Computer Modern Bold. This affects both the desktop preview and PDF export. Run `python tools/review/headless.py APP_DIR --suite sigma` on Windows to check both.
+
 For journal fonts and styles, also install `texlive-fonts-recommended` and `texlive-plain-generic` before staging. To include PDF figures, download the standard `pypdfium2==5.15.2` wheel for the target platform with `python -m pip download --no-deps --only-binary=:all: --platform win_amd64 pypdfium2==5.15.2` or substitute `manylinux_2_17_x86_64` for Linux. Run `python tools/stage-pdf-figures.py PATH_TO_WHEEL OUTPUT_DIR` after staging the engine. This extracts the native library and license notices. No Python or JavaScript runtime is needed in the app.
 
 For Windows, cross-compile the engine with the MinGW-w64 x86-64 compiler, configure with `--host=x86_64-w64-mingw32 --build=x86_64-linux-gnu`, and use output names ending in `.exe`. The packaged UI uses the wxWidgets 3.2.6 GCC 13.2 SDK and a static FreeType build. Run `tools/build-windows-ui.sh SDK_DIR FREETYPE_SOURCE FREETYPE_ARCHIVE OUTPUT_DIR`. Keep the MinGW runtime DLLs, wx DLLs, `goatex-engine.exe`, `goatex-pdf.exe`, `goatex-bibtex.exe`, `goat.png`, `templates/` and `runtime/` beside the GUI. A portable MinGit installation belongs in `git/`. Generate a fresh example with `python tools/review-fixture.py OUTPUT_DIR/examples/paper`.
