@@ -1992,7 +1992,8 @@ private:
         gc.DrawRectangle(x-width/2,baseline-height*.8,width,height);
     }
     struct DeletedNote {
-        double x,y,size;
+        std::optional<double> markerX;
+        double y,size;
         wxString text;
         std::vector<std::pair<wxPoint,wxString>> lines;
     };
@@ -2009,7 +2010,7 @@ private:
                     glyphs.emplace(item.source.offset,std::make_pair(n,&item));
             for(auto& d:diff.deleted){
                 if(glyphs.empty()){
-                    if(path==project->entry&&!pages.empty())deletions[0].push_back({0,0,0,utf(d.text)});
+                    if(path==project->entry&&!pages.empty())deletions[0].push_back({{},0,0,utf(d.text)});
                     continue;
                 }
                 auto it=glyphs.lower_bound(d.offset);
@@ -2021,8 +2022,12 @@ private:
                 if(tail)--it;
                 auto [n,i]=it->second;
                 auto& page=pages[n];auto f=page.fonts.find(i->font);if(f==page.fonts.end())continue;
-                double x=i->x+(tail?painter->advance(page,*i):0);
-                deletions[n].push_back({x,i->y,f->second.size,utf(d.text)});
+                // A replacement already has a green highlight. Only a pure
+                // deletion needs a position marker beside the printed text.
+                std::optional<double> markerX;
+                if(!diff.addition(d.offset)&&(tail||!diff.addition(i->source.offset)))
+                    markerX=i->x+(tail?painter->advance(page,*i):0);
+                deletions[n].push_back({markerX,i->y,f->second.size,utf(d.text)});
             }
         }
         if(hadNotes||!deletions.empty())arrangePages();
@@ -2068,8 +2073,10 @@ private:
         const bool night=theme=="Night";
         gc.SetFont(font(12),wxColour(night?"#ffc3c1":"#873938"));gc.SetPen(*wxTRANSPARENT_PEN);
         for(auto& note:found->second){
-            gc.SetBrush(wxBrush(wxColour("#c46059")));
-            gc.DrawRectangle(note.x*k-1,(note.y-note.size*.8)*k,2,note.size*k);
+            if(note.markerX){
+                gc.SetBrush(wxBrush(wxColour("#c46059")));
+                gc.DrawRectangle(*note.markerX*k-1,(note.y-note.size*.8)*k,2,note.size*k);
+            }
             for(auto& [pt,line]:note.lines){
                 double w,h;gc.GetTextExtent(line,&w,&h);
                 gc.SetBrush(wxBrush(wxColour(night?"#502e35":"#fce5e4")));

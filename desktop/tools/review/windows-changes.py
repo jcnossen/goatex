@@ -40,6 +40,12 @@ def green(ed, sample, word):
                for b, g, r in zip(pixels[::4], pixels[1::4], pixels[2::4])) > 15
 
 
+def word_edge(ed, sample, word):
+    glyphs = ed.glyphs()
+    _, x, y = glyphs["".join(g[0] for g in glyphs).index(word)]
+    return sample(x - 6, y - 10, x + 3, y + 7)
+
+
 def deleted(ed, sample):
     width = dimensions(ed.canvas)[2]
     right = 22 + (width - 44) // 4
@@ -61,8 +67,11 @@ def check_changes():
             until(lambda: green(ed, sample, "green") and green(ed, sample, "reeds"))
             assert green(ed, sample, "hills") and not green(ed, sample, "Meadow")
             assert not deleted(ed, sample)
+            edges = [word_edge(ed, sample, w) for w in ("green", "reeds")]
             command(ed, "Show deleted text", True)
             assert deleted(ed, sample)
+            assert edges == [word_edge(ed, sample, w) for w in ("green", "reeds")], (
+                "Showing the deleted words added a caret-like mark to the replacement")
             grab(ed.frame, gui.output / "working-copy.png")
             command(ed, "Highlight changes", False)
             assert not deleted(ed, sample) and not green(ed, sample, "green")
@@ -125,6 +134,10 @@ def check_virtual_font():
             undo.check(ed, work.replace("SIMFLUX", "SIM7FLUX"), changed=before)
             until(lambda: green(ed, sample, "SIM7FLUX"))
             assert green(ed, sample, "multiple") and not green(ed, sample, "precision")
+            edge = word_edge(ed, sample, "SIM7FLUX")
+            command(ed, "Show deleted text", True)
+            assert deleted(ed, sample)
+            assert edge == word_edge(ed, sample, "SIM7FLUX"), "Extra bar before a live edit"
             grab(ed.frame, gui.output / "virtual-font-changes.png")
             undo.shortcut(ed)
             undo.check(ed, work, before)
@@ -142,9 +155,11 @@ def check_deletion():
         with latency.capture(ed) as sample:
             until(lambda: deleted(ed, sample))
             assert not green(ed, sample, "willow")
+            edge = word_edge(ed, sample, "willow")
             grab(ed.frame, gui.output / "deleted-sentence.png")
             command(ed, "Show deleted text", False)
             assert not deleted(ed, sample)
+            assert edge != word_edge(ed, sample, "willow"), "Pure deletion lost its location marker"
             assert (ed.folder / "main.tex").read_bytes() == work.encode()
             print("PASS deleted word and sentence in Document view with the Git panel closed")
 
