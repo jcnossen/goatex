@@ -645,13 +645,18 @@ private:
         std::vector<Row> rows;
         int from=-1,to=-1;
         const auto start=baseRev.empty()?head():baseRev;
-        for(const auto& c:h.commits){
+        GitGraph graph;
+        const auto checkedOut=head();
+        for(const auto& c:h.graph){
             std::string role;
             if(c.hash==start){from=int(rows.size());role="From · ";}
             if(c.hash==endRev){to=int(rows.size());role=from==to?"From / To · ":"To · ";}
-            if(rows.empty())role+="HEAD · ";
+            if(c.hash==checkedOut)role+="HEAD · ";
             rows.push_back({utf(c.subject),utf(role+c.shortId+" · "+c.author+" · "+c.age),false,true,false,c.local});
+            rows.back().graph=graph.add(c.hash,c.parents);
+            rows.back().branches=utf(c.branches);
         }
+        history->lanes=graph.width();
         if(rows.empty())rows.push_back({"No commits yet.","",false,false,true});
         history->otherSelected=to>=0?from:-1;
         history->update(std::move(rows),to>=0?to:from);right->Layout();root->Layout();
@@ -687,7 +692,7 @@ private:
         if(!project)return;
         // A popup runs a nested event loop. Keep the IDs that were shown
         // even if the Git watcher refreshes the log before the user chooses.
-        const auto commits=project->history.commits;
+        const auto commits=project->history.graph;
         const auto& current=end?endRev:baseRev;
         wxMenu menu;
         constexpr int first=4000;
@@ -696,6 +701,7 @@ private:
         for(size_t n=0;n<commits.size();++n){
             const auto& c=commits[n];
             wxString title=utf(c.subject);
+            if(!c.branches.empty())title="["+utf(c.branches)+"] "+title;
             if(title.size()>64)title=title.Left(63)+utf("…");
             title.Replace("&","&&");title.Replace("\t"," ");
             menu.AppendCheckItem(first+1+int(n),utf(c.shortId)+"   "+title)->Check(c.hash==current);
@@ -741,8 +747,8 @@ private:
         showMarks=true;marksButton->on(true);updateMenus();drawHistory();compare();
     }
     void pickCommit(int n,bool end){
-        if(!project||size_t(n)>=project->history.commits.size())return;
-        auto h=project->history.commits[n].hash;
+        if(!project||size_t(n)>=project->history.graph.size())return;
+        auto h=project->history.graph[n].hash;
         if(end)selectComparison(baseRev,h==endRev?"":h);
         else selectComparison(h==baseRev&&endRev.empty()?"":h,{});
     }

@@ -2,6 +2,7 @@
 import argparse
 import importlib
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import time
 
@@ -16,11 +17,57 @@ undo = importlib.import_module("windows-undo")
 def git(ed, *args):
     return subprocess.run(["git", "-C", str(ed.folder), "-c", "user.name=Review",
                            "-c", "user.email=review@example.invalid", *args],
-                          check=True, capture_output=True).stdout.decode().strip()
+                          check=True, capture_output=True, stdin=subprocess.DEVNULL).stdout.decode().strip()
 
 
 def endpoints(ed, start, end):
     return (views.named(ed, start+"  ▾"), views.named(ed, end+"  ▾"))
+
+
+def check_graph():
+    with gui.opened(git_project=True, preferences="theme=Light\n") as ed:
+        until(lambda: all(endpoints(ed, "HEAD", "Working copy")))
+        root = git(ed, "rev-parse", "HEAD")
+        tree = git(ed, "rev-parse", "HEAD^{tree}")
+        def commit(title, *parents, contents=tree):
+            args = [arg for p in parents for arg in ("-p", p)]
+            return git(ed, "commit-tree", contents, "-m", title, *args)
+        first = commit("Edit introduction", root)
+        side = commit("Revise measurements", root)
+        merge = commit("Merge observations", first, side)
+        draft = commit("Alternate conclusion", first)
+        git(ed, "update-ref", "refs/heads/results", side)
+        git(ed, "update-ref", "refs/remotes/origin/draft", draft)
+        git(ed, "update-ref", "HEAD", merge)
+        order = git(ed, "log", "--topo-order", "--format=%H", "HEAD", "--branches", "--remotes").splitlines()
+        commits = max((h for h, _, title in windows(parent=ed.frame) if title == "wxVListBox"),
+                      key=lambda h: dimensions(h)[0])
+        with latency.capture(SimpleNamespace(frame=ed.frame, canvas=commits)) as sample:
+            # A second lane must run through a row boundary, not just draw dots.
+            def connected(y):
+                pixels = sample(22, y-4, 24, y+4)
+                return all(bytes((115, 132, 7)) in pixels[i:i+8] for i in range(0, len(pixels), 8))
+            until(lambda: any(connected(y) for y in range(50, 201, 50)))
+        grab(ed.frame, gui.output / "branch-graph.png")
+        click(commits, 10, 50*order.index(draft)+16)
+        click(commits, 10, 50*order.index(side)+16, shift=True)
+        until(lambda: all(endpoints(ed, draft[:7], side[:7])))
+        grab(ed.frame, gui.output / "branch-comparison.png")
+        # Move only a remote ref. Its tip must now precede HEAD, without
+        # changing which commit the default document comparison uses.
+        ahead = commit("Remove draft", merge, contents=git(ed, "mktree"))
+        git(ed, "update-ref", "refs/remotes/origin/draft", ahead)
+        def refreshed():
+            click(commits, 10, 16)
+            return all(endpoints(ed, ahead[:7], "Working copy"))
+        until(refreshed)
+        with latency.capture(ed) as sample:
+            until(lambda: green(ed, sample, "meadow"))
+            click(views.named(ed, "Reset"))
+            until(lambda: not green(ed, sample, "meadow"))
+        grab(ed.frame, gui.output / "branch-ahead.png")
+        assert git(ed, "rev-parse", "HEAD") == merge and not git(ed, "status", "--porcelain")
+        print("PASS merge lines, remote branch, cross-branch comparison and unchanged checkout", flush=True)
 
 
 def choose_endpoint(ed, button, shortcut, expected):
@@ -227,6 +274,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("build/review"))
     args = parser.parse_args()
     gui.initialize(args.bin, args.out)
+    gui.case = "graph"
+    check_graph()
     gui.case = "virtual-font"
     check_virtual_font()
     gui.case = "changes"

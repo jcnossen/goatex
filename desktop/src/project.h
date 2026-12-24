@@ -13,7 +13,12 @@ bool isTex(const fs::path& path);
 bool isText(const fs::path& path);
 struct Command { int code; std::string output, error; };
 Command git(const fs::path& folder, std::vector<wxString> args);
-struct Commit { std::string hash, shortId, subject, author, age; bool local; };
+struct Commit {
+    std::string hash, shortId, subject, author, age;
+    bool local;
+    std::vector<std::string> parents;
+    std::string branches;
+};
 struct Change { std::string code; fs::path file; };
 struct History {
     bool repository=false, remote=false;
@@ -21,10 +26,12 @@ struct History {
     // and its history is read after the first pass (a Git call takes 100-400 ms on Windows).
     bool loaded=false;
     std::string branch;
-    std::vector<Commit> commits;
+    // Keep HEAD's history independent of the graph, which can start on another branch.
+    std::vector<Commit> commits,graph;
     std::vector<Change> changes;
     std::string prefix;
     fs::path gitDir,commonDir;
+    std::vector<fs::path> refDirs;
     std::string lastHead;
     std::string headStamp() const;
     bool readChanges(const fs::path& folder);

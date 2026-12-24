@@ -89,11 +89,14 @@ std::string History::headStamp() const {
     if(gitDir.empty()||commonDir.empty())return {};
     auto line=[](const fs::path& p){std::ifstream in(p);std::string s;std::getline(in,s);return s;};
     auto head=line(gitDir/"HEAD");
-    if(head.rfind("ref: refs/",0)!=0||head.find("..")!=head.npos)return head;
-    auto ref=line(commonDir/fs::u8path(head.substr(5)));
-    if(!ref.empty())return head+ref;
+    if(head.rfind("ref: refs/",0)==0&&head.find("..")==head.npos)
+        head+=line(commonDir/fs::u8path(head.substr(5)));
+    // Git replaces loose refs by renaming lock files. A directory timestamp
+    // catches newly created, moved and deleted tips even with a detached HEAD.
     std::error_code ec;
-    return head+std::to_string(fs::last_write_time(commonDir/"packed-refs",ec).time_since_epoch().count());
+    for(const auto& path:refDirs)
+        head+=":"+std::to_string(fs::last_write_time(path,ec).time_since_epoch().count());
+    return head;
 }
 void History::read(const fs::path& dir) {
     *this={};
@@ -102,6 +105,14 @@ void History::read(const fs::path& dir) {
     if(!paths.empty())prefix=trim(paths[0]);
     if(paths.size()>=3){
         gitDir=fs::u8path(trim(paths[1]));commonDir=fs::u8path(trim(paths[2]));
+        refDirs.push_back(commonDir/"packed-refs");
+        for(auto kind:{"heads","remotes"}){
+            auto root=commonDir/"refs"/kind;
+            refDirs.push_back(root);
+            std::error_code ec;
+            for(fs::recursive_directory_iterator it(root,ec),end;!ec&&it!=end;it.increment(ec))
+                if(it->is_directory(ec)&&!it->is_symlink(ec))refDirs.push_back(it->path());
+        }
         lastHead=headStamp();
     }
     if(!readChanges(dir))return;
@@ -109,13 +120,39 @@ void History::read(const fs::path& dir) {
     branch=trim(git(dir,{"branch","--show-current"}).output);
     if(branch.empty())branch="HEAD";
     remote=!trim(git(dir,{"remote"}).output).empty();
-    auto localLog=git(dir,{"log","-100","--format=%H","HEAD","--not","--remotes"});
+    auto localLog=git(dir,{"log","-100","--topo-order","--format=%H","HEAD","--branches","--not","--remotes"});
     auto hashes=split(localLog.output,'\n'); std::set<std::string> local(hashes.begin(),hashes.end());
-    auto log=git(dir,{"log","-100","--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar","HEAD"});
-    for(const auto& row:split(log.output,'\n')) {
-        auto v=split(trim(row),'\x1f');
-        if(v.size()==5) commits.push_back({v[0],v[1],v[2],v[3],v[4],local.count(v[0])>0});
-    }
+    auto readLog=[&](bool allBranches,std::vector<Commit>& out){
+        std::vector<wxString> args={"log","-100","--topo-order","--decorate=full",
+            "--decorate-refs=refs/heads/*","--decorate-refs=refs/remotes/*",
+            "--format=%H%x1f%h%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ar","HEAD"};
+        if(allBranches)args.insert(args.end(),{"--branches","--remotes"});
+        for(const auto& row:split(git(dir,args).output,'\n')){
+            auto v=split(trim(row),'\x1f');
+            if(v.size()!=7)continue;
+            Commit c{v[0],v[1],v[4],v[5],v[6],local.count(v[0])>0,split(v[2],' '),{}};
+            // Ref names can contain commas, but never a comma followed by a space.
+            for(size_t i=0;i<v[3].size();){
+                auto next=v[3].find(", ",i);
+                auto ref=v[3].substr(i,next-i);
+                if(ref.rfind("refs/heads/",0)==0)ref.erase(0,11);
+                else if(ref.rfind("refs/remotes/",0)==0){
+                    ref.erase(0,13);
+                    if(ref.size()>=5&&ref.compare(ref.size()-5,5,"/HEAD")==0)ref.clear();
+                }else ref.clear();
+                if(!ref.empty())c.branches+=(c.branches.empty()?"":", ")+ref;
+                if(next==std::string::npos)break;
+                i=next+2;
+            }
+            out.push_back(std::move(c));
+        }
+    };
+    readLog(false,commits);
+    if(commits.empty())return;
+    readLog(true,graph);
+    // A long unrelated history must never push the checked-out commit out of view.
+    if(std::none_of(graph.begin(),graph.end(),[&](const Commit& c){return c.hash==commits.front().hash;}))
+        graph=commits;
 }
 Project::Project(const fs::path& dir):folder(fs::canonical(dir)) {
     do { temp=fs::temp_directory_path()/("goatex-"+std::to_string(std::random_device{}())); }
