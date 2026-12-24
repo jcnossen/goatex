@@ -10,6 +10,7 @@
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <algorithm>
 #include <cmath>
@@ -486,6 +487,10 @@ struct Painter::Impl {
     std::map<Key,Font::Metrics> metrics;
     std::map<std::pair<fs::path,int>,wxBitmap> images;
     std::unique_ptr<PdfFigures> pdf;
+    // One PDFium call at a time. Destroy the future (joining its worker)
+    // before unloading the library. GUI bitmaps stay on the main thread.
+    std::pair<fs::path,int> loading;
+    std::future<wxImage> figure;
     Impl() {
         if (FT_Init_FreeType(&library)) throw std::runtime_error("Cannot initialize FreeType");
     }
@@ -667,6 +672,40 @@ const wxBitmap* Painter::cachedSheet(const std::string& hash) const {
     for(const auto& row:impl->sheets)if(row.hash==hash)return &row.image;
     return nullptr;
 }
+bool Painter::imageCached(const fs::path& path,int page) const {
+    return impl->images.count({path,page})!=0;
+}
+bool Painter::loadingFigure(){
+    auto& task=impl->figure;
+    if(!task.valid())return false;
+    if(task.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return true;
+    auto& bitmap=impl->images[impl->loading];
+    auto image=task.get();
+    if(image.IsOk())bitmap=wxBitmap(image);
+    return false;
+}
+bool Painter::startFigure(const fs::path& project,const Item& image){
+    auto path=project/image.image;
+    if(imageCached(path,image.imagePage))return false;
+    auto ext=label(path.extension()).Lower();
+    if(ext!=".pdf"&&ext!=".png"&&ext!=".jpg"&&ext!=".jpeg")return false;
+    std::error_code ec;
+    if(!fs::is_regular_file(path,ec)||!within(project,path))return false;
+    impl->loading={path,image.imagePage};
+    if(ext==".pdf"){
+        if(!impl->pdf)impl->pdf=std::make_unique<PdfFigures>();
+        impl->figure=std::async(std::launch::async,[pdf=impl->pdf.get(),path,number=image.imagePage]{
+            return pdf->read(path,number);
+        });
+    }else{
+        impl->figure=std::async(std::launch::async,[path]{
+            wxImage img;
+            img.LoadFile(label(path),wxBITMAP_TYPE_ANY);
+            return img;
+        });
+    }
+    return true;
+}
 
 const wxBitmap* Painter::sheet(const Page& page,const fs::path& project,const std::string& hash,double factor,size_t slot) {
     const int w=int(std::ceil(page.width*factor)),h=int(std::ceil(page.height*factor));
@@ -822,6 +861,9 @@ void Painter::draw(wxGraphicsContext& gc,const Page& page,const fs::path& projec
                 wxImage img;
                 auto ext=label(path.extension()).Lower();
                 if(ext==".pdf"){
+                    // A synchronous capture may request a different PDF
+                    // while the document view is preparing its next figure.
+                    if(impl->figure.valid())impl->figure.wait();
                     if(!impl->pdf)impl->pdf=std::make_unique<PdfFigures>();
                     img=impl->pdf->read(path,i.imagePage);
                 }else if(ext==".png"||ext==".jpg"||ext==".jpeg"){

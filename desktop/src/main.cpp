@@ -181,7 +181,8 @@ private:
     double zoomPercent=100,gestureStart=100;
     double zoomRemainderX=0,zoomRemainderY=0;
     int wheelRemainderX=0,wheelRemainderY=0;
-    wxTimer zoomTimer{this};
+    wxTimer zoomTimer{this},navigationTimer{this};
+    bool deferredFigures=false;
     wxChoice* zoomChoice;
     unsigned revision=0,runRevision=0;
     fs::path runEntry;
@@ -272,7 +273,7 @@ private:
     int elementPage=-1;double elementNearY=0;
     bool hovering=false;   // (the box shows because the pointer is on the formula)
     static constexpr int boxPad=8;
-    struct Stop {int offset;size_t page;double x,y,height;int line=0;};
+    struct Stop {int offset;size_t page;double x,y,height;int line=0;bool trailing=false;};
     std::optional<Stop> generatedPosition;
     std::optional<Stop> caretLocation;
     std::optional<double> preferredX;
@@ -2025,9 +2026,24 @@ private:
         // only needs a sharp raster once the stream of wheel/gesture events stops.
         bool echoed=false;
         const bool zooming=zoomTimer.IsRunning();
+        // A first PDF figure raster can take longer than dozens of repeats.
+        // Keep the text, caret and cached images visible as the keys scroll.
+        // The temporary drawing must never enter the finished sheet cache.
+        std::map<size_t,std::vector<size_t>> partial;
+        if(navigationTimer.IsRunning())for(size_t n=0;n<sheets.size();++n){
+            if(!shown(sheets[n])||painter->cachedSheet(pageKeys[n]))continue;
+            auto& items=pages[n].items;
+            auto ready=[&](const Item& i){
+                return i.kind!='I'||painter->imageCached(project->mirror/i.image,i.imagePage);
+            };
+            if(std::all_of(items.begin(),items.end(),ready))continue;
+            auto& visible=partial[n];
+            for(size_t j=0;j<items.size();++j)if(ready(items[j]))visible.push_back(j);
+            deferredFigures=true;
+        }
         if(density==1||zooming)for(size_t n=0;n<sheets.size();++n){
             const auto& box=sheets[n];
-            if(!shown(box)||box.x!=std::round(box.x)||box.y!=std::round(box.y))continue;
+            if(!shown(box)||partial.count(n)||box.x!=std::round(box.x)||box.y!=std::round(box.y))continue;
             if(zooming){
                 auto* image=painter->cachedSheet(pageKeys[n]);
                 if(!image)image=painter->sheet(pages[n],project->mirror,pageKeys[n],box.scale*100/zoomPercent,n);
@@ -2054,8 +2070,9 @@ private:
             auto& box=sheets[n];if(!shown(box))continue;
             if(!blitted[n]){gc->SetPen(*wxTRANSPARENT_PEN);gc->SetBrush(wxBrush(Painter::paperColor(theme=="Night")));gc->DrawRectangle(box.x,box.y,box.w,box.h);}
             gc->PushState();gc->Translate(box.x,box.y);
-            if(!blitted[n])painter->drawSheet(*gc,pages[n],project->mirror,pageKeys[n],box.scale,density,n);
+            if(!blitted[n]&&!partial.count(n))painter->drawSheet(*gc,pages[n],project->mirror,pageKeys[n],box.scale,density,n);
             gc->Scale(box.scale,box.scale);
+            if(auto it=partial.find(n);it!=partial.end())painter->draw(*gc,pages[n],project->mirror,&it->second);
             if(!echoed&&predicting(n))painter->drawPrediction(*gc,predicted->page,project->mirror,predicted->damage);
             drawComments(*gc,n,box);
             drawMarks(*gc,n,box.scale);
@@ -3021,7 +3038,7 @@ void closePicker(){
         if(refs.reopened)refreshReferenceEditor();
         layoutFormulaEditor(false);
     }
-    std::vector<int> wordStarts;
+    std::vector<int> wordStarts,paragraphStarts;
     std::vector<double> lineMargins,baselines;
     std::map<int,Element> visibleElements;
     std::map<int,int> letters;
@@ -3030,7 +3047,7 @@ void closePicker(){
         const auto content=str(source->GetText());
         int length=int(content.size());
         elements=findElements(content,&bodyBounds);
-        stops.clear();wordStarts.clear();visibleElements.clear();
+        stops.clear();wordStarts.clear();paragraphStarts.clear();visibleElements.clear();
         lineMargins.assign(1,0);baselines.assign(1,0);
         letters=encodedLetters(content);
         struct Ends {Stop first,last;};
@@ -3078,7 +3095,7 @@ void closePicker(){
                 auto [left,right]=painter->caretEdges(page,index);
                 normalizeLetter(letters,offset,spanLength);
                 Stop a{offset,n,left,glyph.y,size,line};
-                Stop b{std::min(length,offset+spanLength),n,right,glyph.y,size,line};
+                Stop b{std::min(length,offset+spanLength),n,right,glyph.y,size,line,true};
                 if(auto e=elementAt(elements,a.offset);e&&e->closed){
                     auto [it,first]=edges.try_emplace(e->start,Ends{a,b});
                     auto& edge=it->second;
@@ -3114,24 +3131,34 @@ void closePicker(){
         auto word=[](unsigned char c){return std::isalnum(c)||c>=128;};
         for(const auto& stop:stops){
             int p=stop.offset;
-            if(p<length&&(word(content[p])||letters.count(p))&&
-               (!p||(!word(content[p-1])&&content[p-1]!='\\')))wordStarts.push_back(p);
+            if(p>=length||(!word(content[p])&&!letters.count(p)))continue;
+            if(p&&(word(content[p-1])||content[p-1]=='\\'))continue;
+            // The closing brace of an encoded letter, e.g. in M\"{o}ln,
+            // belongs to the word. It is not a separator before the l.
+            if(p&&content[p-1]=='}'&&letterEdge(p,false))continue;
+            wordStarts.push_back(p);
         }
-        if(!stops.empty())wordStarts.push_back(stops.back().offset);
+        if(!stops.empty()){
+            wordStarts.push_back(stops.front().offset);
+            wordStarts.push_back(stops.back().offset);
+        }
         std::sort(wordStarts.begin(),wordStarts.end());
         wordStarts.erase(std::unique(wordStarts.begin(),wordStarts.end()),wordStarts.end());
         stopsReady=true;
     }
-    const Stop* stopAt(int p) const {
+    const Stop* stopAt(int p,bool wordStart=false) const {
         auto it=std::lower_bound(stops.begin(),stops.end(),p,[](const Stop& s,int off){return s.offset<off;});
         if(it==stops.end()||it->offset!=p)return nullptr;
         // As in preview.js, a running head or repeated text may display one
         // source offset several times. Stay with the copy the user is editing.
         auto best=it;
-        if(caretLocation){
-            const auto& at=*caretLocation;
+        if(caretLocation||wordStart){
+            const auto& at=caretLocation?*caretLocation:*it;
             auto distance=[&](const Stop& s){
-                return std::make_pair(std::abs(double(s.page)-at.page),4*std::abs(s.y-at.y)+std::abs(s.x-at.x));
+                // At a wrap the same offset can end the previous line and
+                // start a word. Word jumps always prefer the leading edge.
+                return std::make_tuple(wordStart&&s.trailing,std::abs(double(s.page)-at.page),
+                                       4*std::abs(s.y-at.y)+std::abs(s.x-at.x));
             };
             for(++it;it!=stops.end()&&it->offset==p;++it)
                 if(distance(*it)<distance(*best))best=it;
@@ -3199,6 +3226,10 @@ void closePicker(){
         if(forward?pos>=it->second:pos>it->second)return {};
         return forward?it->second:it->first;
     }
+    static bool sameGap(const Stop& a,const Stop& b){
+        constexpr double tolerance=.3*65536*pixel;
+        return a.page==b.page&&std::abs(a.x-b.x)<=tolerance&&std::abs(a.y-b.y)<=tolerance;
+    }
     bool moveOnPage(int key,bool extend){
         const bool horizontal=key==WXK_LEFT||key==WXK_RIGHT;
         const bool vertical=key==WXK_DOWN||key==WXK_UP;
@@ -3227,10 +3258,6 @@ void closePicker(){
             // A formatting command or a brace can put two distinct source
             // boundaries at the same printed gap. Cross both in one keypress
             // without discarding either insertion point for clicks or edits.
-            auto sameGap=[](const Stop& a,const Stop& b){
-                constexpr double tolerance=.3*65536*pixel;
-                return a.page==b.page&&std::abs(a.x-b.x)<=tolerance&&std::abs(a.y-b.y)<=tolerance;
-            };
             while(forward?it!=stops.end():it!=stops.begin()){
                 int offset=forward?it->offset:std::prev(it)->offset;
                 do{if(forward)++it;else --it;}
@@ -3301,33 +3328,51 @@ void closePicker(){
         revealStop(*next,extend?nullptr:preview);
         return true;
     }
-    int adjacentWord(int pos,bool forward,bool paragraph=false){
-        if(!valid){
-            auto text=str(source->GetText());
-            elements=findElements(text,&bodyBounds);
-            if(auto e=edgeElement(pos,forward))return forward?e->end:e->start;
-            int dest=forward?source->WordEndPosition(pos,true):source->WordStartPosition(std::max(0,pos-1),true);
-            return std::clamp(dest,bodyBounds.first,bodyBounds.second);
-        }
-        prepareStops();
-        if(wordStarts.empty())return pos;
-        if(paragraph){
-            const auto text=str(source->GetText());
-            static const std::regex breaks(R"(\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*|\\par(?![A-Za-z@]))");
-            int previous=wordStarts.front();
-            for(std::sregex_iterator it(text.begin(),text.end(),breaks),end;it!=end;++it){
-                int boundary=int(it->position()+it->length());
-                auto start=std::lower_bound(wordStarts.begin(),wordStarts.end(),boundary);
-                if(start==wordStarts.end())break;
-                if(forward&&*start>pos)return *start;
-                if(!forward&&*start>=pos)break;
-                previous=*start;
+    // Index paragraph starts once per layout. Keep hard-wrapped lines together
+    // and skip commands in comments. Repeated Ctrl+Up/Down then cost a lookup.
+    void prepareParagraphs(){
+        if(!paragraphStarts.empty()||wordStarts.empty())return;
+        const auto text=str(source->GetText());
+        auto boundary=[&](int p){
+            auto it=std::lower_bound(wordStarts.begin(),wordStarts.end(),p);
+            if(it!=wordStarts.end()&&(paragraphStarts.empty()||paragraphStarts.back()!=*it))
+                paragraphStarts.push_back(*it);
+        };
+        boundary(0);
+        boundary(bodyBounds.first);
+        for(int p=bodyBounds.first;p<bodyBounds.second;){
+            char c=text[p++];
+            if(c=='%'){
+                while(p<bodyBounds.second&&text[p]!='\n')++p;
+            }else if(c=='\n'){
+                int q=p;
+                while(q<bodyBounds.second&&(text[q]==' '||text[q]=='\t'||text[q]=='\r'))++q;
+                if(q<bodyBounds.second&&text[q]=='\n')boundary(q+1);
+            }else if(c=='\\'&&p<bodyBounds.second){
+                int start=p;
+                while(p<bodyBounds.second&&(std::isalpha(static_cast<unsigned char>(text[p]))||text[p]=='@'))++p;
+                if(p==start){++p;continue;}
+                auto name=std::string_view(text).substr(start,p-start);
+                if(name=="par"||name=="item"||name=="newpage"||name=="clearpage"||name=="maketitle")
+                    boundary(p);
             }
-            return forward?wordStarts.back():previous;
         }
-        auto it=std::lower_bound(wordStarts.begin(),wordStarts.end(),pos+int(forward));
-        if(forward)return it==wordStarts.end()?wordStarts.back():*it;
-        return it==wordStarts.begin()?wordStarts.front():*std::prev(it);
+        boundary(wordStarts.back());
+    }
+    int adjacentWord(int pos,bool forward,bool paragraph=false){
+        // Use the same visible stops as plain arrows, including predictions
+        // and source offsets rebased over edits while a TeX pass is pending.
+        prepareStops();
+        if(paragraph)prepareParagraphs();
+        const auto& targets=paragraph?paragraphStarts:wordStarts;
+        auto it=std::lower_bound(targets.begin(),targets.end(),pos+int(forward));
+        auto here=stopAt(pos);
+        while(forward?it!=targets.end():it!=targets.begin()){
+            int offset=forward?*it++:*--it;
+            auto next=stopAt(offset,true);
+            if(next&&(!here||!sameGap(*here,*next)))return offset;
+        }
+        return pos;
     }
     // Offsets a..b of path selected in the source, the line centred. From the Document view the
     // LaTeX view takes its place; Split keeps both.
@@ -3571,30 +3616,29 @@ void closePicker(){
                 if(!stopsReady)findElements(str(source->GetText()),&bodyBounds);
                 selectOnPage(bodyBounds.first,bodyBounds.second);
             }
-            else if(key==WXK_UP||key==WXK_DOWN||key==WXK_HOME||key==WXK_END){
-                bool forward=key==WXK_DOWN||key==WXK_END;
-                int next=adjacentWord(source->GetCurrentPos(),forward,true);
-                if(valid&&!stops.empty()&&(key==WXK_HOME||key==WXK_END))next=forward?stops.back().offset:stops.front().offset;
+            else if(key==WXK_LEFT||key==WXK_RIGHT||key==WXK_UP||key==WXK_DOWN||key==WXK_HOME||key==WXK_END){
+                preferredX.reset();
+                prepareStops();
+                if(stops.empty())return;
+                navigationTimer.StartOnce(180);
+                bool forward=key==WXK_RIGHT||key==WXK_DOWN||key==WXK_END;
+                int next=key==WXK_HOME?stops.front().offset:key==WXK_END?stops.back().offset:
+                    adjacentWord(source->GetCurrentPos(),forward,key==WXK_UP||key==WXK_DOWN);
                 selectOnPage(ext?source->GetAnchor():next,next);
-                if(valid)if(auto stop=stopAt(next))revealStop(*stop);
+                if(auto stop=stopAt(next,true))revealStop(*stop);
             }
-            else if(key==WXK_LEFT||key==WXK_RIGHT||key==WXK_BACK||key==WXK_DELETE){
-                bool forward=key==WXK_RIGHT||key==WXK_DELETE;
+            else if(key==WXK_BACK||key==WXK_DELETE){
+                bool forward=key==WXK_DELETE;
                 int pos=source->GetCurrentPos();
-                int next=adjacentWord(pos,forward);
-                if(key==WXK_LEFT||key==WXK_RIGHT){
-                    selectOnPage(ext?source->GetAnchor():next,next);
-                    if(valid)if(auto stop=stopAt(next))revealStop(*stop);
-                }else{
-                    auto text=str(source->GetText());
-                    int a=source->GetSelectionStart(),b=source->GetSelectionEnd();
-                    if(a!=b)applyEdit(pageReplace(text,a,b,""));
-                    else{
-                        a=std::min(pos,next);b=std::max(pos,next);
-                        auto span=text.substr(a,b-a);
-                        applyEdit(!span.empty()&&span.find_first_of("\\{}$%&#^_~")==std::string::npos?
-                            pageReplace(text,a,b,""):pageDelete(text,pos,forward?1:-1));
-                    }
+                auto text=str(source->GetText());
+                int a=source->GetSelectionStart(),b=source->GetSelectionEnd();
+                if(a!=b)applyEdit(pageReplace(text,a,b,""));
+                else{
+                    int next=adjacentWord(pos,forward);
+                    a=std::min(pos,next);b=std::max(pos,next);
+                    auto span=text.substr(a,b-a);
+                    applyEdit(!span.empty()&&span.find_first_of("\\{}$%&#^_~")==std::string::npos?
+                        pageReplace(text,a,b,""):pageDelete(text,pos,forward?1:-1));
                 }
             }
             else if(key=='C'||key=='X'||key=='V'){if(!pageClipboard(key))return;}
@@ -3932,6 +3976,21 @@ public:
             selectOnPage(anchor,clickOffset(*hit));canvas->Refresh(false);
         });
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){updateZoomChoice();canvas->Refresh(false);},zoomTimer.GetId());
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{
+            if(!deferredFigures||!project||!painter)return;
+            if(painter->loadingFigure()){navigationTimer.StartOnce(24);return;}
+            // Only decode figures still on screen after the user stops.
+            // Recheck the viewport after each worker finishes.
+            int top=canvas->GetViewStart().y,bottom=top+canvas->GetClientSize().y;
+            for(size_t n=0;n<sheets.size();++n){
+                auto& box=sheets[n];
+                if(box.y+box.h<top||box.y>bottom)continue;
+                for(const auto& item:pages[n].items)if(item.kind=='I'&&painter->startFigure(project->mirror,item)){
+                    navigationTimer.StartOnce(24);canvas->Refresh(false);return;
+                }
+            }
+            deferredFigures=false;canvas->Refresh(false);
+        });},navigationTimer.GetId());
         canvas->EnableTouchEvents(wxTOUCH_ZOOM_GESTURE);
         canvas->Bind(wxEVT_GESTURE_ZOOM,[this](wxZoomGestureEvent& e){
             if(e.IsGestureStart())gestureStart=zoomPercent;

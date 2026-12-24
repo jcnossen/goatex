@@ -74,6 +74,9 @@ public:
     const wxBitmap* sheet(const Page& page, const fs::path& project, const std::string& hash,
                           double factor, size_t slot = size_t(-1));
     const wxBitmap* cachedSheet(const std::string& hash) const;
+    bool imageCached(const fs::path& path,int page) const;
+    bool loadingFigure();
+    bool startFigure(const fs::path& project,const Item& image);
     // only: the indices of the items to draw (all if null)
     void draw(wxGraphicsContext& gc, const Page& page, const fs::path& project,
               const std::vector<size_t>* only = nullptr);
