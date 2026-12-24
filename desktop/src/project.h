@@ -56,4 +56,17 @@ struct Marks {
     std::vector<Deletion> deleted;
     bool addition(int offset) const;
 };
-Marks compareText(const std::string& before,const std::string& after,const std::string& working);
+// Zero-based unchanged line pairs from a saved comparison. A -1 marks
+// a line inside a Git hunk. The target snapshot anchors unsaved edits.
+struct GitLines {
+    std::string target;
+    std::vector<int> matches;
+    // Large replacement hunks can be expensive to refine on every keystroke.
+    // Key by the first token in the immutable base, store relative positions.
+    struct Run { std::string text; std::vector<int> offsets; };
+    mutable std::map<int,Run> runs;
+    void read(const fs::path& folder,const fs::path& file,const std::string& from,
+              const std::string& to,const std::string& before,const std::string& after);
+};
+Marks compareText(const std::string& before,const std::string& after,const std::string& working,
+                  const GitLines& diff,const GitLines& projection);

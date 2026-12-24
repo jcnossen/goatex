@@ -162,6 +162,11 @@ class Frame:public wxFrame {
     std::map<fs::path,Marks> marks;
     std::set<fs::path> editedSources;
     std::map<std::pair<std::string,fs::path>,std::string> blobs;
+    struct Comparison {
+        std::string from,to;
+        GitLines diff,projection;
+    };
+    std::map<fs::path,Comparison> comparisons;
     std::optional<Span> caret;
     int anchor=-1,saveRetries=0;
     // LaTeX: the source alone; Document: the pages alone; Split: both side by side.
@@ -689,8 +694,9 @@ private:
         history->from=from;history->to=to;
         history->update(std::move(rows),to>=0?to:from);right->Layout();root->Layout();
     }
-    std::string oldFile(const std::string& rev,const fs::path& f){
+    const std::string& oldFile(const std::string& rev,const fs::path& f){
         auto key=std::make_pair(rev,f);auto it=blobs.find(key);if(it!=blobs.end())return it->second;
+        if(rev.empty())return blobs[key];
         auto res=git(project->folder,{"show",utf(rev+":./"+f.generic_u8string())});
         return blobs[key]=res.code?"":res.output;
     }
@@ -754,8 +760,23 @@ private:
             for(auto& path:paths){
                 if(!isTex(path)||std::find(project->files.begin(),project->files.end(),path)==project->files.end())continue;
                 auto work=textOf(path);
-                auto before=from.empty()?std::string{}:oldFile(from,path);
-                marks[path]=endRev.empty()?compareText(before,work,work):compareText(before,oldFile(endRev,path),work);
+                const auto& before=oldFile(from,path);
+                const auto& after=endRev.empty()?work:oldFile(endRev,path);
+                auto [it,inserted]=comparisons.try_emplace(path);
+                auto& c=it->second;
+                bool changed=inserted||c.from!=from||c.to!=endRev;
+                // Refresh Git's patch on a new selection or after autosave.
+                // Publishing a preview must only remap the cached comparison.
+                bool pending=(path==file&&dirty)||(disk.due&&disk.file==path);
+                bool saved=!currentOnly&&!pending;
+                // A user may select a new range between a key and its disk write.
+                const auto& snapshot=changed&&pending?bytes(project->folder/path):work;
+                if(changed||(saved&&endRev.empty()&&c.diff.target!=work))
+                    c.diff.read(project->folder,path,from,endRev,before,endRev.empty()?snapshot:after);
+                if(!endRev.empty()&&(changed||(saved&&c.projection.target!=work)))
+                    c.projection.read(project->folder,path,endRev,{},after,snapshot);
+                c.from=from;c.to=endRev;
+                marks[path]=compareText(before,after,work,c.diff,c.projection);
             }
             placeDeletions();
         }
@@ -764,11 +785,12 @@ private:
     // Keep both a live comparison and an A -> B comparison aligned with the
     // editable document while TeX catches up. Never invoke Git on a keystroke.
     void updateLiveMarks(const std::string& work){
-        auto base=blobs.find({baseRev.empty()?head():baseRev,file});
-        if(base==blobs.end())return;
-        if(endRev.empty())marks[file]=compareText(base->second,work,work);
-        else if(auto end=blobs.find({endRev,file});end!=blobs.end())
-            marks[file]=compareText(base->second,end->second,work);
+        auto it=comparisons.find(file);
+        if(it==comparisons.end())return;
+        const auto& c=it->second;
+        const auto& before=blobs.at({c.from,file});
+        const auto& after=c.to.empty()?work:blobs.at({c.to,file});
+        marks[file]=compareText(before,after,work,c.diff,c.projection);
     }
     void selectComparison(std::string from,std::string to){
         baseRev=std::move(from);endRev=std::move(to);
@@ -806,7 +828,7 @@ private:
         History next;next.read(project->folder);
         if(!next.repository)return;
         project->history=std::move(next);
-        comments.setHead(head());blobs.clear();drawHistory();compare();updateMenus();
+        comments.setHead(head());blobs.clear();comparisons.clear();drawHistory();compare();updateMenus();
     }
     void updateComments(){
         int count=comments.openCount();
@@ -1432,7 +1454,7 @@ private:
         previewPass={};exportPass={};
         pendingChanges.clear();predicted.reset();
         releaseDocuments();figures.clear();editedSources.clear();deletions.clear();
-        project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();queuedSources.clear();formatMemo.ok=false;caret.reset();painter=std::make_unique<Painter>();
+        project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();comparisons.clear();queuedSources.clear();formatMemo.ok=false;caret.reset();painter=std::make_unique<Painter>();
         baseRev.clear();endRev.clear();dirty=false;valid=false;pageFocus=false;++revision;message->reset();note("");report("");
         commentCard->fold();
         loadFolders();trace("folders");

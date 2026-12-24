@@ -142,6 +142,35 @@ def deleted(ed, sample):
     return background > 45 and strike > 12
 
 
+def check_hunk_boundaries():
+    # The token sequence is identical, but Git puts the removal and insertion
+    # in separate hunks. An unchanged blank line must keep them independent.
+    # Exceed the local matcher's edit budget, so this also exercises the
+    # actual Git patch parser. The middle paragraph must stay untouched.
+    body = ("Autumn mist amber\n\nwillow near the river.\n\n"
+            "Evening light.\n" + "% old\n"*1100)
+    work = gui.document(body.replace(" amber\n\n", "\n\namber ").replace("% old", "% new"))
+    with gui.opened(body, git_project=True, working_files={"main.tex": work},
+                    preferences="showDeleted=1\ntheme=Light\n") as ed:
+        patch = git(ed, "diff", "-U0", "HEAD", "--", "main.tex")
+        assert sum(line.startswith("@@ ") for line in patch.splitlines()) == 3, patch[:500]
+        with latency.capture(ed) as sample:
+            until(lambda: green(ed, sample, "amber") and deleted(ed, sample))
+            for word in ("Autumn", "mist", "willow", "river", "Evening"):
+                assert not green(ed, sample, word), word
+            grab(ed.frame, gui.output / "separate-hunks.png")
+            before = ed.pages()
+            ed.click_text("river", twice=True)
+            gui.type_text(ed.tid, "lake")
+            undo.check(ed, work.replace("river", "lake"), changed=before)
+            until(lambda: green(ed, sample, "lake") and green(ed, sample, "amber"))
+            assert not green(ed, sample, "willow")
+            undo.shortcut(ed)
+            undo.check(ed, work, before)
+            until(lambda: green(ed, sample, "amber") and not green(ed, sample, "river"))
+        print("PASS separate Git hunks, in-line refinement, live edits and undo", flush=True)
+
+
 def check_long_document():
     # Repeated words and distant edits used to send the greedy token matcher
     # past the unchanged middle. Keep the fixture on two visible pages.
@@ -337,6 +366,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("build/review"))
     args = parser.parse_args()
     gui.initialize(args.bin, args.out)
+    gui.case = "hunks"
+    check_hunk_boundaries()
     gui.case = "long"
     check_long_document()
     gui.case = "graph"

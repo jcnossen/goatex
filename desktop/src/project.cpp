@@ -284,45 +284,135 @@ static void matchRun(const std::vector<Token>& a,int i,int ae,const std::vector<
     }
 }
 
-// Use unchanged source lines as anchors on long manuscripts. This keeps
-// distant edits independent and avoids a document-sized token diff on each key.
-static std::vector<Token> lineSpans(const std::vector<Token>& words,const std::string& text){
+// Keep blank lines as anchors too. Git counts physical source lines, while
+// marks refer to byte offsets in the original (possibly CRLF) editor buffer.
+static std::vector<Token> sourceLines(std::string_view text){
     std::vector<Token> lines;
-    for(int i=0;i<int(words.size());){
-        int first=i++;
-        while(i<int(words.size())&&std::string_view(text).substr(words[i-1].end,
-              words[i].start-words[i-1].end).find('\n')==std::string_view::npos)++i;
-        lines.push_back({first,i,std::string_view(text).substr(words[first].start,
-                         words[i-1].end-words[first].start)});
+    for(size_t start=0;start<text.size();){
+        auto end=text.find('\n',start);
+        if(end==text.npos)end=text.size();
+        auto line=text.substr(start,end-start);
+        if(!line.empty()&&line.back()=='\r')line.remove_suffix(1);
+        lines.push_back({int(start),int(end),line});
+        start=end+1;
     }
     return lines;
 }
-static std::vector<int> align(const std::vector<Token>& a,const std::string& before,
-                              const std::vector<Token>& b,const std::string& after) {
+
+static std::vector<int> localLines(const std::vector<Token>& a,const std::vector<Token>& b){
     std::vector<int> map(a.size(),-1);
-    int i=0,j=0;
-    if(size_t(a.size())*b.size()>4000000){
-        auto left=lineSpans(a,before),right=lineSpans(b,after);
-        std::vector<int> lines(left.size(),-1);
-        matchRun(left,0,int(left.size()),right,0,int(right.size()),lines);
-        for(size_t n=0;n<lines.size();++n)if(lines[n]>=0){
-            auto& x=left[n];auto& y=right[lines[n]];
-            matchRun(a,i,x.start,b,j,y.start,map);
-            i=x.start;j=y.start;
-            while(i<x.end)map[i++]=j++;
-        }
-    }
-    matchRun(a,i,int(a.size()),b,j,int(b.size()),map);
+    matchRun(a,0,int(a.size()),b,0,int(b.size()),map);
     return map;
 }
-Marks compareText(const std::string& before,const std::string& after,const std::string& working) {
+
+// Convert @@ -old,count +new,count @@ into unchanged anchors. For a zero
+// count Git names the preceding line, otherwise it names the first changed line.
+static bool gitAnchors(const std::string& patch,const std::vector<Token>& a,
+                       const std::vector<Token>& b,std::vector<int>& map){
+    int i=0,j=0;
+    auto gap=[&](int x,int y){
+        if(x<i||y<j||x>int(a.size())||y>int(b.size())||x-i!=y-j)return false;
+        while(i<x){
+            if(a[i].text!=b[j].text)return false;
+            map[i++]=j++;
+        }
+        return true;
+    };
+    for(size_t at=0;at<patch.size();){
+        auto end=patch.find('\n',at);
+        if(end==patch.npos)end=patch.size();
+        if(patch.compare(at,4,"@@ -")==0){
+            std::istringstream in(patch.substr(at+4,end-at-4));
+            auto range=[&](int& start,int& count,int limit){
+                count=1;
+                if(!(in>>start)||start<0)return false;
+                if(in.peek()==','){
+                    in.get();
+                    if(!(in>>count)||count<0)return false;
+                }
+                if(count)--start;
+                return start>=0&&start<=limit&&count<=limit-start;
+            };
+            int x,n,y,m;char sign;
+            if(!range(x,n,int(a.size()))||!(in>>sign)||sign!='+'||
+               !range(y,m,int(b.size()))||!gap(x,y))return false;
+            i+=n;j+=m;
+        }
+        at=end+1;
+    }
+    return gap(int(a.size()),int(b.size()));
+}
+
+void GitLines::read(const fs::path& folder,const fs::path& file,const std::string& from,
+                    const std::string& to,const std::string& before,const std::string& after){
+    runs.clear();
+    target=after;
+    auto a=sourceLines(before),b=sourceLines(after);
+    matches.assign(a.size(),-1);
+    if(a.empty()||b.empty())return;
+    if(before!=after&&!from.empty()){
+        std::vector<wxString> args={"--literal-pathspecs","diff","--no-ext-diff","--no-textconv",
+            "--no-renames","--no-color","--unified=0","--inter-hunk-context=0",wxString::FromUTF8(from)};
+        if(!to.empty())args.push_back(wxString::FromUTF8(to));
+        args.insert(args.end(),{"--",label(file)});
+        auto result=git(folder,std::move(args));
+        if(!result.code&&gitAnchors(result.output,a,b,matches))return;
+    }
+    // Git cannot see untracked files or unsaved buffers. Never use a patch
+    // whose unchanged regions disagree with the snapshots being painted.
+    matches=localLines(a,b);
+}
+
+static std::vector<int> align(const std::vector<Token>& a,const std::string& before,
+                              const std::vector<Token>& b,const std::string& after,const GitLines& diff){
+    auto left=sourceLines(before),right=sourceLines(after);
+    auto lines=diff.matches;
+    if(diff.target!=after){
+        // While typing, carry Git's anchors through the local edits. No Git
+        // process or disk I/O belongs on the prediction or typesetting path.
+        auto live=localLines(sourceLines(diff.target),right);
+        for(int& line:lines)if(line>=0)line=live[line];
+    }
+    std::vector<int> map(a.size(),-1);
+    auto refine=[&](int ai,int i,int bj,int j){
+        if(ai==i||bj==j)return;
+        if(i-ai+j-bj<128){
+            matchRun(a,ai,i,b,bj,j,map);
+            return;
+        }
+        auto text=std::string_view(after).substr(b[bj].start,b[j-1].end-b[bj].start);
+        auto& run=diff.runs[ai];
+        if(int(run.offsets.size())==i-ai&&text==run.text){
+            for(int k=ai;k<i;++k)if(run.offsets[k-ai]>=0)map[k]=bj+run.offsets[k-ai];
+            return;
+        }
+        matchRun(a,ai,i,b,bj,j,map);
+        run.text=text;
+        run.offsets.assign(map.begin()+ai,map.begin()+i);
+        for(int& offset:run.offsets)if(offset>=0)offset-=bj;
+    };
+    int i=0,j=0;
+    for(size_t n=0;n<lines.size();++n)if(lines[n]>=0){
+        const auto& x=left[n];const auto& y=right[lines[n]];
+        int ai=i,bj=j;
+        while(i<int(a.size())&&a[i].start<x.start)++i;
+        while(j<int(b.size())&&b[j].start<y.start)++j;
+        // Only the two sides of this hunk can explain each other's tokens.
+        refine(ai,i,bj,j);
+        while(i<int(a.size())&&a[i].start<x.end)map[i++]=j++;
+    }
+    refine(i,int(a.size()),j,int(b.size()));
+    return map;
+}
+Marks compareText(const std::string& before,const std::string& after,const std::string& working,
+                  const GitLines& diff,const GitLines& projection) {
+    if(before==after)return {};
     auto a=tokens(before),b=tokens(after);
-    auto matches=align(a,before,b,after);
-    // The usual comparison is directly against the working tree. Only a
-    // historical range needs a second alignment to today's page positions.
-    const bool range=&after!=&working;
+    auto matches=align(a,before,b,after,diff);
+    // A historical range needs a second mapping from B to today's page.
+    const bool range=after!=working;
     auto c=range?tokens(working):std::vector<Token>{};
-    auto live=range?align(b,after,c,working):std::vector<int>{};
+    auto live=range?align(b,after,c,working,projection):std::vector<int>{};
     auto position=[&](int j){return range?live[j]:j;};
     const auto& current=range?c:b;
     std::vector<bool> same(b.size(),false);
