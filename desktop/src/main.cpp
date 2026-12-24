@@ -87,7 +87,7 @@ enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, DiskTimer, CaretTime
     ResidentExit, ResidentLine,
     CmdClone, CmdExport, CmdClose, CmdUpdates, CmdWebsite, CmdLatexView, CmdDocView, CmdSplitView, CmdShowComments, CmdShowGit, CmdShowChanges,
     CmdShowDeleted, CmdThemeSystem, CmdThemeLight, CmdThemeDark, CmdThemeNight, CmdSwitchOnDoubleClick, CmdSelectWord, CmdSelectParagraph,
-    IdleTimer, CmdRecent=wxID_HIGHEST+500 };
+    IdleTimer, CmdFind, CmdReplace, CmdFindNext, CmdFindPrevious, CmdRecent=wxID_HIGHEST+500 };
 #ifndef GOATEX_VERSION
 #define GOATEX_VERSION "dev"
 #endif
@@ -452,6 +452,9 @@ private:
         source->StyleSetForeground(wxSTC_STYLE_BRACEBAD,wxColour(ui::dark?"#ff6b5b":"#c62828"));source->SetExtraAscent(3);source->SetExtraDescent(3);
         source->SetWrapMode(wxSTC_WRAP_WORD);source->SetTabWidth(4);source->SetUseTabs(false);
         // Comments: a shade over their text, a speech bubble in margin 1 at their first line.
+        source->IndicatorSetStyle(FindShade,wxSTC_INDIC_STRAIGHTBOX);
+        source->IndicatorSetForeground(FindShade,wxColour("#ffad21"));
+        source->IndicatorSetAlpha(FindShade,95);source->IndicatorSetOutlineAlpha(FindShade,70);source->IndicatorSetUnder(FindShade,true);
         for(int i:{CommentShade,ActiveShade}){
             source->IndicatorSetStyle(i,wxSTC_INDIC_STRAIGHTBOX);source->IndicatorSetForeground(i,wxColour(255,i==ActiveShade?193:204,i==ActiveShade?7:0));
             source->IndicatorSetAlpha(i,i==ActiveShade?120:(ui::dark?60:75));source->IndicatorSetOutlineAlpha(i,0);source->IndicatorSetUnder(i,true);
@@ -1095,6 +1098,7 @@ private:
             painter=std::make_unique<Painter>();canvas->Scroll(0,0);
         }
         if(file!=f){
+            closeFind(false);
             generatedPosition.reset();
             preferredX.reset();
             auto raw=bytes(project->folder/f);auto value=wxString::FromUTF8(raw.data(),raw.size());
@@ -1223,6 +1227,7 @@ private:
                 endGesture();hideElement();stopsReady=false;
                 auto pos=source->GetCurrentPos();loading=true;source->SetText(utf(actual));
                 source->EmptyUndoBuffer();source->GotoPos(std::min(pos,source->GetTextLength()));loading=false;
+                if(findBar.bar->IsShown())scanFind(source->GetCurrentPos(),false);
                 figures.clear();baseline=actual;queuedSources[file]=actual;
                 if(comments.reanchor(file,actual)){updateComments();commentCard->refresh();}
             }
@@ -1269,7 +1274,7 @@ private:
         return pathOf(wxStandardPaths::Get().GetDocumentsDir());
     }
     void showStart(bool on,bool offerBack=true){
-        if(on){endGesture();hideElement();}
+        if(on){endGesture();hideElement();closeFind(false);}
         starting=on;
         mainSizer->Show(ribbon,!on);mainSizer->Show(ribbonRule,!on);mainSizer->Show(body,!on);mainSizer->Show(startPage,on);
         if(on){
@@ -1325,6 +1330,17 @@ private:
         file->Append(CmdClose,"&Close paper","Back to the start page");
         file->Append(wxID_EXIT,"E&xit");
         bar->Append(file,"&File");
+        auto edit=new wxMenu;
+        edit->Append(CmdFind,"&Find...\tCtrl+F");
+        edit->Append(CmdReplace,"&Replace...\tCtrl+H");
+        edit->AppendSeparator();
+        edit->Append(CmdFindNext,"Find &next\tF3");
+        edit->Append(CmdFindPrevious,"Find &previous\tShift+F3");
+        bar->Append(edit,"&Edit");
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){openFind(false);},CmdFind);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){openFind(true);},CmdReplace);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){stepFind(1);},CmdFindNext);
+        Bind(wxEVT_MENU,[this](wxCommandEvent&){stepFind(-1);},CmdFindPrevious);
         viewMenu=new wxMenu;
         viewMenu->AppendRadioItem(CmdLatexView,"&LaTeX source");
         viewMenu->AppendRadioItem(CmdDocView,"&Document");
@@ -1399,6 +1415,7 @@ private:
         auto bar=GetMenuBar();if(!bar||!viewMenu)return;
         bool pv=!starting&&showingDoc(),open=!starting&&project,hasGit=open&&project->history.repository;
         bar->Enable(CmdSave,open);bar->Enable(CmdExport,pv&&!exporter);bar->Enable(CmdClose,open);
+        for(int id:{CmdFind,CmdReplace,CmdFindNext,CmdFindPrevious})bar->Enable(id,open&&!file.empty());
         bar->Enable(CmdLatexView,open);bar->Enable(CmdDocView,pv);bar->Enable(CmdSplitView,pv);
         bar->Check(view==View::Split?CmdSplitView:view==View::Latex?CmdLatexView:CmdDocView,true);
         bar->Enable(CmdShowComments,open);bar->Check(CmdShowComments,commentsShown);
@@ -1450,7 +1467,7 @@ private:
         if(!flush()||engine)return;
         if(dir.empty()){wxDirDialog dialog(this,"Open a project folder");if(dialog.ShowModal()!=wxID_OK)return;dir=pathOf(dialog.GetPath());}
         trace("open");auto next=std::make_unique<Project>(dir);trace("project read");
-        stopPreamble();stopResident();mirrorEntry={};
+        closeFind(false);stopPreamble();stopResident();mirrorEntry={};
         opening=false;
         previewPass={};exportPass={};
         pendingChanges.clear();predicted.reset();
@@ -2238,7 +2255,8 @@ private:
     void drawMarks(wxGraphicsContext& gc,size_t n,double k){
         const auto& page=displayPage(n);
         bool hasCaret=caret&&pageFocus;int pos=source->GetCurrentPos(),a=source->GetSelectionStart(),b=source->GetSelectionEnd();
-        if((!hasCaret||(a==b&&stopsReady))&&(!showMarks||marks.empty()))return;
+        bool searching=findBar.index>=0;
+        if((!hasCaret||(a==b&&stopsReady))&&(!showMarks||marks.empty())&&!searching)return;
         const bool locate=hasCaret&&!stopsReady&&!editingElement&&a==b;
         std::optional<Stop> cursor;
         gc.SetPen(*wxTRANSPARENT_PEN);
@@ -2266,8 +2284,19 @@ private:
                 if(right==left){left=i.x;base=i.y;height=size;}
                 right=std::max(right,i.x+painter->advance(page,i));
             }else fill();
+            if(searching&&local){
+                auto& hits=findBar.hits;
+                auto hit=std::lower_bound(hits.begin(),hits.end(),off,[](const auto& range,int p){return range.second<=p;});
+                if(hit!=hits.end()&&hit->first<off+std::max(1,i.source.length)){
+                    auto [l,r]=painter->caretEdges(page,index);
+                    bool current=hit-hits.begin()==findBar.index;
+                    gc.SetBrush(wxBrush(current?wxColour(255,144,24,155):wxColour(255,214,36,95)));
+                    gc.DrawRectangle(l,i.y-size*.84,r-l,size*1.07);
+                }
+            }
             if(hasCaret&&local){
                 if(a<b&&off>=a&&off<b){
+                    if(searching&&findBar.hits[findBar.index]==std::make_pair(a,b))continue;
                     auto [left,right]=painter->caretEdges(page,index);
                     gc.SetBrush(wxBrush(wxColour(47,111,235,65)));gc.DrawRectangle(left,i.y-size*.8,right-left,size);
                 }else if(locate&&(!cursor||cursor->offset!=pos)){
@@ -3428,7 +3457,7 @@ void closePicker(){
         return false;
     }
     // Where source offsets a..b of the open file are on the pages: the first line's box.
-    std::optional<PageBox> placeOf(int a,int b){
+    std::optional<PageBox> placeOf(int a,int b,bool allowNearest=true){
         std::optional<PageBox> nearest;int distance=std::numeric_limits<int>::max();
         for(size_t n=0;n<pages.size();++n){
             const auto& page=pages[n];
@@ -3453,7 +3482,7 @@ void closePicker(){
             }
             if(found)return found;
         }
-        return nearest;
+        return allowNearest?nearest:std::nullopt;
     }
     // The pages scrolled to show a box a third of the way down the view.
     void scrollToBox(const PageBox& box){
@@ -3835,6 +3864,7 @@ void closePicker(){
 #endif
 #include "mcp_frame.inc"
 #include "resident_frame.inc"
+#include "find_frame.inc"
 public:
     ~Frame() override {releaseDocuments();}
     Frame(const fs::path& initial,View initialView):wxFrame(nullptr,wxID_ANY,"GOATeX",wxDefaultPosition,{1440,900}){
@@ -3844,7 +3874,7 @@ public:
         if(!(ratio>=.15 && ratio<=.85))ratio=.5;
         SetMinSize({760,440});root=panel(this,paper);auto main=new wxBoxSizer(wxVERTICAL);root->SetSizer(main);
         trace("frame");
-        setWindowIcons();toolbar(main);trace("toolbar");workspace(main);trace("workspace");
+        setWindowIcons();toolbar(main);makeFindBar(main);trace("toolbar");workspace(main);trace("workspace");
         mainSizer=main;
         startPage=new StartScreen(root,bin/"templates",bin/"goat.png",{
             [this](const fs::path& f){safely([&]{openWhenIdle(f);});},
@@ -3893,6 +3923,7 @@ public:
                 safely([&]{commentChange(e.GetPosition(),delta);markSource();});
         });
         source->Bind(wxEVT_STC_CHANGE,[this](wxStyledTextEvent&){if(loading||!project||file.empty())return;stopsReady=false;
+            if(findBar.bar->IsShown()&&!findBar.replacing)findTimer.StartOnce(110);
             if(!dirty&&str(source->GetText())==baseline)return;
             if(!dirty)typingBurst.Start();
             ++revision;saveRetries=0;dirty=true;valid=false;report("editing...");trace("edit");
@@ -4096,7 +4127,8 @@ public:
             if(residentIdle){residentIdle=false;safely([&]{pollResident();});}
             e.Skip();
         });
-        wxAcceleratorEntry keys[]={{wxACCEL_CTRL,'O',CmdOpen},{wxACCEL_CTRL,'S',CmdSave},{wxACCEL_ALT,WXK_RIGHT,NextPage},{wxACCEL_ALT,WXK_LEFT,PrevPage},{wxACCEL_CTRL,'N',CmdNew},{wxACCEL_CTRL|wxACCEL_ALT,'M',CmdComment}};
+        wxAcceleratorEntry keys[]={{wxACCEL_CTRL,'O',CmdOpen},{wxACCEL_CTRL,'S',CmdSave},{wxACCEL_ALT,WXK_RIGHT,NextPage},{wxACCEL_ALT,WXK_LEFT,PrevPage},{wxACCEL_CTRL,'N',CmdNew},{wxACCEL_CTRL|wxACCEL_ALT,'M',CmdComment},
+            {wxACCEL_CTRL,'F',CmdFind},{wxACCEL_CTRL,'H',CmdReplace},{wxACCEL_NORMAL,WXK_F3,CmdFindNext},{wxACCEL_SHIFT,WXK_F3,CmdFindPrevious}};
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{startComment();});},CmdComment);
         SetAcceleratorTable(wxAcceleratorTable(WXSIZEOF(keys),keys));
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{newPaper();});},CmdNew);
