@@ -35,6 +35,7 @@
 #include <cmath>
 #include <regex>
 #include <chrono>
+#include <future>
 #include <sstream>
 #include <tuple>
 #include <wx/mstream.h>
@@ -158,7 +159,7 @@ class Frame:public wxFrame {
     std::optional<LastResident> lastResident;
     // The preamble format a pass uses, for the preamble text it was found for (finding it stats
     // and reads several files: ~8 ms of every keystroke's pass). ok false: find it again.
-    struct {fs::path entry;std::string text;fs::path format;bool ok=false;} formatMemo;
+    struct FormatMemo {fs::path entry;std::string text;fs::path format;bool ok=false;} formatMemo;
     std::map<fs::path,Marks> marks;
     std::set<fs::path> editedSources;
     std::map<std::pair<std::string,fs::path>,std::string> blobs;
@@ -831,6 +832,7 @@ private:
         // Keep the current menu and comparison usable until Git has finished.
         History next;next.read(project->folder);
         if(!next.repository)return;
+        historyFor.clear(); // an explicit commit or sync supersedes a pending automatic read
         project->history=std::move(next);
         comments.setHead(head());blobs.clear();comparisons.clear();drawHistory();compare();updateMenus();
     }
@@ -1203,7 +1205,7 @@ private:
         }catch(const std::exception& e){report(utf(e.what()));return false;}
     }
     void external(){
-        if(!project||file.empty()||dirty||disk.due||engine||exporter)return;
+        if(opening||!project||file.empty()||dirty||disk.due||engine||exporter)return;
         auto& history=project->history;
         bool moved=history.loaded&&history.repository&&history.lastHead!=history.headStamp();
         if(!IsActive()&&!moved)return;
@@ -1235,7 +1237,7 @@ private:
         if(!queuedSources.empty()&&!project->entry.empty()){
             ++revision;valid=false;report("updated from disk");compile();gitTimer.StartOnce(350);
         }
-        if(moved)refreshGit();
+        if(moved)startHistory(true);
     }
     void clonePaper(){
         endGesture();
@@ -1461,18 +1463,23 @@ private:
         if(engine&&pid)wxProcess::Kill(pid,wxSIGKILL);
         idleTimer.Start(50);
     }
-    void open(fs::path dir){
+#include "loader_frame.inc"
+    void open(fs::path dir,bool resolveFile=false){
+        if(paperTask.valid()||closing)return;
         endGesture();
         if(engine||exporter){report("Wait for typesetting to finish.");return;}
         if(!flush()||engine)return;
         if(dir.empty()){wxDirDialog dialog(this,"Open a project folder");if(dialog.ShowModal()!=wxID_OK)return;dir=pathOf(dialog.GetPath());}
-        trace("open");auto next=std::make_unique<Project>(dir);trace("project read");
+        trace("open");startLoading({dir,{}},resolveFile);
+    }
+    void activateProject(LoadedPaper loaded){
         closeFind(false);stopPreamble();stopResident();mirrorEntry={};
-        opening=false;
+        gitTimer.Stop();
         previewPass={};exportPass={};
         pendingChanges.clear();predicted.reset();
         releaseDocuments();figures.clear();editedSources.clear();deletions.clear();
-        project=std::move(next);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();comparisons.clear();queuedSources.clear();formatMemo.ok=false;caret.reset();painter=std::make_unique<Painter>();
+        if(project)retired.push_back(std::async(std::launch::async,[old=std::move(project)]()mutable{old.reset();}));
+        project=std::move(loaded.paper);file.clear();pages.clear();sheets.clear();marks.clear();blobs.clear();comparisons.clear();queuedSources.clear();formatMemo=std::move(loaded.format);caret.reset();painter=std::make_unique<Painter>();
         baseRev.clear();endRev.clear();dirty=false;valid=false;pageFocus=false;++revision;message->reset();note("");report("");
         commentCard->fold();
         loadFolders();trace("folders");
@@ -1481,6 +1488,7 @@ private:
         settings.Write("lastFolder",label(project->folder));
         auto name=label(project->folder.filename());SetTitle("GOATeX - "+name);
         fs::path first=project->entry;
+        if(!loaded.target.file.empty()&&isText(loaded.target.file))first=loaded.target.file;
         if(first.empty())for(auto& f:project->files)if(isText(f)){first=f;break;}
         hideElement();stopsReady=false;
         if(!first.empty()){selectFile(first,false);trace("file shown");}
@@ -1490,7 +1498,7 @@ private:
         drawFiles();drawHistory();trace("history");compare();layout();trace("compared");
         if(!project->entry.empty())compile();else stat->SetLabel("");
         // Git's history once the first pages are up (finishedPass), or in a few seconds at most.
-        if(project->history.repository){if(project->entry.empty())refreshGit();else gitTimer.StartOnce(8000);}
+        if(project->history.repository){if(project->entry.empty())startHistory();else gitTimer.StartOnce(8000);}
     }
     fs::path executable(const char* name){auto p=bin/name;
 #ifdef __WXMSW__
@@ -1512,17 +1520,20 @@ private:
     struct PreambleOf{fs::path dir,root,cache,shipped;std::string name,text,stamp;bool usable=false;};
     // The main file's preamble, if a format can stand in for it (preamble.h).
     PreambleOf preambleOf(const fs::path& entry){
+        return readPreamble(*project,entry,bin,executable("goatex-engine"));
+    }
+    static PreambleOf readPreamble(const Project& paper,const fs::path& entry,const fs::path& bin,const fs::path& enginePath){
         PreambleOf pre;
         // GOATEX_PREAMBLE=0: every pass typesets the preamble (for comparisons).
         static const bool off=[]{wxString v;return wxGetEnv("GOATEX_PREAMBLE",&v)&&v=="0";}();
         if(off)return pre;
-        pre.dir=project->state/"preamble";pre.root=project->mirror/entry.parent_path();pre.name=entry.filename().u8string();
-        if(!preamble::plainName(pre.name)||!fs::is_regular_file(project->mirror/entry))return pre;
-        auto text=bytes(project->mirror/entry);
+        pre.dir=paper.state/"preamble";pre.root=paper.mirror/entry.parent_path();pre.name=entry.filename().u8string();
+        if(!preamble::plainName(pre.name)||!fs::is_regular_file(paper.mirror/entry))return pre;
+        auto text=bytes(paper.mirror/entry);
         auto start=preamble::documentStart(text);
         if(!start)return pre;
         pre.text=text.substr(0,*start);
-        pre.stamp=preamble::stamp(executable("goatex-engine"),bin/"runtime"/"pdflatex.fmt",entry);
+        pre.stamp=preamble::stamp(enginePath,bin/"runtime"/"pdflatex.fmt",entry);
         const auto slot=preamble::slot(pre.text,pre.stamp);
         pre.cache=preamble::cacheRoot()/slot;pre.shipped=bin/"preamble"/slot;
         pre.usable=true;
@@ -1530,7 +1541,7 @@ private:
     }
     // The folder with a format that holds for this preamble here: the user's cache, else the
     // one shipped for a starter. Empty if none, or if the preamble was rejected in this project.
-    fs::path preambleFormat(const PreambleOf& pre){
+    static fs::path preambleFormat(const PreambleOf& pre){
         if(!pre.usable||preamble::rejected(pre.dir,pre.text,pre.stamp))return {};
         const auto format=fs::path(pre.name).stem().u8string()+".fmt";
         for(const auto& dir:{pre.cache,pre.shipped})
@@ -1873,9 +1884,7 @@ private:
         if(!current){arrangePages();if(!dirty)compile();return;}
         stat->SetLabel(wxString::Format("%zu page%s",pages.size(),pages.size()==1?"":"s"));ribbon->Layout();arrangePages();compare(true);
         trace("up to date");
-        // Git's history once the pages are up (its calls hold the UI thread: not while they come)
-        if(project->history.repository&&!project->history.loaded)
-            CallAfter([this]{safely([&]{if(project&&project->history.repository&&!project->history.loaded){refreshGit();trace("git read");}});});
+        startHistory();
         safely([&]{buildPreamble();});
     }
     void exportPdf(){
@@ -3848,7 +3857,7 @@ void closePicker(){
     }
     // A file given to a running window (a .tex double-clicked in Explorer): show it if it is in this project.
     bool takeHandOff(const fs::path& path){
-        if(!project||!within(project->folder,path))return false;
+        if(opening||!project||!within(project->folder,path))return false;
         auto relative=fs::weakly_canonical(path).lexically_relative(project->folder);
         CallAfter([this,relative]{if(IsIconized())Iconize(false);Raise();safely([&]{selectFile(relative,true);});});
         return true;
@@ -3866,7 +3875,7 @@ void closePicker(){
 #include "resident_frame.inc"
 #include "find_frame.inc"
 public:
-    ~Frame() override {releaseDocuments();}
+    ~Frame() override {cancelLoad=true;releaseDocuments();}
     Frame(const fs::path& initial,View initialView):wxFrame(nullptr,wxID_ANY,"GOATeX",wxDefaultPosition,{1440,900}){
         view=initialView;gitShown=settings.ReadBool("git",true);commentsShown=settings.ReadBool("comments",true);showMarks=settings.ReadBool("changes",true);
         showDeleted=settings.ReadBool("showDeleted",false);
@@ -4109,9 +4118,10 @@ public:
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{flush(residentUsable());});},SaveTimer);
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{writeDisk();});},DiskTimer);
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){canvas->Refresh(false);},CaretTimer);
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{pollLoader();});},loaderTimer.GetId());
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){safely([&]{
-            if(!project||!project->history.repository)return;
-            if(!project->history.loaded)refreshGit();   // (if the first pass has not ended yet)
+            if(opening||!project||!project->history.repository)return;
+            if(!project->history.loaded)startHistory();   // (if the first pass has not ended yet)
             else if(project->history.readChanges(project->folder)){
                 if(!disk.due&&!dirty)editedSources.clear();
                 drawHistory();compare();
@@ -4135,8 +4145,10 @@ public:
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{open({});});},CmdOpen);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){safely([&]{if(flush())report("saved");});},CmdSave);
         Bind(wxEVT_MENU,[this](wxCommandEvent& e){navigate(e.GetId()==NextPage?1:-1);},NextPage,PrevPage);
+        Bind(wxEVT_MENU,[this](wxCommandEvent& e){if(!opening||e.GetId()==wxID_EXIT)e.Skip();});
         Bind(wxEVT_CLOSE_WINDOW,[this](wxCloseEvent& e){
             if(!flush()&&e.CanVeto()&&wxMessageBox("Discard the conflicting edit?","GOATeX",wxYES_NO|wxNO_DEFAULT,this)!=wxYES){e.Veto();return;}
+            cancelLoad=true;loaderTimer.Stop();
             agentServer.stop();
             stopResident();
             if((engine||exporter||preambler)&&e.CanVeto()){closing=true;if(pid)wxProcess::Kill(pid,wxSIGKILL);if(exportPid)wxProcess::Kill(exportPid,wxSIGKILL);if(preamblePid)wxProcess::Kill(preamblePid,wxSIGKILL);e.Veto();return;}e.Skip();
@@ -4158,21 +4170,9 @@ public:
             Refresh(false);Update();
 #endif
             trace("painted");
-            auto folder=initial;
-            fs::path show;
-            // A file, as Explorer passes a double-clicked .tex: open the folder it is in and show it.
-            if(!folder.empty()&&fs::is_regular_file(folder)){
-                auto target=launchTarget(folder);folder=target.folder;show=target.file;
-                if(largeFolder(folder)&&wxMessageBox("The folder "+utf(fs::path(folder).make_preferred().u8string())+" holds many files, and GOATeX copies "
-                       "a project's files to typeset it. Open the folder anyway?","GOATeX",wxYES_NO|wxNO_DEFAULT|wxICON_QUESTION,this)!=wxYES){
-                    folder.clear();show.clear();
-                }
-            }
-            if(folder.empty())folder=texFolderHere();
+            auto folder=initial.empty()?texFolderHere():initial;
             if(folder.empty()){opening=false;showStart(true);return;}
-            safely([&]{open(folder);});
-            if(!show.empty()&&project)safely([&]{selectFile(show,true);});
-            if(opening){opening=false;canvas->Refresh(false);}
+            safely([&]{open(folder,true);});
         });
     }
 };

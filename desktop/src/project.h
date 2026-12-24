@@ -1,6 +1,7 @@
 #pragma once
 #include "page.h"
 #include <wx/string.h>
+#include <atomic>
 #include <optional>
 #include <stdexcept>
 
@@ -43,7 +44,7 @@ struct Project {
     std::vector<fs::path> documents, files;
     std::map<fs::path,fs::file_time_type> texTimes;
     History history;
-    explicit Project(const fs::path& dir);
+    explicit Project(const fs::path& dir,const std::atomic_bool* cancel=nullptr);
     ~Project();
     Project(const Project&)=delete;
     void save(const fs::path& relative,const std::string& original,const std::string& data);

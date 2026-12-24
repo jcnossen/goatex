@@ -29,6 +29,7 @@ def main():
                    "caret-fonts": "windows-caret-fonts", "caret-navigation": "windows-caret-navigation",
                    "ctrl-arrows": "windows-ctrl-arrows",
                    "find": "windows-find",
+                   "loader": "windows-loader",
                    "zoom": "windows-zoom", "flow": "windows-flow", "backspace": "windows-backspace",
                    "undo": "windows-undo", "changes": "windows-changes",
                    "sigma": "windows-sigma",

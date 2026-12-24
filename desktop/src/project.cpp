@@ -5,6 +5,15 @@
 #include <wx/log.h>
 #include <wx/stream.h>
 #include <wx/stdpaths.h>
+#include <wx/thread.h>
+#ifdef __WXMSW__
+#include <windows.h>
+#else
+#include <spawn.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <climits>
 #include <algorithm>
 #include <fstream>
@@ -43,15 +52,103 @@ static std::string drain(wxInputStream* stream) {
     } while(stream->LastRead()==sizeof data);
     return result;
 }
+// wxExecute uses the GUI event loop and must run on the main thread. The
+// loader only runs local read commands. Capture their binary stdout directly,
+// with no shell, terminal input, or second pipe that can fill up on stderr.
+static Command readGit(const std::vector<wxString>& args){
+    Command result{-1,{},{}};
+    char buffer[16384];
+#ifdef __WXMSW__
+    std::wstring line;
+    for(auto& arg:args){
+        if(!line.empty())line+=L' ';
+        line+=L'"';
+        size_t slashes=0;
+        for(wchar_t c:arg.ToStdWstring()){
+            if(c==L'\\'){++slashes;continue;}
+            line.append(c==L'"'?2*slashes+1:slashes,L'\\');slashes=0;line+=c;
+        }
+        line.append(2*slashes,L'\\');line+=L'"';
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
+    HANDLE input,output;
+    if(!CreatePipe(&input,&output,&sa,0))return result;
+    SetHandleInformation(input,HANDLE_FLAG_INHERIT,0);
+    HANDLE nil=CreateFileW(L"NUL",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr);
+    STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);
+    si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdOutput=output;si.StartupInfo.hStdError=si.StartupInfo.hStdInput=nil;
+    // Do not leak the running typesetter's handles into Git.
+    SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,1,0,&size);
+    std::vector<char> data(size);
+    si.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(data.data());
+    PROCESS_INFORMATION pi{};
+    HANDLE allowed[]={output,nil};
+    if(InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&size)){
+        if(UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,allowed,sizeof(allowed),nullptr,nullptr))
+            CreateProcessW(nullptr,line.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT|CREATE_NO_WINDOW,
+                           nullptr,nullptr,&si.StartupInfo,&pi);
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+    }
+    CloseHandle(output);CloseHandle(nil);
+    if(pi.hProcess){
+        CloseHandle(pi.hThread);
+        DWORD n;
+        while(ReadFile(input,buffer,sizeof(buffer),&n,nullptr)&&n)result.output.append(buffer,n);
+        WaitForSingleObject(pi.hProcess,INFINITE);
+        DWORD code;if(GetExitCodeProcess(pi.hProcess,&code))result.code=int(code);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(input);
+#else
+    std::vector<std::string> strings;
+    for(auto& arg:args)strings.push_back(arg.ToStdString(wxConvUTF8));
+    std::vector<char*> argv;for(auto& s:strings)argv.push_back(s.data());argv.push_back(nullptr);
+    int fd[2];if(pipe2(fd,O_CLOEXEC))return result;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions,fd[1],STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions,STDIN_FILENO,"/dev/null",O_RDONLY,0);
+    posix_spawn_file_actions_addopen(&actions,STDERR_FILENO,"/dev/null",O_WRONLY,0);
+    pid_t pid;
+    int failed=posix_spawnp(&pid,argv[0],&actions,nullptr,argv.data(),environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fd[1]);
+    if(!failed){
+        for(;;){
+            auto n=read(fd[0],buffer,sizeof(buffer));
+            if(n<0&&errno==EINTR)continue;
+            if(n<=0)break;
+            result.output.append(buffer,n);
+        }
+        int status;pid_t done;
+        do{done=waitpid(pid,&status,0);}while(done<0&&errno==EINTR);
+        if(done==pid&&WIFEXITED(status))result.code=WEXITSTATUS(status);
+    }
+    close(fd[0]);
+#endif
+    return result;
+}
 Command git(const fs::path& folder,std::vector<wxString> args) {
     wxString client="git";
 #ifdef __WXMSW__
-    static const auto bundled=pathOf(wxStandardPaths::Get().GetExecutablePath()).parent_path()/"git/cmd/git.exe";
+    static const auto bundled=[]{
+        std::wstring exe(32768,0);exe.resize(GetModuleFileNameW(nullptr,exe.data(),DWORD(exe.size())));
+        return fs::path(exe).parent_path()/"git/cmd/git.exe";
+    }();
     if(fs::is_regular_file(bundled))client=label(bundled);
 #endif
     std::vector<wxString> all={client,"--no-pager","-c","color.ui=false","-c","core.quotepath=false",
                               "-C",label(folder)};
     all.insert(all.end(),args.begin(),args.end());
+    // On Windows wxExecute can dispatch sent mouse messages even with
+    // wxEXEC_NOEVENTS. A second range selection must not re-enter compare()
+    // while it is populating the first selection's blob or diff cache.
+    bool direct=!wxIsMainThread();
+#ifdef __WXMSW__
+    if(!args.empty()&&(args.front()=="show"||args.front()=="--literal-pathspecs"))direct=true;
+#endif
+    if(direct)return readGit(all);
     std::vector<const wchar_t*> argv; for(auto& a:all) argv.push_back(a.wc_str()); argv.push_back(nullptr);
     wxExecuteEnv env; wxGetEnvMap(&env.env); env.env["GIT_TERMINAL_PROMPT"]="0";
     wxProcess proc; proc.Redirect();
@@ -154,7 +251,8 @@ void History::read(const fs::path& dir) {
     if(std::none_of(graph.begin(),graph.end(),[&](const Commit& c){return c.hash==commits.front().hash;}))
         graph=commits;
 }
-Project::Project(const fs::path& dir):folder(fs::canonical(dir)) {
+Project::Project(const fs::path& dir,const std::atomic_bool* cancel):folder(fs::canonical(dir)) {
+    auto check=[&]{if(cancel&&cancel->load())throw std::runtime_error("Opening cancelled.");};
     do { temp=fs::temp_directory_path()/("goatex-"+std::to_string(std::random_device{}())); }
     while(!fs::create_directory(temp));
     try {
@@ -179,12 +277,14 @@ Project::Project(const fs::path& dir):folder(fs::canonical(dir)) {
         }
         if(!history.repository) {
             for(fs::recursive_directory_iterator it(folder),end;it!=end;++it) {
+                check();
                 if(it->is_symlink()||it->path()==temp||it->path().filename()==".git") {it.disable_recursion_pending();continue;}
                 if(it->is_regular_file()) paths.push_back(it->path().lexically_relative(folder));
             }
         }
         std::sort(paths.begin(),paths.end()); paths.erase(std::unique(paths.begin(),paths.end()),paths.end());
         for(auto& p:paths) {
+            check();
             auto src=folder/p; if(!within(folder,src)||!fs::is_regular_file(src)||fs::is_symlink(src)) continue;
             fs::create_directories((mirror/p).parent_path()); fs::copy_file(src,mirror/p);
             files.push_back(p);

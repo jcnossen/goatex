@@ -172,6 +172,7 @@
 
     // --- tools ---------------------------------------------------------------------------------------
     json::Value agentTool(const std::string& name,const json::Object& a){
+        if(opening)throw mcp::Failure("GOATeX is opening a project.");
         if(!project)throw mcp::Failure("No project is open in GOATeX.");
         if(name!="build_status")trace("tool "+name);
         if(name=="get_selection")return agentSelection();
