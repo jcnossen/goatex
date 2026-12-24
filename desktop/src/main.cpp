@@ -129,6 +129,7 @@ class Frame:public wxFrame {
     std::vector<size_t> pageChanges;
     struct Prediction {size_t n;unsigned revision;Page page;wxRect2DDouble damage;};
     std::optional<Prediction> predicted;
+    bool applyingPrediction=false;
     bool predicting(size_t n) const {return predicted&&predicted->revision==revision&&predicted->n==n;}
     const Page& displayPage(size_t n) const {return predicting(n)?predicted->page:pages[n];}
     size_t published=0;
@@ -1692,6 +1693,7 @@ private:
     // desktop-map.h flushes a line only after closing that sheet's immutable
     // display list. Keep later sheets visible until their replacements arrive.
     void publishPages(bool final){
+        if(revision!=runRevision&&!pages.empty())return;
         // (the resident engine's pages as it sent them, else the manifest and display list files)
         const bool memory=passResident&&residentManifest.ok;
         std::ifstream manifest;if(!memory)manifest.open(project->state/"pages");
@@ -1783,7 +1785,9 @@ private:
             if(current)startPass(false);else if(!dirty)compile();
             return;
         }
-        if(!current && code!=0){if(!dirty)compile();return;}
+        // A superseded pass must not repaint deleted text or retire the edits
+        // that still map our visible pages to the current source.
+        if(!current&&(code!=0||!pages.empty())){if(!dirty)compile();return;}
         if(code!=0){stat->SetLabel("preview failed");std::ifstream log(project->state/(project->entry.stem().u8string()+".log"));
             std::string msg;while(std::getline(log,msg))if(!msg.empty()&&msg[0]=='!'){report(utf(msg));break;}ribbon->Layout();return;}
         publishPages(true);
@@ -2885,22 +2889,24 @@ void closePicker(){
         return predicting(n)&&revision==runRevision;
     }
     bool predictEdit(const Edit& edit){
-        if(!pageFocus||!painter||pages.empty()||edit.b-edit.a>1||edit.insert.size()>32||
+        if(!pageFocus||!painter||pages.empty()||edit.b-edit.a>512||edit.insert.size()>32||
            edit.caret!=edit.a+int(edit.insert.size())||
            (edit.insert.empty()&&edit.a==edit.b))return false;
         if(!std::all_of(edit.insert.begin(),edit.insert.end(),[](unsigned char c){
             return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||
                 std::string_view(" ,.!?:;()-/").find(c)!=std::string_view::npos;
         }))return false;
+        const auto erased=edit.a==edit.b?std::string{}:str(source->GetTextRange(edit.a,edit.b));
+        if(erased.size()!=size_t(edit.b-edit.a)||erased.find_first_of("\\{}$%&#^_~\r\n")!=std::string::npos)return false;
         if(predicted&&predicted->revision==revision)
-            return painter->predict(predicted->page,file,edit.a,edit.b,edit.insert,predicted->damage);
+            return painter->predict(predicted->page,file,edit.a,erased,edit.insert,predicted->damage);
         const int top=canvas->GetViewStart().y,bottom=top+canvas->GetClientSize().y;
         for(size_t n=0;n<sheets.size();++n){
             const auto& sheet=sheets[n];
             if(sheet.y>bottom||sheet.y+sheet.h<top||pageChanges[n]!=pendingChanges.size())continue;
             Page page=pages[n];
             wxRect2DDouble damage(0,0,0,0);
-            if(!painter->predict(page,file,edit.a,edit.b,edit.insert,damage))continue;
+            if(!painter->predict(page,file,edit.a,erased,edit.insert,damage))continue;
             predicted=Prediction{n,revision,std::move(page),damage};
             return true;
         }
@@ -2910,8 +2916,20 @@ void closePicker(){
         if(!edit)return;
         bool echo=predictEdit(*edit);
         if(edit->a!=edit->b||!edit->insert.empty()){
+            if(!echo&&predicted&&predicted->revision==revision){
+                // A structural edit needs TeX. Keep the last visible text as
+                // the base for hit testing and repaints until that pass arrives.
+                const auto n=predicted->n;
+                pages[n]=std::move(predicted->page);
+                pageKeys[n]+="~edit"+std::to_string(revision);
+                pageLines[n].clear();
+                pageChanges[n]=pendingChanges.size();
+                predicted.reset();
+            }
+            applyingPrediction=echo;
             source->SetTargetStart(edit->a);source->SetTargetEnd(edit->b);
             source->ReplaceTarget(utf(edit->insert));
+            applyingPrediction=false;
         }
         source->GotoPos(edit->caret);anchor=edit->caret;
         if(echo){
@@ -3786,6 +3804,7 @@ public:
             if(!dirty&&str(source->GetText())==baseline)return;
             if(!dirty)typingBurst.Start();
             ++revision;saveRetries=0;dirty=true;valid=false;report("editing...");trace("edit");
+            if(applyingPrediction)predicted->revision=revision;
             // A short pause produces a frame promptly. Continuous typing also
             // produces frames, without starting a native process for every key.
             // With the resident engine at once (a newer key stops its pass: no process per key)
@@ -3801,7 +3820,7 @@ public:
             else saveTimer.StartOnce(std::clamp(90-int(typingBurst.Time()),1,24));
             // (the caret on the page: with the resident engine its new page is due in a few ms, and
             // painting the old one first only holds it up; drawn then, or after 60 ms)
-            if(pageFocus){if(residentUsable())caretTimer.StartOnce(60);else canvas->Refresh(false);}});
+            if(pageFocus&&!applyingPrediction){if(residentUsable())caretTimer.StartOnce(60);else canvas->Refresh(false);}});
         source->Bind(wxEVT_SET_FOCUS,[this](wxFocusEvent& e){endGesture();hideElement();undoList.reset();generated=false;pageFocus=false;canvas->Refresh(false);e.Skip();});
         ime->Bind(wxEVT_TEXT,[this](wxCommandEvent&){
             if(picking){safely([&]{fillPicker();});return;}

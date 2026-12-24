@@ -79,7 +79,7 @@ public:
               const std::vector<size_t>* only = nullptr);
     double advance(const Page& page,const Item& item);
     // Predict an ordinary text edit until TeX supplies the real line breaks.
-    bool predict(Page& page,const fs::path& file,int start,int end,std::string_view text,wxRect2DDouble& damage);
+    bool predict(Page& page,const fs::path& file,int start,std::string_view erased,std::string_view text,wxRect2DDouble& damage);
     static wxRect bandRect(const Page& page,const wxRect2DDouble& damage,double scale);
     wxBitmap predictionBitmap(const Page& page,const wxRect2DDouble& damage,double scale);
     void drawPrediction(wxGraphicsContext& gc,const Page& page,const fs::path& project,const wxRect2DDouble& damage);

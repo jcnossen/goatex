@@ -364,7 +364,14 @@ std::optional<Page> spliceParagraph(const Page& shown, const std::string& para, 
             page.items.push_back(i);
             // (its source where it is in the text TeX typeset, as the lines': the page's positions
             // all of that text, for the next splice and the clicks)
-            if (!i.source.file.empty()) page.items.back().source.offset = live(i.source);
+            if (!i.source.file.empty()) {
+                const int offset = live(i.source);
+                // A shortened paragraph can lose its entire last line. Its
+                // old ink then lies outside this patch. Keep the local edit
+                // visible until TeX supplies the complete replacement page.
+                if (offset < 0) return no("deleted text outside paragraph");
+                page.items.back().source.offset = offset;
+            }
             continue;
         }
         // (coloured text there -- a link, \textcolor --: the message has no colours)
@@ -969,9 +976,10 @@ void Painter::wrapPrediction(Page& page,size_t at,double base,double em,wxRect2D
     }
 }
 
-bool Painter::predict(Page& page,const fs::path& file,int start,int end,std::string_view text,wxRect2DDouble& damage){
+bool Painter::predict(Page& page,const fs::path& file,int start,std::string_view erased,std::string_view text,wxRect2DDouble& damage){
     // Only extrapolate a plain text run. A command, ligature replacement or
     // structural edit must be laid out by TeX. Never modify the engine page.
+    const int end=start+int(erased.size());
     auto& items=page.items;
     size_t index=items.size(),previous=items.size();
     for(size_t j=0;j<items.size();++j){
@@ -981,7 +989,7 @@ bool Painter::predict(Page& page,const fs::path& file,int start,int end,std::str
         if(i.source.offset+i.source.length==start)previous=j;
     }
     bool append=index==items.size();
-    if(append&&(previous==items.size()||end!=start))return false;
+    if(append&&(previous==items.size()||(!erased.empty()&&erased.front()!=' ')))return false;
     Item model=items[append?previous:index];
     if(!model.source.length||model.source.length!=1||model.code<32||model.code>126)return false;
     if(append){
@@ -992,12 +1000,29 @@ bool Painter::predict(Page& page,const fs::path& file,int start,int end,std::str
     const auto& font=page.fonts.at(model.font);
     size_t after=index;
     double removed=0;
-    if(end!=start){
-        if(end!=start+1)return false;
-        removed=advance(page,model);
-        ++after;while(after<items.size()&&items[after].kind=='C')++after;
-        if(after<items.size()&&items[after].character()&&items[after].y==model.y&&
-           items[after].source.offset==end)removed=items[after].x-model.x;
+    if(!erased.empty()){
+        // TeX normally represents a space by the gap between two glyphs.
+        // Locally typed spaces have an explicit item instead. Consume both
+        // forms, validating the whole run before changing the displayed page.
+        for(int pos=start;pos<end;++pos){
+            const auto ch=static_cast<unsigned char>(erased[pos-start]);
+            if(after==items.size()||!items[after].character()||
+               items[after].source.file.native()!=file.native()||items[after].source.offset!=pos){
+                if(ch==' ')continue;
+                return false;
+            }
+            const auto& glyph=items[after];
+            if(ch<32||ch>126||glyph.code!=ch||glyph.source.length!=1||
+               glyph.y!=model.y||glyph.x<model.x)return false;
+            removed=glyph.x+advance(page,glyph)-model.x;
+            ++after;while(after<items.size()&&items[after].kind=='C')++after;
+        }
+        if(after<items.size()){
+            const auto& next=items[after];
+            if(next.character()&&next.y==model.y&&next.source.file.native()==file.native()&&
+               next.source.offset==end&&next.x>=model.x&&next.x<=model.x+removed+2*font.size)
+                removed=next.x-model.x;
+        }
     }
     std::vector<Item> added;
     double width=0;

@@ -190,7 +190,10 @@
                     if(f!=span.file.native())continue;
                     const auto [at,delta]=change;
                     if(delta>0){if(at<=offset)offset+=delta;}
-                    else if(offset>at)offset=std::max(at,offset+delta);
+                    else if(offset>=at){
+                        if(offset<at-delta)return -1; // deleted, not the next surviving letter
+                        offset+=delta;
+                    }
                 }
                 return offset;
             };

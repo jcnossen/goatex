@@ -30,6 +30,8 @@ Use `--suite caret-fonts` for the longer sweep of printed characters beside M an
 
 Use `--suite zoom` to send full and fractional Ctrl+wheel messages to the Windows canvas. The test times forced paints, checks that the pointer stays anchored, and compares the pixels after zooming back to fit width. Run it on an idle machine for timing comparisons.
 
+Use `--suite backspace` to check that deleted text stays gone while TeX catches up. The suite samples the rendered line during rapid deletion across spaces and a formula, checks selected words and wrapped lines, and repeats a burst with a fresh engine process for each pass.
+
 Use `--suite changes` to check working-copy highlights and deletion marks on rendered Windows pages. The suite creates disposable Git repositories and exercises typing and undo in Times and Helvetica, staged edits, external changes, commits, selected revisions, ranges and the View menu.
 
 ### Journal templates and remote repositories
