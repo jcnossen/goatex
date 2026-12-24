@@ -86,7 +86,7 @@ struct NaturalLess {
 enum { Compile=wxID_HIGHEST+1, Export, Preamble, SaveTimer, DiskTimer, CaretTimer, GitTimer, WatchTimer, CmdOpen, CmdSave, NextPage, PrevPage, CmdNew, CmdComment,
     ResidentExit, ResidentLine,
     CmdClone, CmdExport, CmdClose, CmdUpdates, CmdWebsite, CmdLatexView, CmdDocView, CmdSplitView, CmdShowComments, CmdShowGit, CmdShowChanges,
-    CmdShowDeleted, CmdThemeSystem, CmdThemeLight, CmdThemeDark, CmdThemeNight, CmdJumpToDocument, CmdSelectWord, CmdSelectParagraph,
+    CmdShowDeleted, CmdThemeSystem, CmdThemeLight, CmdThemeDark, CmdThemeNight, CmdSwitchOnDoubleClick, CmdSelectWord, CmdSelectParagraph,
     IdleTimer, CmdRecent=wxID_HIGHEST+500 };
 #ifndef GOATEX_VERSION
 #define GOATEX_VERSION "dev"
@@ -1213,13 +1213,16 @@ private:
         viewMenu->AppendSubMenu(themes,"&Theme");
         bar->Append(viewMenu,"&View");
         auto preferencesMenu=new wxMenu;
+        // Migrate the former LaTeX-only preference without changing its behaviour.
+        auto legacy=settings.Read("latexDoubleClick","document");
+        bool switches=settings.ReadBool("doubleClickSwitchesView",legacy!="word"&&legacy!="paragraph");
+        preferencesMenu->AppendCheckItem(CmdSwitchOnDoubleClick,"&Double-click switches view")->Check(switches);
         auto doubleClick=new wxMenu;
-        doubleClick->AppendRadioItem(CmdJumpToDocument,"&Go to Document view");
         doubleClick->AppendRadioItem(CmdSelectWord,"Select &word");
         doubleClick->AppendRadioItem(CmdSelectParagraph,"Select &paragraph");
-        auto action=settings.Read("latexDoubleClick","document");
-        doubleClick->Check(action=="word"?CmdSelectWord:action=="paragraph"?CmdSelectParagraph:CmdJumpToDocument,true);
-        preferencesMenu->AppendSubMenu(doubleClick,"&Double-click in LaTeX view");
+        doubleClick->Check(settings.Read("doubleClickSelection",legacy)=="paragraph"?CmdSelectParagraph:CmdSelectWord,true);
+        auto selectionMenu=preferencesMenu->AppendSubMenu(doubleClick,"Double-click &selection");
+        selectionMenu->Enable(!switches);
         bar->Append(preferencesMenu,"&Settings");
         auto help=new wxMenu;
         help->Append(CmdUpdates,"Check for &updates...","Open the page with GOATeX's releases");
@@ -1246,10 +1249,15 @@ private:
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Light");},CmdThemeLight);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Dark");},CmdThemeDark);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){setTheme("Night");},CmdThemeNight);
-        Bind(wxEVT_MENU,[this](wxCommandEvent& e){
-            settings.Write("latexDoubleClick",e.GetId()==CmdSelectWord?"word":e.GetId()==CmdSelectParagraph?"paragraph":"document");
+        Bind(wxEVT_MENU,[this,selectionMenu](wxCommandEvent& e){
+            selectionMenu->Enable(!e.IsChecked());
+            settings.Write("doubleClickSwitchesView",e.IsChecked());
             settings.Flush();
-        },CmdJumpToDocument,CmdSelectParagraph);
+        },CmdSwitchOnDoubleClick);
+        Bind(wxEVT_MENU,[this](wxCommandEvent& e){
+            settings.Write("doubleClickSelection",e.GetId()==CmdSelectParagraph?"paragraph":"word");
+            settings.Flush();
+        },CmdSelectWord,CmdSelectParagraph);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){wxLaunchDefaultBrowser("https://github.com/jcnossen/goatex/releases");},CmdUpdates);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){wxLaunchDefaultBrowser("https://github.com/jcnossen/goatex");},CmdWebsite);
         Bind(wxEVT_MENU,[this](wxCommandEvent&){about();},wxID_ABOUT);
@@ -3266,8 +3274,8 @@ void closePicker(){
         int x=int(sheet.x+box.x0*sheet.scale),left=canvas->GetViewStart().x;
         canvas->Scroll(x<left+16||x>left+size.x-16?std::max(0,x-size.x/2):-1,std::max(0,y));
     }
-    // A double-click in the source. In the LaTeX view: the Document view at that place, the word
-    // selected on the page. In Split: the place on the pages flashes; the focus stays in the source.
+    // Both the context menu and double-click use the same source-to-page mapping.
+    // Split keeps the keyboard focus in the source and flashes the target.
     void revealFromSource(int pos){
         if(!showingDoc()||view==View::Document)return;
         int a=source->GetSelectionStart(),b=source->GetSelectionEnd();
@@ -3322,7 +3330,8 @@ void closePicker(){
         if(commentCard->open()&&!commentCard->composing())commentCard->fold();
         if(!project||!showingDoc())return;
         // A double-clicked figure: its LaTeX selected in the source.
-        if(word)if(auto image=imageAt(e.GetPosition());image&&showFigureSource(image->first,image->second))return;
+        const bool stay=word&&view==View::Document&&!GetMenuBar()->IsChecked(CmdSwitchOnDoubleClick);
+        if(word)if(auto image=imageAt(e.GetPosition());image&&(stay||showFigureSource(image->first,image->second)))return;
         auto i=mapped(e.GetPosition());if(!i)return;
         preferredX.reset();
         undoList.reset();
@@ -3368,11 +3377,14 @@ void closePicker(){
         auto label=generatedLabel(str(source->GetText()),hit.offset);
         generated=!label.empty();
         if(generated){p=hit.offset;generatedName=utf(label);}
-        if(word){selectOnPage(source->WordStartPosition(p,true),source->WordEndPosition(p,true));}
-        else{selectOnPage(e.ShiftDown()&&caret?source->GetAnchor():p,p);}
         auto element=elementAt(elements,hit.offset);
+        if(stay&&!element&&!generated&&GetMenuBar()->IsChecked(CmdSelectParagraph)){
+            auto [a,b]=sourceParagraph(str(source->GetText()),p);
+            selectOnPage(a,b);
+        }else if(word)selectOnPage(source->WordStartPosition(p,true),source->WordEndPosition(p,true));
+        else selectOnPage(e.ShiftDown()&&caret?source->GetAnchor():p,p);
         // The Document view: a double-clicked word, formula or citation shows its LaTeX instead.
-        if(word&&!generated&&view==View::Document){
+        if(word&&!stay&&!generated&&view==View::Document){
             int a=element?element->start:source->GetSelectionStart(),b=element?element->end:source->GetSelectionEnd();
             showSource(file,a,b);return;
         }
@@ -3519,6 +3531,43 @@ void closePicker(){
         }else{
             wxClipboardLocker lock;
             if(!!lock&&wxTheClipboard->SetData(new wxBitmapDataObject(wxBitmap(image))))report("Figure image copied");
+        }
+    }
+    void sourceMenu(wxContextMenuEvent& e){
+        const bool keyboard=e.GetPosition()==wxDefaultPosition;
+        int pos=source->GetCurrentPos();
+        auto pt=keyboard?source->PointFromPosition(pos):source->ScreenToClient(e.GetPosition());
+        if(!keyboard){
+            int hit=source->PositionFromPoint(pt);
+            if(hit>=0)pos=hit;
+            if(pos<source->GetSelectionStart()||pos>source->GetSelectionEnd())source->GotoPos(pos);
+        }
+        source->SetFocus();
+        const bool selected=source->GetSelectionStart()!=source->GetSelectionEnd();
+        const bool writable=!source->GetReadOnly();
+        enum {Undo=3200,Redo,Cut,Copy,Paste,Delete,SelectAll,Comment,Document};
+        wxMenu menu;
+        menu.Append(Undo,"Undo\tCtrl+Z")->Enable(writable&&source->CanUndo());
+        menu.Append(Redo,"Redo\tCtrl+Y")->Enable(writable&&source->CanRedo());
+        menu.AppendSeparator();
+        menu.Append(Cut,"Cut\tCtrl+X")->Enable(writable&&selected);
+        menu.Append(Copy,"Copy\tCtrl+C")->Enable(selected);
+        menu.Append(Paste,"Paste\tCtrl+V")->Enable(writable&&source->CanPaste());
+        menu.Append(Delete,"Delete\tDel")->Enable(writable&&selected);
+        menu.AppendSeparator();
+        menu.Append(SelectAll,"Select all\tCtrl+A");
+        if(commentsShown)menu.Append(Comment,"Add comment\tCtrl+Alt+M")->Enable(!file.empty());
+        if(showingDoc()){menu.AppendSeparator();menu.Append(Document,"Go to document");}
+        switch(source->GetPopupMenuSelectionFromUser(menu,pt)){
+        case Undo:undoEdit(false);break;
+        case Redo:undoEdit(true);break;
+        case Cut:source->Cut();break;
+        case Copy:source->Copy();break;
+        case Paste:if(!figureAction(true))source->Paste();break;
+        case Delete:source->Clear();break;
+        case SelectAll:source->SelectAll();break;
+        case Comment:startComment();break;
+        case Document:revealFromSource(pos);break;
         }
     }
     // The pages' right-click menu: clipboard, an Insert submenu, Add comment while comments are
@@ -3794,14 +3843,16 @@ public:
             e.Skip();
         });
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){foldLater();},foldTimer.GetId());
+        source->UsePopUp(wxSTC_POPUP_NEVER);
+        source->Bind(wxEVT_CONTEXT_MENU,[this](wxContextMenuEvent& e){safely([&]{sourceMenu(e);});});
         source->Bind(wxEVT_LEFT_DCLICK,[this](wxMouseEvent& e){
             if(!showingDoc()||e.GetX()<source->GetMarginWidth(0)+source->GetMarginWidth(1)){
                 e.Skip();return;
             }
             int pos=source->PositionFromPoint(e.GetPosition());
             if(view==View::Latex){
-                if(GetMenuBar()->IsChecked(CmdSelectWord)){e.Skip();return;}
-                if(GetMenuBar()->IsChecked(CmdSelectParagraph)){
+                if(!GetMenuBar()->IsChecked(CmdSwitchOnDoubleClick)){
+                    if(GetMenuBar()->IsChecked(CmdSelectWord)){e.Skip();return;}
                     auto [a,b]=sourceParagraph(str(source->GetText()),pos);
                     source->SetSelection(a,b);return;
                 }

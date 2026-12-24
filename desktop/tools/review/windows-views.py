@@ -129,10 +129,15 @@ def source_line_box(ed, line):
     return stc, min(ink) - (sx - fx), max(ink) - (sx - fx), (top + bottom) // 2 - (sy - fy)
 
 
-def double_click_source(ed, line, text, word):
+def source_word(ed, line, text, word):
     stc, left, right, y = source_line_box(ed, line)
     width = (right - left) / (len(text) - .5)
     x = round(left + (text.index(word) + len(word) / 2) * width)
+    return stc, x, y
+
+
+def double_click_source(ed, line, text, word):
+    stc, x, y = source_word(ed, line, text, word)
     click(stc, x, y, twice=True)
 
 
@@ -286,48 +291,67 @@ def menu_labels(menu):
 def double_click_settings():
     def actions(ed):
         menu = u.GetMenu(ed.frame)
-        for label in ("Settings", "Double-click in LaTeX view"):
-            index = [s.replace("&", "") for s in menu_labels(menu)].index(label)
-            menu = u.GetSubMenu(menu, index)
+        menu = u.GetSubMenu(menu, [s.replace("&", "") for s in menu_labels(menu)].index("Settings"))
         assert [s.replace("&", "") for s in menu_labels(menu)] == [
-            "Go to Document view", "Select word", "Select paragraph"]
-        return menu
+            "Double-click switches view", "Double-click selection"]
+        return menu, u.GetSubMenu(menu, 1)
 
-    def checked(menu):
-        return [i for i in range(3) if u.GetMenuState(menu, i, 0x400) & 8]
+    def checked(menu, index=0):
+        return bool(u.GetMenuState(menu, index, 0x400) & 8)
 
-    def choose_action(ed, menu, index):
+    def choose_action(ed, menu, index=0):
         u.SendMessageW(ed.frame, 0x111, u.GetMenuItemID(menu, index), 0)  # WM_COMMAND
-        assert checked(menu) == [index]
 
     body = "First line of text\ncontinues in the meadow.\\par\nNext paragraph.\n"
     with gui.opened(body) as ed:
-        menu = actions(ed)
-        assert checked(menu) == [0]
+        menu, selection = actions(ed)
+        assert checked(menu) and checked(selection)
+        choose_action(ed, menu)
+        assert not checked(menu)
         view(ed, "LaTeX")
         path = ed.folder / "main.tex"
         lines = path.read_text().splitlines()
         row = next(i for i, s in enumerate(lines) if "meadow" in s)
-        choose_action(ed, menu, 1)
         double_click_source(ed, row, lines[row], "meadow")
         assert not shown(ed.canvas)
-        gui.type_text(ed.tid, "field")
-        wait_text(path, lambda t: body.replace("meadow", "field") in t, "Select word")
-        choose_action(ed, menu, 2)
+        gui.type_text(ed.tid, "pasture")
+        wait_text(path, lambda t: body.replace("meadow", "pasture") in t, "Select word")
+        view(ed, "Document")
+        until(lambda: "pasture" in "".join(c for c, _, _ in ed.glyphs()))
+        ed.click_text("pasture", 2, twice=True)
+        assert shown(ed.canvas) and not shown(source_window(ed))
+        gui.type_text(ed.tid, "meadow")
+        wait_text(path, lambda t: body in t, "Select a word on the page")
+        choose_action(ed, selection, 1)
+        assert checked(selection, 1)
         saved = (ed.folder.parent / "review.ini").read_text()
 
     with gui.opened(body, preferences=saved) as ed:
-        menu = actions(ed)
-        assert checked(menu) == [2], "The selection preference survives a restart"
+        menu, selection = actions(ed)
+        assert not checked(menu) and checked(selection, 1), "Preferences must survive a restart"
         view(ed, "LaTeX")
         double_click_source(ed, row, lines[row], "meadow")
         assert not shown(ed.canvas)
         gui.type_text(ed.tid, "Replaced")
         wait_text(ed.folder / "main.tex", lambda t: "\\maketitle\nReplaced\\par\nNext paragraph." in t,
                   "Select paragraph across hard wraps")
-        choose_action(ed, menu, 0)
+        choose_action(ed, menu)
+        assert checked(menu)
         double_click_source(ed, row - 1, "Replaced\\par", "Replaced")
         until(lambda: shown(ed.canvas) and not shown(source_window(ed)))
+        until(lambda: "Replaced" in "".join(c for c, _, _ in ed.glyphs()))
+        ed.click_text("Replaced", 2, twice=True)
+        until(lambda: shown(source_window(ed)) and not shown(ed.canvas))
+
+    with gui.opened(body, preferences="latexDoubleClick=paragraph\n") as ed:
+        menu, selection = actions(ed)
+        assert not checked(menu) and checked(selection, 1)
+        view(ed, "Document")
+        ed.click_text("meadow", 2, twice=True)
+        assert not shown(source_window(ed))
+        gui.type_text(ed.tid, "Replaced")
+        wait_text(ed.folder / "main.tex", lambda t: "\\maketitle\nReplaced\\par\nNext paragraph." in t,
+                  "Select paragraph on the page")
 
 
 def round_trip():
@@ -354,12 +378,12 @@ def unmapped_source():
         until(lambda: shown(ed.canvas) and not shown(source_window(ed)))
 
 
-def popup(ed, x, y):
-    """Right-click at (x, y) on the pages: the menu's window and its items."""
+def popup(ed, x, y, target=None):
+    """Right-click at (x, y) and return the menu's window and its items."""
     before = {h for h, cls, _ in windows(desk=gui.desktop) if cls == "#32768" and u.IsWindowVisible(h)}
     pos = y << 16 | x
-    assert u.PostMessageW(ed.canvas, 0x204, 2, pos)
-    assert u.PostMessageW(ed.canvas, 0x205, 0, pos)
+    assert u.PostMessageW(target or ed.canvas, 0x204, 2, pos)
+    assert u.PostMessageW(target or ed.canvas, 0x205, 0, pos)
     menu = until(lambda: next((h for h, cls, _ in windows(desk=gui.desktop)
                                if cls == "#32768" and u.IsWindowVisible(h) and h not in before), None))
     handle = u.SendMessageW(menu, 0x01E1, 0, 0)   # MN_GETHMENU
@@ -368,6 +392,53 @@ def popup(ed, x, y):
 
 def choose(menu, letter):
     assert u.PostMessageW(menu, 0x102, ord(letter), 1)
+
+
+def source_menu():
+    with gui.opened(preferences="latexDoubleClick=word\n") as ed:
+        view(ed, "LaTeX")
+        path = ed.folder / "main.tex"
+        lines = path.read_text().splitlines()
+        row = next(i for i, s in enumerate(lines) if "meadow" in s)
+        stc, x, y = source_word(ed, row, lines[row], "meadow")
+        click(stc, x, y, twice=True)
+        assert not shown(ed.canvas)
+        menu, items = popup(ed, x, y, stc)
+        assert {"Go to document", "Copy", "Paste", "Undo", "Redo", "Select all"} <= set(items), items
+        choose(menu, "g")
+        until(lambda: shown(ed.canvas) and not shown(stc))
+        gui.type_text(ed.tid, "field")
+        wait_text(path, lambda t: "The quiet field opens." in t, "Go to document preserves the selected word")
+
+    with gui.opened() as ed:
+        path = ed.folder / "main.tex"
+        lines = path.read_text().splitlines()
+        row = next(i for i, s in enumerate(lines) if "meadow" in s)
+        for mode in ("Split", "LaTeX"):
+            view(ed, mode)
+            stc, x, y = source_word(ed, row, lines[row], "meadow")
+            click(stc, x - 65, y)
+            menu, items = popup(ed, x, y, stc)
+            assert "Go to document" in items
+            choose(menu, "g")
+            until(lambda: not shown(menu) and shown(ed.canvas))
+            if mode == "Split":
+                assert shown(stc)
+                shot = gui.output / "source-menu-flash.png"
+                time.sleep(.2)
+                grab(ed.frame, shot)
+                _, _, pixel = read_png(shot)
+                fx, fy, _, _ = dimensions(ed.frame)
+                cx, cy, _, _ = dimensions(ed.canvas)
+                glyphs = ed.glyphs()
+                text = "".join(c for c, _, _ in glyphs)
+                _, gx, gy = glyphs[text.index("meadow")+3]
+                # This jump flashes a single letter, not the entire word.
+                assert orange(pixel, cx-fx+gx-5, cy-fy+gy-12, 16, 18) > 5
+            else:
+                until(lambda: not shown(stc))
+                gui.type_text(ed.tid, "X")
+                wait_text(path, lambda t: "The quiet meaXdow opens." in t, "Jump to right-click position")
 
 
 def page_menu():
@@ -465,7 +536,7 @@ def source_comment():
 cases = {"views": views, "source-comment": source_comment, "tree": tree, "page-to-latex": page_to_latex, "formula-to-latex": formula_to_latex,
          "round-trip": round_trip, "double-click-settings": double_click_settings, "unmapped-source": unmapped_source,
          "latex-to-page": latex_to_page, "split-flash": split_flash, "figure-jump": figure_jump,
-         "page-menu": page_menu, "figure-image": figure_image}
+         "page-menu": page_menu, "source-menu": source_menu, "figure-image": figure_image}
 
 
 def main():
